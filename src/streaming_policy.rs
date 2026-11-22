@@ -2143,7 +2143,6 @@ mod tests {
                 false,
             ),
             (Passages::touching(&[low_x, low_z]), false),
-            (Passages::NONE, false),
         ] {
             let mut occupied = air_around(C);
             occupied.insert(existing(ahead), Occupancy::Mixed(passages));

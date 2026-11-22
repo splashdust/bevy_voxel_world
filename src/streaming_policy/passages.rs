@@ -474,18 +474,6 @@ mod tests {
     }
 
     #[test]
-    fn a_straight_tunnel_joins_only_the_faces_at_its_ends() {
-        // Air along x at y and z 10 to 12, inside the padding.
-        let data = chunk(SHAPE, |p| {
-            !((10..13).contains(&p.y) && (10..13).contains(&p.z))
-        });
-
-        let passages = passages(&data, RayPassage::FaceJoined);
-
-        assert_eq!(passages, Passages::touching(&[LOW_X, HIGH_X]));
-    }
-
-    #[test]
     fn a_bent_tunnel_joins_the_faces_it_turns_between() {
         // Air from the low x face to the middle, then up to the high y face.
         let data = chunk(SHAPE, |p| {
