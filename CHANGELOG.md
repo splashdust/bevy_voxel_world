@@ -57,6 +57,7 @@ A custom mesher now gets one `MeshingInput` and returns `ChunkMeshes`: see "Migr
 - Streaming stops only at opaque voxels. The occupancy that spawning rays and fill hints read now tells open, mixed and opaque chunks apart, so rays pass through translucent voxels, and a chunk hinted as one translucent material spawns.
 - Spawning rays see out of a chunk that is opaque in places only by the faces that its air and translucent voxels join to the face they came in by. A world of caves no longer spawns every chunk behind the walls of the cave the camera is in, and a coarse chunk no longer waits for finer chunks behind such walls before it retires. `VoxelWorldConfig::spawning_ray_passage` picks the rule: `RayPassage::FaceJoined`, the default, suits meshes of blocks, `CornerJoined` suits meshes drawn between voxel samples, and `AnyAir` lets rays through any chunk that isn't opaque throughout, as before.
 - Voxel gizmos now draw in `PostUpdate`, after transform propagation, so a gizmo on a sub-grid stays on its voxel as the sub-grid moves.
+- Spawning rays go through points spread evenly over each viewport rather than random ones. The points of each frame fall in the gaps the frames before left, so chunks in view are found sooner and fewer stay missing for long.
 
 ### Bug fixes
 
