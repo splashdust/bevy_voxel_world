@@ -785,27 +785,38 @@ fn tag_map_hash(position: vec3<i32>) -> u32 {
     return hash;
 }
 
+// The first two words of the tag map entry holding `position`, as the crate
+// packs them. The low 21 bits of x, y and z follow each other from bit 0 of
+// the first word up to bit 30 of the second.
+fn tag_map_key(position: vec3<i32>) -> vec2<u32> {
+    let p = bitcast<vec3<u32>>(position) & vec3(0x1FFFFFu);
+    return vec2(p.x | (p.y << 21u), (p.y >> 11u) | (p.z << 10u));
+}
+
 // The tag the tag map holds for the level-0 world chunk at `position`, or
 // `EMPTY` if it holds none.
 //
-// It follows the crate's lookup exactly: from the hash masked by the
-// capacity, a power of two, step to the next entry, wrapping at the end,
-// until the position or an empty entry. Entry `i` is texel
+// It follows the crate's lookup exactly. It hashes the position wrapped into
+// the 21 bits per axis of an entry, and masks the hash by the capacity, a
+// power of two. From there it steps to the next entry, wrapping at the end,
+// until it finds the position or an empty entry. Entry `i` is texel
 // `(i % width, i / width)`.
 @if(SUB_GRIDS)
 fn tag_map_tag(position: vec3<i32>) -> u32 {
     let size = textureDimensions(tag_map);
     let capacity = size.x * size.y;
     let mask = capacity - 1u;
-    let key = bitcast<vec3<u32>>(position);
-    var index = tag_map_hash(position) & mask;
+    let key = tag_map_key(position);
+    // Shifting up and back down extends the sign of the low 21 bits.
+    let wrapped = (position << vec3(11u)) >> vec3(11u);
+    var index = tag_map_hash(wrapped) & mask;
     // The table always keeps empty entries, so the bound is never reached.
     for (var probed = 0u; probed < capacity; probed++) {
         let entry = textureLoad(tag_map, vec2<u32>(index % size.x, index / size.x), 0);
         if entry.w == EMPTY {
             break;
         }
-        if all(entry.xyz == key) {
+        if all(entry.xy == key) {
             return entry.w;
         }
         index = (index + 1u) & mask;

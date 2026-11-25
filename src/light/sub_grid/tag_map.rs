@@ -102,13 +102,26 @@
 //! # The table
 //!
 //! The table is open addressing with linear probing. It is held in an
-//! `Rgba32Uint` 2D texture with one texel per entry: the x, y and z of the
-//! position as `u32`s, then the tag. Entry `i` is texel `(i % TABLE_WIDTH, i /
-//! TABLE_WIDTH)`. A lookup starts at [`hash`] of the position masked by the
-//! capacity, a power of two. It steps to the next entry, wrapping at the end,
-//! until it finds the position or an entry whose tag is [`EMPTY`]. A removal
-//! shifts the entries after it back instead of leaving a marker, so that a
-//! lookup stops at the first empty entry. A shader reading the table must
+//! `Rgba32Uint` 2D texture with one texel per entry. Entry `i` is texel `(i %
+//! TABLE_WIDTH, i / TABLE_WIDTH)`, and its four words hold:
+//!
+//! - The first two words hold the x, y and z of the position, packed into 21
+//!   bits each as [`key`] describes.
+//! - The third word holds nothing, and is zero.
+//! - The fourth word holds the tag.
+//!
+//! The 21 bits reach chunk positions from -1,048,576 to 1,048,575 on each
+//! axis, which is about 33.5 million voxels either side of the origin. That
+//! is enough, because past 16.7 million voxels an `f32` position can no
+//! longer tell two neighbouring voxels apart, so a world breaks before it
+//! reaches the end of the range. A coordinate past the range wraps around and
+//! shares its entry with the chunk 2,097,152 chunks away.
+//!
+//! A lookup starts at [`hash`] of the position, wrapped into the range and
+//! masked by the capacity, a power of two. It steps to the next entry,
+//! wrapping at the end, until it finds the position or an entry whose tag is
+//! [`EMPTY`]. A removal shifts the entries after it back instead of leaving a
+//! marker, so that a lookup stops at the first empty entry. A shader reading the table must
 //! follow these steps exactly, so it stops where the lookup on the CPU does.
 
 use bevy::asset::RenderAssetUsages;
@@ -150,10 +163,13 @@ pub(crate) const TABLE_WIDTH: u32 = 256;
 /// The room a new table has, in entries.
 const FIRST_CAPACITY: usize = TABLE_WIDTH as usize;
 
-/// One entry: a position's x, y and z, then its tag.
+/// One entry: the packed position in two words, a free word, then the tag.
 type Texel = [u32; 4];
 
 const EMPTY_TEXEL: Texel = [0, 0, 0, EMPTY];
+
+/// The bits each axis of a position takes in an entry.
+const AXIS_BITS: u32 = 21;
 
 /// The hash of the level-0 chunk position `position`, from which a lookup
 /// starts. Every step is a wrapping `u32` multiply, xor or shift, so a
@@ -244,13 +260,16 @@ impl TagTable {
     /// of it stops.
     fn find(&self, position: IVec3) -> Result<usize, usize> {
         let mask = self.capacity() - 1;
-        let mut index = hash(position) as usize & mask;
+        // Hashing the wrapped position keeps every entry at the home that
+        // `remove` works out from the texel.
+        let mut index = hash(wrapped(position)) as usize & mask;
+        let key = key(position);
         loop {
             let texel = &self.texels[index];
             if texel[3] == EMPTY {
                 return Err(index);
             }
-            if texel[..3] == key(position) {
+            if texel[..2] == key {
                 return Ok(index);
             }
             index = (index + 1) & mask;
@@ -270,8 +289,8 @@ impl TagTable {
                 index
             }
         };
-        let [x, y, z] = key(position);
-        self.texels[index] = [x, y, z, tag];
+        let [low, high] = key(position);
+        self.texels[index] = [low, high, 0, tag];
         self.changed.push(index as u32);
     }
 
@@ -337,14 +356,35 @@ impl TagTable {
     }
 }
 
-/// The first three words of the texel holding `position`.
-fn key(position: IVec3) -> [u32; 3] {
-    position.to_array().map(|coordinate| coordinate as u32)
+/// Returns the first two words of the texel holding `position`.
+///
+/// Each axis keeps its low [`AXIS_BITS`] bits, as two's complement: x in
+/// bits 0 to 20 of the 64, y in bits 21 to 41 and z in bits 42 to 62. A
+/// coordinate outside the range wraps around: see the module docs.
+fn key(position: IVec3) -> [u32; 2] {
+    let mask = (1u64 << AXIS_BITS) - 1;
+    let axis = |coordinate: i32| coordinate as u32 as u64 & mask;
+    let packed = axis(position.x)
+        | axis(position.y) << AXIS_BITS
+        | axis(position.z) << (2 * AXIS_BITS);
+    [packed as u32, (packed >> 32) as u32]
 }
 
-/// The position the texel `texel` holds.
+/// Returns the position the texel `texel` holds.
 fn position_of(texel: &Texel) -> IVec3 {
-    IVec3::new(texel[0] as i32, texel[1] as i32, texel[2] as i32)
+    let packed = texel[0] as u64 | (texel[1] as u64) << 32;
+    // Shifting the axis to the top of an `i64` and back extends its sign.
+    let axis = |shift: u32| {
+        ((packed << (64 - AXIS_BITS - shift)) as i64 >> (64 - AXIS_BITS)) as i32
+    };
+    IVec3::new(axis(0), axis(AXIS_BITS), axis(2 * AXIS_BITS))
+}
+
+/// Returns `position` as the table holds it, with each coordinate wrapped
+/// into the range of an entry.
+fn wrapped(position: IVec3) -> IVec3 {
+    let [low, high] = key(position);
+    position_of(&[low, high, 0, 0])
 }
 
 /// A sub-grid as the tag map's upkeep reads it.
@@ -935,6 +975,66 @@ mod tests {
         }
         let held: std::collections::HashMap<IVec3, u32> = table.entries().collect();
         assert_eq!(held, plain);
+    }
+
+    /// The chunk coordinates at the ends of the range, about 33.5 million
+    /// voxels from the origin at 32 voxels a chunk.
+    const FAR: [i32; 4] = [(1 << 20) - 1, (1 << 20) - 2, -(1 << 20), -(1 << 20) + 1];
+
+    #[test]
+    fn positions_at_the_ends_of_the_range_round_trip_on_each_axis() {
+        let mut table = TagTable::with_capacity(256);
+        let mut positions = Vec::new();
+        for axis in 0..3 {
+            for far in FAR {
+                let mut position = IVec3::new(1, -1, 2);
+                position[axis] = far;
+                positions.push(position);
+            }
+        }
+        // All three axes far at once, in each corner.
+        for x in [FAR[0], FAR[2]] {
+            for y in [FAR[0], FAR[2]] {
+                for z in [FAR[0], FAR[2]] {
+                    positions.push(IVec3::new(x, y, z));
+                }
+            }
+        }
+        for (tag, position) in positions.iter().enumerate() {
+            table.insert(*position, tag as u32);
+        }
+        for (tag, position) in positions.iter().enumerate() {
+            assert_eq!(table.get(*position), Some(tag as u32), "{position}");
+        }
+        let held: HashMap<IVec3, u32> = table.entries().collect();
+        let expected: HashMap<IVec3, u32> = positions
+            .iter()
+            .enumerate()
+            .map(|(tag, position)| (*position, tag as u32))
+            .collect();
+        assert_eq!(held, expected);
+        for position in &positions {
+            table.remove(*position);
+            assert_eq!(table.get(*position), None, "{position}");
+        }
+        assert_eq!(table.len(), 0);
+    }
+
+    #[test]
+    fn an_entry_holds_its_position_in_two_words_and_leaves_the_third_free() {
+        let mut table = TagTable::with_capacity(16);
+        let position = IVec3::new(FAR[2], FAR[0], -3);
+        table.insert(position, 5);
+        let index = table.take_changed()[0] as usize;
+        let texel = table.texels[index];
+        assert_eq!(texel[2], 0);
+        assert_eq!(texel[3], 5);
+        // x in the low 21 bits of the first word, z in the high 21 bits of
+        // the second, y split across them, each as 21-bit two's complement.
+        let y = ((1u32 << 20) - 1) as u64;
+        let packed = (1u64 << 20) | (y << 21) | ((0x1F_FFFD_u64) << 42);
+        assert_eq!(texel[0], packed as u32);
+        assert_eq!(texel[1], (packed >> 32) as u32);
     }
 
     #[test]
