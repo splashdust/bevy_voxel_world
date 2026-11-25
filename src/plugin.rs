@@ -9,6 +9,7 @@ use crate::{
     chunk_lifecycle::ChunkLifecycle,
     configuration::{DefaultWorld, VoxelWorldConfig},
     edits::EditsCommitted,
+    material_table::WorldMaterials,
     voxel_material::{
         add_shaders, default_material, DefaultVoxelMaterial, VOXEL_TEXTURE_SHADER_HANDLE,
     },
@@ -211,10 +212,7 @@ where
     }
 
     /// [`minimal`](Self::minimal) with `config` in place of the default.
-    #[cfg(all(
-        test,
-        any(feature = "light_propagation", feature = "dislodged_fragments")
-    ))]
+    #[cfg(test)]
     pub(crate) fn minimal_with_config(config: C) -> Self {
         Self {
             config,
@@ -295,10 +293,23 @@ where
     fn build_world(&self, app: &mut App, add_custom_material_path: fn(&mut App, &C, &M)) {
         app.init_resource::<C>()
             .insert_resource(ConfigCopy(Arc::new(self.config.clone())))
-            .add_systems(First, ConfigCopy::<C>::follow.run_if(resource_changed::<C>))
+            .insert_resource(WorldMaterials::new(&self.config))
+            .add_systems(
+                First,
+                (ConfigCopy::<C>::follow, WorldMaterials::<C>::follow)
+                    .run_if(resource_changed::<C>),
+            )
             // A config inserted after the plugin replaces the one it was built
-            // with, so the copy follows it before any startup system runs.
-            .add_systems(PreStartup, (ConfigCopy::<C>::follow, Internals::<C>::setup))
+            // with, so the copy and the materials follow it before any startup
+            // system runs.
+            .add_systems(
+                PreStartup,
+                (
+                    ConfigCopy::<C>::follow,
+                    WorldMaterials::<C>::follow,
+                    Internals::<C>::setup,
+                ),
+            )
             .insert_resource(SpawnMeshes::<C>::new(self.spawn_meshes))
             .add_systems(
                 PreUpdate,

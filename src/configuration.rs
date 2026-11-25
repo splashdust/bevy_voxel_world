@@ -7,6 +7,7 @@ use crate::dislodged_fragments::FragmentDetection;
 #[cfg(feature = "light_propagation")]
 use crate::light::config::{Emission, LightPropagation};
 use crate::meshing::{generate_chunk_mesh, ChunkMeshes, MeshingInput};
+use crate::translucency::{Translucency, TranslucentLook};
 use crate::voxel::WorldVoxel;
 use bevy::prelude::*;
 
@@ -404,6 +405,58 @@ pub trait VoxelWorldConfig: Resource + Default + Clone {
     #[cfg(feature = "light_propagation")]
     fn emissive_materials(&self) -> Vec<(Self::MaterialIndex, Emission)> {
         Vec::new()
+    }
+
+    /// The materials whose voxels let light and sight through, and how each one
+    /// draws. Empty by default, and then every solid voxel is opaque and the
+    /// world does no work for translucency.
+    ///
+    /// A translucent voxel shows the faces of the voxels beside it, as air does,
+    /// and its own faces draw with the alpha of its texture: see [`Translucency`]
+    /// for the kinds and for which faces show. Spawning rays pass translucent
+    /// voxels, so chunks seen through glass or water spawn. In every other way a
+    /// translucent voxel is solid. Ray casts hit it, unless the filter of the ray
+    /// cast skips its material, and edits, edit deltas, fill hints and dislodged
+    /// fragments treat it as any solid voxel.
+    ///
+    /// A material listed twice takes its first entry. A material can be emissive
+    /// and translucent at once, such as a glowing crystal. The light it gives off
+    /// leaves it unfiltered, and light from elsewhere passing through it takes its
+    /// light filter.
+    ///
+    /// Only a world with light propagation reads light filters. Any other world
+    /// draws translucent faces as declared and ignores the filters.
+    ///
+    /// # Changes
+    ///
+    /// The list is read again each time the config changes, and each change
+    /// redoes only what it needs:
+    ///
+    /// - A change of light filter alone relights every chunk that holds a solid
+    ///   voxel, as a change of sky reach does.
+    /// - A change of how a material draws, such as cutout to blended, its inner
+    ///   faces or its ambient occlusion, meshes the chunks again from the voxels
+    ///   and light they already have.
+    /// - Making a material translucent or opaque generates the chunks that hold a
+    ///   solid voxel again, which also meshes and relights them.
+    ///
+    /// Each change works through the chunks nearest the camera first, and each
+    /// chunk shows its old look until its new one lands. So the time a change
+    /// takes to land everywhere grows with the number of loaded chunks.
+    ///
+    /// The first time a running world switches between light filters that are all
+    /// colourless and light filters with a colour, its chunk shaders compile for
+    /// the new case, and that frame waits for them.
+    fn translucent_materials(&self) -> Vec<(Self::MaterialIndex, Translucency)> {
+        Vec::new()
+    }
+
+    /// How the translucent faces of the world draw. The defaults suit most worlds.
+    ///
+    /// Read again each time the config changes. See [`TranslucentLook`] for what
+    /// each setting does, and what a change of it redoes.
+    fn translucent_look(&self) -> TranslucentLook {
+        TranslucentLook::default()
     }
 
     /// The world's settings for finding dislodged fragments, or `None` for

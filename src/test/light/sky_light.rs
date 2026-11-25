@@ -513,3 +513,42 @@ fn light_at_reads_sky_light_and_direct_sky_exactly_at_15() {
     // A solid voxel reads 0 in sky light.
     assert_eq!(levels(&mut app, IVec3::new(8, 4, 8)).sky, 0.0);
 }
+
+#[test]
+fn a_translucent_material_the_world_never_places_changes_no_light() {
+    /// A material no voxel of the shaft and caves holds.
+    const UNUSED: u8 = 9;
+    let light = sky_light(Sky::default(), 30);
+    let mut plain = settled(shaft_world(light.clone()));
+    let mut declaring = settled(LampWorld {
+        translucent: vec![(
+            UNUSED,
+            Translucency::cutout().with_light_filter(LightFilter::dim(2.0)),
+        )],
+        ..shaft_world(light)
+    });
+
+    let mut chunks = spawned(&mut plain);
+    chunks.sort_by_key(|chunk| chunk.to_array());
+    let mut declaring_chunks = spawned(&mut declaring);
+    declaring_chunks.sort_by_key(|chunk| chunk.to_array());
+    assert_eq!(declaring_chunks, chunks);
+    let positions: Vec<IVec3> = chunks
+        .iter()
+        .flat_map(|chunk| {
+            (0..8).flat_map(move |i| {
+                (0..8).map(move |j| {
+                    chunk * 32 + IVec3::new(4 * i, 4 * j, (5 * i + 3 * j) % 32)
+                })
+            })
+        })
+        .collect();
+    let read = |app: &mut App| -> Vec<Option<LightLevels>> {
+        positions.iter().map(|p| light_at(app, *p)).collect()
+    };
+    let plain_light = read(&mut plain);
+    assert!(plain_light
+        .iter()
+        .any(|levels| levels.is_some_and(|l| l.sky > 0.0)));
+    assert_eq!(read(&mut declaring), plain_light);
+}

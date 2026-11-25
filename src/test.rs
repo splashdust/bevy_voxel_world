@@ -3560,3 +3560,4 @@ mod meshing;
 #[cfg(feature = "sub_grids")]
 mod sub_grids;
 mod sync;
+mod translucency;

@@ -24,6 +24,7 @@ mod level_0_reader;
 mod light;
 #[cfg(not(feature = "light_propagation"))]
 mod light_off;
+mod material_table;
 mod mesh_cache;
 mod meshing;
 mod plugin;
@@ -31,6 +32,7 @@ mod pool_budget;
 mod streaming_policy;
 #[cfg(feature = "sub_grids")]
 mod sub_grid;
+mod translucency;
 mod voxel;
 mod voxel_edits;
 mod voxel_material;
@@ -68,6 +70,9 @@ pub mod prelude {
     pub use crate::sub_grid::{
         incoming_replaces, Grid, GridVoxels, GridVoxelsMut, LiftError, Lifted,
         StampError, StampPreview, StampVoxel, Stamped, SubGrid,
+    };
+    pub use crate::translucency::{
+        BlendedOrder, InnerFaces, LightFilter, Mips, Translucency, TranslucentLook,
     };
     pub use crate::voxel::{VoxelFace, WorldVoxel, VOXEL_SIZE};
     pub use crate::voxel_world::{

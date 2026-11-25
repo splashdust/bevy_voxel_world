@@ -87,26 +87,7 @@ pub(crate) const MAX_EMISSIVE_MATERIALS: usize = 1 << 13;
 /// How many steps each packed component other than the brightest has.
 const STEPS: f32 = 127.0;
 
-/// Returns `color` as a light colour, and whether any of its components was
-/// negative.
-///
-/// The light colour is linear RGB with alpha 1, scaled so that its brightest
-/// component is 1. A negative or NaN component reads as 0. Black gives black,
-/// and so does a colour with an infinite component.
-pub(crate) fn scaled(color: LinearRgba) -> (LinearRgba, bool) {
-    let components = [color.red, color.green, color.blue];
-    let negative = components.iter().any(|component| *component < 0.0);
-    // `f32::max` returns 0 for a NaN component too.
-    let [red, green, blue] = components.map(|component| component.max(0.0));
-    let brightest = red.max(green).max(blue);
-    if brightest <= 0.0 || !brightest.is_finite() {
-        return (LinearRgba::BLACK, negative);
-    }
-    (
-        LinearRgba::rgb(red / brightest, green / brightest, blue / brightest),
-        negative,
-    )
-}
+pub(crate) use crate::translucency::scaled;
 
 /// Returns the light colour `color` packed into 16 bits.
 ///

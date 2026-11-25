@@ -22,6 +22,9 @@ use crate::voxel_world_internal::{Internals, WorldRoot};
 /// A position below ground the world generates as air.
 const HOLE: IVec3 = IVec3::new(0, -1, 0);
 
+/// A translucent material, which [`ground`] never generates.
+pub(super) const GLASS: u8 = 9;
+
 /// Ground below y = 0, of material 1 where x is even and 2 where it is odd,
 /// with air at [`HOLE`], `Unset` at y = 0 and air above.
 pub(super) fn ground(position: IVec3) -> WorldVoxel {
@@ -69,6 +72,10 @@ impl VoxelWorldConfig for LiftWorld {
 
     fn voxel_lookup_delegate(&self) -> VoxelLookupDelegate<Self::MaterialIndex> {
         Box::new(|_, _, _| Box::new(|position, _| ground(position)))
+    }
+
+    fn translucent_materials(&self) -> Vec<(u8, Translucency)> {
+        vec![(GLASS, Translucency::blended())]
     }
 }
 
@@ -518,6 +525,40 @@ pub(super) fn sub_grid_holding(
 /// A row of four voxels along x, from (3, 4, 5).
 pub(super) fn row() -> Vec<IVec3> {
     (3..7).map(|x| IVec3::new(x, 4, 5)).collect()
+}
+
+#[test]
+fn lifting_glass_moves_it_into_the_sub_grid() {
+    let mut app = lift_app();
+    run(&mut app, |voxel_world| {
+        for position in row() {
+            voxel_world.set_voxel(position, WorldVoxel::Solid(GLASS));
+        }
+    });
+    app.update();
+
+    let (entity, read) = lift_and_read_back(
+        &mut app,
+        Grid::World,
+        IVec3::new(3, 4, 5),
+        IVec3::new(7, 5, 6),
+    );
+
+    assert_eq!(
+        read.iter().map(|(p, v, _)| (*p, *v)).collect::<Vec<_>>(),
+        row()
+            .into_iter()
+            .map(|p| (p, WorldVoxel::Solid(GLASS)))
+            .collect::<Vec<_>>()
+    );
+    for (position, voxel, back) in read {
+        assert_eq!(back, voxel, "{position}");
+    }
+    until_lifted(&mut app, entity);
+    let world: Vec<WorldVoxel> = run(&mut app, |voxel_world| {
+        row().iter().map(|p| voxel_world.get_voxel(*p)).collect()
+    });
+    assert_eq!(world, vec![WorldVoxel::Air; 4]);
 }
 
 #[test]
