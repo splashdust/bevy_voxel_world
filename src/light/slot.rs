@@ -252,7 +252,7 @@ impl FacesSee {
 
 /// What a chunk's faces read from its own open voxels, given its `light`.
 pub(crate) fn own_faces_see(light: &ChunkLight) -> FacesSee {
-    let Occupancy::Mixed(solid) = &light.inputs.occupancy else {
+    let Occupancy::Mixed(solid) = light.inputs.solid() else {
         return FacesSee::default();
     };
     let touching = touching_open(solid);
@@ -350,8 +350,8 @@ impl ChunkBorders {
             for_lamps_on(&light.inputs.emissive, face, |_, _, _| on = true);
             on
         });
-        let uniform = match (&light.inputs.occupancy, &light.sky, &light.voxel) {
-            (Occupancy::Solid, _, _) => Some((0, 0)),
+        let uniform = match (light.inputs.opaque(), &light.sky, &light.voxel) {
+            (Occupancy::Full, _, _) => Some((0, 0)),
             (_, ChunkLevels::Uniform(0), ChunkLevels::Uniform(0)) => Some((0, 0)),
             (Occupancy::Open, ChunkLevels::Uniform(sky), ChunkLevels::Uniform(voxel)) => {
                 Some((*sky, *voxel))
@@ -442,7 +442,7 @@ pub(crate) fn own_colors_seen(
     light: &ChunkLight,
     lamp_color: impl Fn(u16) -> u16,
 ) -> Seen<u16> {
-    let Occupancy::Mixed(solid) = &light.inputs.occupancy else {
+    let Occupancy::Mixed(solid) = light.inputs.solid() else {
         return Seen::Nothing;
     };
     let seen = colors_seen(light, &touching_open(solid));
@@ -458,11 +458,11 @@ pub(crate) fn open_colors_seen(
     light: &ChunkLight,
     lamp_color: impl Fn(u16) -> u16,
 ) -> Seen<u16> {
-    let Some(open) = open_voxels(&light.inputs.occupancy) else {
+    let Some(open) = open_voxels(light.inputs.opaque()) else {
         return Seen::Nothing;
     };
     let seen = colors_seen(light, &open);
-    match &light.inputs.occupancy {
+    match light.inputs.solid() {
         Occupancy::Mixed(solid) => lamps_seen(light, solid, seen, lamp_color),
         _ => seen,
     }
@@ -675,7 +675,7 @@ pub(crate) fn slot_bytes(light: &ChunkLight) -> Box<[u8]> {
     for y in 0..CHUNK {
         for x in 0..CHUNK {
             let column = x + y * CHUNK;
-            let open = !light.inputs.occupancy.solid_column(x, y);
+            let open = !light.inputs.opaque().column(x, y);
             let row = 1 + (x + 1) * SIDE + (y + 1) * SIDE * SIDE;
             for shift in (0..CHUNK).step_by(8) {
                 let open_byte = (open >> shift) as usize & 0xFF;
@@ -818,7 +818,7 @@ pub(crate) fn border_plane(
         return converted_border_plane(light, face, precision);
     }
     let mut plane = vec![0; PLANE_TEXELS * texel_bytes(precision)].into_boxed_slice();
-    let occupancy = &light.inputs.occupancy;
+    let opaque = light.inputs.opaque();
     let side = if face as usize & 1 == 1 { CHUNK - 1 } else { 0 };
     // Puts 8 texels from `sky` and `voxel`, which hold a level in each byte.
     // The first goes at `texel`, and each next one `step` texels further on.
@@ -838,7 +838,7 @@ pub(crate) fn border_plane(
                     _ => (u, side),
                 };
                 let column = x + y * CHUNK;
-                let open = !occupancy.solid_column(x, y);
+                let open = !opaque.column(x, y);
                 for shift in (0..CHUNK).step_by(8) {
                     let open = (open >> shift) as usize & 0xFF;
                     let sky = levels(&light.sky, column, shift, open);
@@ -855,7 +855,7 @@ pub(crate) fn border_plane(
             for y in 0..CHUNK {
                 let row = y * CHUNK;
                 let open = (0..CHUNK).fold(0u32, |open, x| {
-                    open | ((!occupancy.solid_column(x, y) >> side) & 1) << x
+                    open | ((!opaque.column(x, y) >> side) & 1) << x
                 });
                 let sky = gathered(&light.sky, row, side);
                 let voxel = gathered(&light.voxel, row, side);
@@ -957,9 +957,9 @@ fn for_border_voxels(
             planes.iter().fold(0, |lit, plane| lit | plane[column])
         }
     };
-    let occupancy = &light.inputs.occupancy;
+    let opaque = light.inputs.opaque();
     let mut column = |x: usize, y: usize, on_face: u32| {
-        let mut voxels = on_face & !occupancy.solid_column(x, y);
+        let mut voxels = on_face & !opaque.column(x, y);
         if voxels != 0 {
             voxels &= lit_in(x + y * CHUNK);
         }
@@ -1022,7 +1022,7 @@ pub(crate) fn color_slot_bytes(
     lamp_color: impl Fn(u16) -> u16,
 ) -> Box<[u8]> {
     let mut bytes = vec![0u8; SLOT_TEXELS * COLOR_TEXEL_BYTES].into_boxed_slice();
-    if let Some(open) = open_voxels(&light.inputs.occupancy) {
+    if let Some(open) = open_voxels(light.inputs.opaque()) {
         let lit = lit_voxels(&light.voxel, &open, None);
         for_each_voxel(&lit, |x, y, z| {
             let cell = UVec3::new(x as u32 + 1, y as u32 + 1, z as u32 + 1);
@@ -1097,7 +1097,7 @@ pub(crate) fn across_voxels(
     let back = face.opposite();
     let solid = rows(|u, v| {
         let (x, y, z) = face.voxel(u, v);
-        own.occupancy.is_solid(x, y, z)
+        own.solid().holds(x, y, z)
     });
     let mut voxels: Box<Plane> = Box::new([0; CHUNK * CHUNK]);
     if solid.iter().all(|row| *row == 0) {
@@ -1110,7 +1110,7 @@ pub(crate) fn across_voxels(
             let u = cells.trailing_zeros() as usize;
             cells &= cells - 1;
             let (x, y, z) = back.voxel(u, v);
-            if !neighbour.occupancy.is_solid(x, y, z) {
+            if !neighbour.solid().holds(x, y, z) {
                 voxels[x + y * CHUNK] |= 1 << z;
             }
         }
@@ -1122,13 +1122,13 @@ pub(crate) fn across_voxels(
 /// columns along z like a [`Plane`].
 pub(crate) fn border_voxels(inputs: &LightInputs, face: Face) -> Box<Plane> {
     let mut voxels: Box<Plane> = Box::new([0; CHUNK * CHUNK]);
-    if let Occupancy::Solid = inputs.occupancy {
+    if let Occupancy::Full = inputs.opaque() {
         return voxels;
     }
     for v in 0..CHUNK {
         for u in 0..CHUNK {
             let (x, y, z) = face.voxel(u, v);
-            if !inputs.occupancy.is_solid(x, y, z) {
+            if !inputs.opaque().holds(x, y, z) {
                 voxels[x + y * CHUNK] |= 1 << z;
             }
         }
@@ -1149,14 +1149,14 @@ fn across_levels(
     let back = face.opposite();
     let solid = rows(|u, v| {
         let (x, y, z) = face.voxel(u, v);
-        own.occupancy.is_solid(x, y, z)
+        own.solid().holds(x, y, z)
     });
     if solid.iter().all(|row| *row == 0) {
         return FacesSee::default();
     }
     let open = rows(|u, v| {
         let (x, y, z) = back.voxel(u, v);
-        !neighbour.inputs.occupancy.is_solid(x, y, z)
+        !neighbour.inputs.solid().holds(x, y, z)
     });
     let near = spread(solid);
     let mut lamps = [0u32; CHUNK];
@@ -1190,7 +1190,7 @@ fn across_levels(
 /// open voxels touching a solid voxel of the chunk lit by `light`. Both are
 /// in steps of the precision of the light.
 pub(crate) fn most_common(light: &ChunkLight) -> (u8, u8) {
-    let touching = match &light.inputs.occupancy {
+    let touching = match light.inputs.solid() {
         Occupancy::Mixed(solid) => Some(touching_open(solid)),
         _ => None,
     };
@@ -1198,13 +1198,13 @@ pub(crate) fn most_common(light: &ChunkLight) -> (u8, u8) {
     (level(&light.sky), level(&light.voxel))
 }
 
-/// The open voxels of a chunk of `occupancy`, as columns along z like a
-/// [`Plane`], or `None` for a chunk with none.
-pub(crate) fn open_voxels(occupancy: &Occupancy) -> Option<Box<Plane>> {
-    match occupancy {
+/// The voxels of a chunk outside `set`, as columns along z like a [`Plane`],
+/// or `None` for a chunk with none.
+pub(crate) fn open_voxels(set: &Occupancy) -> Option<Box<Plane>> {
+    match set {
         Occupancy::Open => Some(Box::new([!0; CHUNK * CHUNK])),
-        Occupancy::Solid => None,
-        Occupancy::Mixed(solid) => Some(Box::new(solid.map(|column| !column))),
+        Occupancy::Full => None,
+        Occupancy::Mixed(held) => Some(Box::new(held.map(|column| !column))),
     }
 }
 
@@ -1213,7 +1213,7 @@ pub(crate) fn open_voxels(occupancy: &Occupancy) -> Option<Box<Plane>> {
 ///
 /// Unlike [`own_faces_see`], it reads open voxels far from any solid too.
 pub(crate) fn open_voxels_see(light: &ChunkLight) -> (Seen, Seen) {
-    let Some(open) = open_voxels(&light.inputs.occupancy) else {
+    let Some(open) = open_voxels(light.inputs.opaque()) else {
         return (Seen::Nothing, Seen::Nothing);
     };
     (seen_over(&light.sky, &open), seen_over(&light.voxel, &open))
@@ -1228,9 +1228,9 @@ pub(crate) fn border_sees(
     face: Face,
     precision: LightPrecision,
 ) -> (Seen, Seen) {
-    let occupancy = &light.inputs.occupancy;
+    let opaque = light.inputs.opaque();
     let (mut sky, mut voxel) = (Seen::Nothing, Seen::Nothing);
-    if let Occupancy::Solid = occupancy {
+    if let Occupancy::Full = opaque {
         return (sky, voxel);
     }
     let level = |levels: &ChunkLevels, (x, y, z)| {
@@ -1240,7 +1240,7 @@ pub(crate) fn border_sees(
         for u in 0..CHUNK {
             let voxel_at = face.voxel(u, v);
             let (x, y, z) = voxel_at;
-            if occupancy.is_solid(x, y, z) {
+            if opaque.holds(x, y, z) {
                 continue;
             }
             sky = sky.join(level(&light.sky, voxel_at));
@@ -1261,7 +1261,7 @@ pub(crate) fn border_sees(
 /// an open chunk lit voxel by voxel gets its own most common level, and not
 /// 0. Its cost grows with the open voxels of the chunk.
 pub(crate) fn most_common_open(light: &ChunkLight) -> (u8, u8) {
-    let open = open_voxels(&light.inputs.occupancy);
+    let open = open_voxels(light.inputs.opaque());
     let level = |levels| most_common_over(levels, open.as_deref(), light.precision);
     (level(&light.sky), level(&light.voxel))
 }
@@ -1275,7 +1275,7 @@ pub(crate) fn most_common_open(light: &ChunkLight) -> (u8, u8) {
 #[cfg(feature = "sub_grids")]
 pub(crate) fn most_common_open_color(light: &ChunkLight, level: u8) -> u16 {
     use super::color::WHITE;
-    let Some(open) = open_voxels(&light.inputs.occupancy) else {
+    let Some(open) = open_voxels(light.inputs.opaque()) else {
         return WHITE;
     };
     let mut counts = Vec::new();
@@ -1374,7 +1374,7 @@ mod tests {
         mixed.set(0, 0, 0, true);
         mixed.normalize();
         for light in [
-            light(Occupancy::Solid, 15, 3),
+            light(Occupancy::Full, 15, 3),
             light(Occupancy::Open, 15, 3),
             light(Occupancy::Open, 9, 0),
             light(mixed, 0, 0),
@@ -1563,7 +1563,7 @@ mod tests {
                         });
                         let expected = if let Some(lamp) = lamp {
                             lamp_color(lamp.material())
-                        } else if light.inputs.occupancy.is_solid(x, y, z)
+                        } else if light.inputs.opaque().holds(x, y, z)
                             || (scatter(x, y, z) >> 8) & 15 == 0
                         {
                             0
@@ -1596,7 +1596,7 @@ mod tests {
                     let h = scatter(x, y, z);
                     let (levels, color) = if let Some(lamp) = lamp {
                         (12 | 15 << 4, lamp_color(lamp.material()))
-                    } else if light.inputs.occupancy.is_solid(x, y, z) {
+                    } else if light.inputs.opaque().holds(x, y, z) {
                         (0, 0)
                     } else {
                         let voxel = (h >> 8) & 15;
@@ -1662,7 +1662,7 @@ mod tests {
 
     #[test]
     fn a_solid_chunk_has_no_open_voxel_to_report() {
-        let light = light(Occupancy::Solid, ChunkLevels::Planes(planes_of(9)), 0);
+        let light = light(Occupancy::Full, ChunkLevels::Planes(planes_of(9)), 0);
         assert_eq!(open_voxels_see(&light), (Seen::Nothing, Seen::Nothing));
     }
 

@@ -113,6 +113,7 @@ use bevy::prelude::*;
 use super::color::{EmissionTable, RunMixer, WHITE};
 use super::config::{LightPrecision, LightShape};
 use super::faces::Face;
+use super::inputs::is_opaque;
 use super::kernel::{LightBox, Plane, Row, Seed, TwoWords, MAX_ONE_WORD_REACH};
 use super::levels::LevelScale;
 use super::sky::{Columns, SkyRule, WALK_BUDGET};
@@ -345,7 +346,7 @@ impl<I: Copy + PartialEq> Cells<I> {
         let voxels = match (&chunk.fill_type, &chunk.voxels) {
             (FillType::Empty, _) => return uniform(true),
             // A chunk whose padding is solid too lights no cell.
-            (FillType::Uniform(voxel), _) => return uniform(!voxel.is_solid()),
+            (FillType::Uniform(voxel), _) => return uniform(!is_opaque(voxel)),
             (FillType::Mixed, Some(voxels)) => voxels,
             (FillType::Mixed, None) => unreachable!("a mixed chunk stores its voxels"),
         };
@@ -375,11 +376,11 @@ impl<I: Copy + PartialEq> Cells<I> {
                     let rx = &ranges[0][x];
                     let middle = at(rx.middle, ry.middle, rz.middle);
                     let is_open = if rx.single() && ry.single() && rz.single() {
-                        !middle.is_solid()
+                        !is_opaque(&middle)
                     } else {
                         (rz.low..=rz.high).any(|dz| {
                             (ry.low..=ry.high).any(|dy| {
-                                (rx.low..=rx.high).any(|dx| !at(dx, dy, dz).is_solid())
+                                (rx.low..=rx.high).any(|dx| !is_opaque(&at(dx, dy, dz)))
                             })
                         })
                     };
@@ -791,7 +792,7 @@ pub(crate) fn cell_is_open<I: Copy + PartialEq>(
 ) -> bool {
     let voxels = match (&chunk.fill_type, &chunk.voxels) {
         (FillType::Empty, _) => return true,
-        (FillType::Uniform(voxel), _) => return !voxel.is_solid(),
+        (FillType::Uniform(voxel), _) => return !is_opaque(voxel),
         (FillType::Mixed, Some(voxels)) => voxels,
         (FillType::Mixed, None) => unreachable!("a mixed chunk stores its voxels"),
     };
@@ -803,7 +804,7 @@ pub(crate) fn cell_is_open<I: Copy + PartialEq>(
     (rz.low..=rz.high).any(|z| {
         (ry.low..=ry.high).any(|y| {
             (rx.low..=rx.high).any(|x| {
-                !voxels[x as usize + y as usize * row + z as usize * slab].is_solid()
+                !is_opaque(&voxels[x as usize + y as usize * row + z as usize * slab])
             })
         })
     })
@@ -1033,7 +1034,11 @@ impl<I: Copy + PartialEq> CoarseWalk<I> {
     /// Which of the chunk's interior columns set in `open` sky light falls
     /// into, bit `z` of word `x` as in `open`.
     fn answer(self, open: &Columns, settings: &LightTaskSettings<I>) -> Columns {
-        if self.rows.iter().any(|(_, hinted)| *hinted == Hinted::Solid) {
+        if self
+            .rows
+            .iter()
+            .any(|(_, hinted)| *hinted == Hinted::Opaque)
+        {
             return [0; CHUNK];
         }
         let rows: Vec<i32> = self
@@ -1078,7 +1083,7 @@ impl<I: Copy + PartialEq> CoarseWalk<I> {
                     made += 1;
                     let edit = self.edits.as_ref().and_then(|edits| edits.get(at));
                     let voxel = edit.unwrap_or_else(|| lookups.lookup(at));
-                    !voxel.is_solid()
+                    !is_opaque(&voxel)
                 });
                 if clear {
                     for x in xs {

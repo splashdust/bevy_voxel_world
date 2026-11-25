@@ -98,7 +98,7 @@ use bevy::prelude::*;
 
 use super::fill::{cell_bit, open_cells, CELL};
 use super::hinted::air_inputs;
-use super::inputs::{uniform_emission, EmissiveVoxel, LightInputs};
+use super::inputs::{is_opaque, uniform_emission, EmissiveVoxel, LightInputs};
 use super::probe::SkyProbes;
 use super::relight::LightWork;
 use super::sky::{walkable, Columns, SkyRule};
@@ -289,7 +289,7 @@ pub(crate) fn relight_edits<C: VoxelWorldConfig>(
                 };
                 let inputs = &chunk.light.inputs;
                 if inputs.ring
-                    || !matches!(inputs.occupancy, super::inputs::Occupancy::Open)
+                    || !matches!(inputs.solid(), super::inputs::Occupancy::Open)
                 {
                     continue;
                 }
@@ -310,10 +310,10 @@ pub(crate) fn relight_edits<C: VoxelWorldConfig>(
         }
     }
 
-    // The edited chunks' inputs, and the columns whose solids changed.
+    // The edited chunks' inputs, and the columns whose opaque voxels changed.
     let mut current: HashSet<IVec3> = HashSet::new();
     let mut columns: Vec<(IVec3, usize, usize)> = Vec::new();
-    let mut old_occupancy = HashMap::new();
+    let mut old_opaque = HashMap::new();
     for (position, voxels) in &by_chunk {
         let count = edits.edit_stamp(*position);
         let before = sequence_before(*position);
@@ -323,13 +323,12 @@ pub(crate) fn relight_edits<C: VoxelWorldConfig>(
             let air = air_inputs(*position, &edits, emission, old.columns.clone());
             for p in voxels {
                 let local = local(*p);
-                if old.occupancy.is_solid(local.x, local.y, local.z)
-                    != voxel(*p).is_solid()
+                if old.opaque().holds(local.x, local.y, local.z) != is_opaque(&voxel(*p))
                 {
                     columns.push((*position, local.x, local.z));
                 }
             }
-            old_occupancy.insert(*position, old.occupancy.solid_columns());
+            old_opaque.insert(*position, old.opaque().columns_along_y());
             view.air.insert(in_world(*position), air);
             relight.insert(*position);
             current.insert(*position);
@@ -359,8 +358,8 @@ pub(crate) fn relight_edits<C: VoxelWorldConfig>(
         for p in voxels {
             let local = local(*p);
             let new = voxel(*p);
-            if occupancy.is_solid(local.x, local.y, local.z) != new.is_solid() {
-                occupancy.set(local.x, local.y, local.z, new.is_solid());
+            if occupancy.holds(local.x, local.y, local.z) != is_opaque(&new) {
+                occupancy.set(local.x, local.y, local.z, is_opaque(&new));
                 columns.push((*position, local.x, local.z));
             }
             let (x, y, z) = (local.x as u8, local.y as u8, local.z as u8);
@@ -389,7 +388,7 @@ pub(crate) fn relight_edits<C: VoxelWorldConfig>(
             }
         }
         occupancy.normalize();
-        old_occupancy.insert(*position, old.occupancy.solid_columns());
+        old_opaque.insert(*position, old.opaque().columns_along_y());
         let inputs = LightInputs {
             occupancy,
             emissive: emissive.into(),
@@ -414,11 +413,11 @@ pub(crate) fn relight_edits<C: VoxelWorldConfig>(
         columns.sort_by_key(|(position, x, z)| (position.to_array(), *x, *z));
         columns.dedup();
         // The columns of each edited chunk holding a voxel the commit made
-        // solid, worked out once per chunk rather than once per column.
+        // opaque, worked out once per chunk rather than once per column.
         let mut placed_columns: HashMap<IVec3, Columns> = HashMap::new();
         for (position, voxels) in &by_chunk {
             let placed = placed_columns.entry(*position).or_insert([0; CHUNK]);
-            for p in voxels.iter().filter(|p| voxel(**p).is_solid()) {
+            for p in voxels.iter().filter(|p| is_opaque(&voxel(**p))) {
                 let local = local(*p);
                 placed[local.x] |= 1 << local.z;
             }
@@ -428,16 +427,16 @@ pub(crate) fn relight_edits<C: VoxelWorldConfig>(
         let mut flips = Vec::new();
         for (position, x, z) in &columns {
             let mask = masks.entry(*position).or_insert_with(|| {
-                if let Some(old) = old_occupancy.get(position) {
+                if let Some(old) = old_opaque.get(position) {
                     return Some(*old);
                 }
                 sequence_before(*position)
                     .and_then(|before| record.get(*position, before))
             });
             let placed = placed_columns[position][*x] >> *z & 1 == 1;
-            // Whether the column holds a solid now, or `None` if nothing
-            // tells: at an unloaded position the record doesn't hold, its
-            // voxels are left for a sky probe to look up.
+            // Whether the column holds an opaque voxel now, or `None` if
+            // nothing tells: at an unloaded position the record doesn't hold,
+            // its voxels are left for a sky probe to look up.
             let blocked = if current.contains(position) {
                 Some(column_blocked_in(
                     view.inputs(in_world(*position)).unwrap(),
@@ -472,9 +471,9 @@ pub(crate) fn relight_edits<C: VoxelWorldConfig>(
         for (position, mask) in &masks {
             let count = edits.edit_stamp(*position);
             if current.contains(position) {
-                let occupancy = &view.inputs(in_world(*position)).unwrap().occupancy;
-                let open = record.keeps_cells().then(|| open_cells(occupancy));
-                record.insert(*position, &occupancy.solid_columns(), open, count);
+                let inputs = view.inputs(in_world(*position)).unwrap();
+                let open = record.keeps_cells().then(|| open_cells(inputs.solid()));
+                record.insert(*position, &inputs.opaque().columns_along_y(), open, count);
             } else if let Some(mask) = mask {
                 // A placed solid closes its cell. A dug voxel may open its
                 // cell, which only reading the rest of the cell can tell, so
@@ -517,7 +516,7 @@ pub(crate) fn relight_edits<C: VoxelWorldConfig>(
             let hint = configuration.chunk_fill_hint(ChunkKey::new(above, 0));
             match Hinted::of(hint, edits.stamp_has_edits(count)) {
                 Hinted::Air => Some(false),
-                Hinted::Solid => Some(true),
+                Hinted::Opaque => Some(true),
                 Hinted::Unknown => None,
             }
         };
@@ -663,11 +662,10 @@ fn open_light(view: &View, p: IVec3) -> Option<bool> {
     let local = local(p);
     let Some(chunk) = view.get(&chunk_containing(p)) else {
         let air = view.air.get(&in_world(chunk_containing(p)))?;
-        return (!air.inputs.occupancy.is_solid(local.x, local.y, local.z))
-            .then_some(true);
+        return (!air.inputs.solid().holds(local.x, local.y, local.z)).then_some(true);
     };
     let light = &chunk.light;
-    if light.inputs.occupancy.is_solid(local.x, local.y, local.z) {
+    if light.inputs.solid().holds(local.x, local.y, local.z) {
         return None;
     }
     Some(
@@ -688,9 +686,10 @@ fn emits(view: &View, p: IVec3) -> bool {
         .any(|emitter| emitter.at() == (local.x as u8, local.y as u8, local.z as u8))
 }
 
-/// Whether the column at `x`, `z` of the chunk with `inputs` holds a solid.
+/// Whether the column at `x`, `z` of the chunk with `inputs` holds an opaque
+/// voxel.
 fn column_blocked_in(inputs: &LightInputs, x: usize, z: usize) -> bool {
-    (0..CHUNK).any(|y| inputs.occupancy.is_solid(x, y, z))
+    (0..CHUNK).any(|y| inputs.opaque().holds(x, y, z))
 }
 
 /// The voxel lookups in `lookups`, made from `world`'s delegate if there are
@@ -702,9 +701,9 @@ fn made<'a, C: VoxelWorldConfig>(
     lookups.get_or_insert_with(|| ChunkLookups::new(world.voxel_lookup_delegate()))
 }
 
-/// Whether the column at `x`, `z` of the chunk position `position` holds a
-/// solid, looked up through `lookups` and voxel edits `edits`: at most 32
-/// lookups.
+/// Whether the column at `x`, `z` of the chunk position `position` holds an
+/// opaque voxel, looked up through `lookups` and voxel edits `edits`: at most
+/// 32 lookups.
 fn column_looked_up<I: Copy + PartialEq>(
     lookups: &mut ChunkLookups<I>,
     edits: &crate::voxel_edits::VoxelEditReader<I>,
@@ -715,9 +714,7 @@ fn column_looked_up<I: Copy + PartialEq>(
     let min = position * CHUNK_SIZE_I;
     (0..CHUNK_SIZE_I).any(|y| {
         let at = min + IVec3::new(x as i32, y, z as i32);
-        edit_step(edits, at)
-            .unwrap_or_else(|| lookups.lookup(at))
-            .is_solid()
+        is_opaque(&edit_step(edits, at).unwrap_or_else(|| lookups.lookup(at)))
     })
 }
 

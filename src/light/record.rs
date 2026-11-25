@@ -1,5 +1,5 @@
-//! The sky record: which columns of each level-0 chunk position hold a solid
-//! voxel, for the chunk positions a world has seen.
+//! The sky record: which columns of each level-0 chunk position hold an opaque
+//! voxel voxel, for the chunk positions a world has seen.
 //!
 //! A chunk's column answer is the AND of the masks of the positions in its
 //! sky rule's window: a column is clear only where no position above holds a
@@ -44,12 +44,12 @@ const CELL_BYTES: usize = std::mem::size_of::<PositionCells>();
 /// worth of mixed positions.
 pub(crate) const MIN_CAP: usize = 16 * (ENTRY_BYTES + MASK_BYTES);
 
-/// Which columns of a chunk position hold a solid voxel.
+/// Which columns of a chunk position hold an opaque voxel.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Mask {
-    /// No column holds a solid.
+    /// No column holds an opaque voxel.
     Clear,
-    /// Every column holds a solid.
+    /// Every column holds an opaque voxel.
     Blocked,
     Mixed(Box<Columns>),
 }
@@ -207,9 +207,9 @@ impl SkyRecord {
         self.generation
     }
 
-    /// The columns holding a solid at `position`, or `None` if the record
-    /// doesn't hold the position, or holds a mask made before the edit stamp
-    /// moved from `edits`.
+    /// The columns holding an opaque voxel at `position`, or `None` if the
+    /// record doesn't hold the position, or holds a mask made before the edit
+    /// stamp moved from `edits`.
     pub fn get(&mut self, position: IVec3, edits: u64) -> Option<Columns> {
         let entry = self.entries.get_mut(&position)?;
         if entry.edits != edits {
@@ -224,9 +224,9 @@ impl SkyRecord {
         Some(columns)
     }
 
-    /// Records the columns holding a solid at `position`, read at edit stamp
-    /// `edits`, forgetting the least recently used positions if the record
-    /// grows past its cap.
+    /// Records the columns holding an opaque voxel at `position`, read at edit
+    /// stamp `edits`, forgetting the least recently used positions if the
+    /// record grows past its cap.
     ///
     /// With sky fill on, `open` holds the position's open cells, if known.
     /// Their direct sky is recorded later, with

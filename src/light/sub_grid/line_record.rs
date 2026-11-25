@@ -1,5 +1,5 @@
-//! The line record: which lines of each of a sub-grid's chunks hold a solid,
-//! along each of the sub-grid's three axes.
+//! The line record: which lines of each of a sub-grid's chunks hold an opaque
+//! voxel, along each of the sub-grid's three axes.
 //!
 //! Enclosure starts from the voxels where a line along one of the sub-grid's
 //! axes leaves the sub-grid without meeting one of its voxels. A voxel's
@@ -15,8 +15,8 @@
 //!
 //! When an edit changes a sub-grid's voxels, [`LineRecord::edit`] updates the
 //! masks and works out which voxels' line tests flipped, as spans on the rows
-//! through the edited voxels. Usually few flip: a solid placed on a row that
-//! already holds solids on both sides of it flips nothing.
+//! through the edited voxels. Usually few flip: an opaque voxel placed on a row
+//! that already holds opaque voxels on both sides of it flips nothing.
 //!
 //! The record is for sub-grids only. World light never reads it.
 
@@ -98,23 +98,23 @@ impl Direction {
 /// line at (u, v) across that axis.
 type Mask = [u32; CHUNK];
 
-/// Which lines of one chunk hold a solid, along each of the three axes.
+/// Which lines of one chunk hold an opaque voxel, along each of the three axes.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct ChunkLines {
     masks: [Mask; 3],
 }
 
 impl ChunkLines {
-    /// The lines of a chunk whose voxels at chunk-local positions are solid
-    /// where `solid` says so. Reads every voxel of the chunk.
+    /// The lines of a chunk whose voxels at chunk-local positions are opaque
+    /// where `opaque` says so. Reads every voxel of the chunk.
     #[cfg(test)]
-    pub fn of(solid: impl Fn(UVec3) -> bool) -> Self {
+    pub fn of(opaque: impl Fn(UVec3) -> bool) -> Self {
         let mut lines = Self::default();
         for x in 0..CHUNK_SIZE_I {
             for y in 0..CHUNK_SIZE_I {
                 for z in 0..CHUNK_SIZE_I {
                     let voxel = IVec3::new(x, y, z);
-                    if solid(voxel.as_uvec3()) {
+                    if opaque(voxel.as_uvec3()) {
                         for axis in Axis::ALL {
                             lines.set(axis, axis.split(voxel).1.as_uvec2(), true);
                         }
@@ -125,11 +125,11 @@ impl ChunkLines {
         lines
     }
 
-    /// The lines of a chunk whose solid voxels are at the chunk-local
-    /// positions `solids`. Its cost grows with the solids.
-    pub fn of_solids(solids: impl IntoIterator<Item = UVec3>) -> Self {
+    /// The lines of a chunk whose opaque voxels are at the chunk-local
+    /// positions `opaque`. Its cost grows with the opaque voxels.
+    pub fn of_opaque(opaque: impl IntoIterator<Item = UVec3>) -> Self {
         let mut lines = Self::default();
-        for voxel in solids {
+        for voxel in opaque {
             for axis in Axis::ALL {
                 lines.set(axis, axis.split(voxel.as_ivec3()).1.as_uvec2(), true);
             }
@@ -137,8 +137,8 @@ impl ChunkLines {
         lines
     }
 
-    /// Whether the line along `axis` at chunk-local `line` across it holds a
-    /// solid.
+    /// Whether the line along `axis` at chunk-local `line` across it holds an
+    /// opaque voxel.
     pub fn holds(&self, axis: Axis, line: UVec2) -> bool {
         self.masks[axis.index()][line.x as usize] & (1 << line.y) != 0
     }
@@ -158,7 +158,8 @@ impl ChunkLines {
     }
 }
 
-/// Which of a voxel's six lines leave the sub-grid without meeting a solid.
+/// Which of a voxel's six lines leave the sub-grid without meeting an opaque
+/// voxel.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct OpenLines(u8);
 
@@ -202,7 +203,8 @@ impl Flip {
 /// The line record of one sub-grid.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct LineRecord {
-    /// The chunks holding a solid on some line, by level-0 chunk position.
+    /// The chunks holding an opaque voxel on some line, by level-0 chunk
+    /// position.
     chunks: HashMap<IVec3, ChunkLines>,
     /// The smallest and largest positions in `chunks`, if any.
     bounds: Option<(IVec3, IVec3)>,
@@ -228,14 +230,14 @@ impl LineRecord {
 
     /// The six line tests of the voxel at grid position `voxel`.
     ///
-    /// `solid` says whether a voxel of the sub-grid is solid, and is asked only
-    /// about the voxels of `voxel`'s own chunk. Past that chunk, each test
+    /// `opaque` says whether a voxel of the sub-grid is opaque, and is asked
+    /// only about the voxels of `voxel`'s own chunk. Past that chunk, each test
     /// reads the record along the row of chunks, where a missing chunk counts
     /// as empty. The cost grows with the sub-grid's extent in chunks.
-    pub fn open_lines(&self, voxel: IVec3, solid: impl Fn(IVec3) -> bool) -> OpenLines {
+    pub fn open_lines(&self, voxel: IVec3, opaque: impl Fn(IVec3) -> bool) -> OpenLines {
         let mut open = OpenLines::default();
         for direction in Direction::ALL {
-            if self.line_is_open(voxel, direction, &solid) {
+            if self.line_is_open(voxel, direction, &opaque) {
                 open.0 |= direction.bit();
             }
         }
@@ -246,7 +248,7 @@ impl LineRecord {
         &self,
         voxel: IVec3,
         direction: Direction,
-        solid: impl Fn(IVec3) -> bool,
+        opaque: impl Fn(IVec3) -> bool,
     ) -> bool {
         let axis = direction.axis;
         let (along, across) = axis.split(voxel);
@@ -254,7 +256,7 @@ impl LineRecord {
         let chunk_along = along >> CHUNK_SHIFT;
         let mut t = along + step;
         while t >> CHUNK_SHIFT == chunk_along {
-            if solid(axis.join(t, across)) {
+            if opaque(axis.join(t, across)) {
                 return false;
             }
             t += step;
@@ -262,10 +264,10 @@ impl LineRecord {
         !self.row_holds_past(axis, across, chunk_along, direction.positive)
     }
 
-    /// Which lines along `axis` hold a solid in some chunk of the row of
-    /// chunks at chunk position `across` across the axis, past the chunk at
-    /// `chunk_along` in the given direction. Returns them as one mask: bit
-    /// `v` of word `u` for the chunk-local line at (u, v) across the axis.
+    /// Which lines along `axis` hold an opaque voxel in some chunk of the row
+    /// of chunks at chunk position `across` across the axis, past the chunk at
+    /// `chunk_along` in the given direction. Returns them as one mask: bit `v`
+    /// of word `u` for the chunk-local line at (u, v) across the axis.
     ///
     /// A chunk the record doesn't hold counts as empty. The cost grows with
     /// the sub-grid's extent in chunks along the axis.
@@ -297,7 +299,8 @@ impl LineRecord {
     }
 
     /// Whether a chunk of the row along `axis` through `across`, past the one
-    /// at `chunk_along` in the given direction, holds a solid on the row.
+    /// at `chunk_along` in the given direction, holds an opaque voxel on the
+    /// row.
     fn row_holds_past(
         &self,
         axis: Axis,
@@ -326,7 +329,7 @@ impl LineRecord {
     /// line tests it flipped.
     ///
     /// `changes` gives each edited voxel's grid position and whether it was
-    /// solid before the edit, and `solid` reads the sub-grid's voxels after
+    /// opaque before the edit, and `opaque` reads the sub-grid's voxels after
     /// it. The flips cover the rows through the edited voxels, the voxels of
     /// their own chunks included, within the chunks the record holds before
     /// or after the edit. A voxel outside those chunks has an open line on
@@ -338,14 +341,18 @@ impl LineRecord {
     pub fn edit(
         &mut self,
         changes: impl IntoIterator<Item = (IVec3, bool)>,
-        solid: impl Fn(IVec3) -> bool,
+        opaque: impl Fn(IVec3) -> bool,
     ) -> Vec<Flip> {
         let changed: HashMap<IVec3, bool> = changes
             .into_iter()
-            .filter(|(voxel, was_solid)| *was_solid != solid(*voxel))
+            .filter(|(voxel, was_opaque)| *was_opaque != opaque(*voxel))
             .collect();
-        let solid_before =
-            |voxel: IVec3| changed.get(&voxel).copied().unwrap_or_else(|| solid(voxel));
+        let opaque_before = |voxel: IVec3| {
+            changed
+                .get(&voxel)
+                .copied()
+                .unwrap_or_else(|| opaque(voxel))
+        };
         let rows: HashSet<Row> = changed
             .keys()
             .flat_map(|voxel| {
@@ -357,7 +364,7 @@ impl LineRecord {
             .collect();
         let ends_before: Vec<_> = rows
             .iter()
-            .map(|row| self.row_ends(*row, &solid_before))
+            .map(|row| self.row_ends(*row, &opaque_before))
             .collect();
         let bounds_before = self.bounds;
 
@@ -371,7 +378,7 @@ impl LineRecord {
                 let (along, across) = axis.split(*voxel);
                 let start = along & !(CHUNK_SIZE_I - 1);
                 let holds =
-                    (start..start + CHUNK_SIZE_I).any(|t| solid(axis.join(t, across)));
+                    (start..start + CHUNK_SIZE_I).any(|t| opaque(axis.join(t, across)));
                 lines.set(axis, Row { axis, across }.chunk_line().1, holds);
             }
         }
@@ -386,7 +393,7 @@ impl LineRecord {
         };
         let mut flips = Vec::new();
         for (row, before) in rows.iter().zip(ends_before) {
-            let after = self.row_ends(*row, &solid);
+            let after = self.row_ends(*row, &opaque);
             let bounds = row.axis.split(min).0 * CHUNK_SIZE_I
                 ..(row.axis.split(max).0 + 1) * CHUNK_SIZE_I;
             for positive in [false, true] {
@@ -397,9 +404,9 @@ impl LineRecord {
         flips
     }
 
-    /// The coordinates of the first and last solid on a row, reading the
-    /// record for which chunks hold it and `solid` within those chunks.
-    fn row_ends(&self, row: Row, solid: &impl Fn(IVec3) -> bool) -> Option<(i32, i32)> {
+    /// The coordinates of the first and last opaque voxel on a row, reading the
+    /// record for which chunks hold it and `opaque` within those chunks.
+    fn row_ends(&self, row: Row, opaque: &impl Fn(IVec3) -> bool) -> Option<(i32, i32)> {
         let (min, max) = self.bounds?;
         let axis = row.axis;
         let (row_chunk, line) = row.chunk_line();
@@ -408,17 +415,17 @@ impl LineRecord {
                 .get(&axis.join(*c, row_chunk))
                 .is_some_and(|lines| lines.holds(axis, line))
         };
-        let solid_at = |t: &i32| solid(axis.join(*t, row.across));
+        let opaque_at = |t: &i32| opaque(axis.join(*t, row.across));
         let voxels = |c: i32| c * CHUNK_SIZE_I..(c + 1) * CHUNK_SIZE_I;
         let chunks = axis.split(min).0..=axis.split(max).0;
         let first = chunks
             .clone()
             .filter(holds)
-            .find_map(|c| voxels(c).find(solid_at))?;
+            .find_map(|c| voxels(c).find(opaque_at))?;
         let last = chunks
             .rev()
             .filter(holds)
-            .find_map(|c| voxels(c).rev().find(solid_at))?;
+            .find_map(|c| voxels(c).rev().find(opaque_at))?;
         Some((first, last))
     }
 
@@ -470,13 +477,13 @@ impl Row {
 }
 
 /// The coordinates along a row whose line test in one direction flips when
-/// the row's first and last solid move from `before` to `after`, within
+/// the row's first and last opaque voxel move from `before` to `after`, within
 /// `bounds`.
 ///
-/// Toward larger coordinates a voxel's test is open past the row's last
-/// solid, and toward smaller ones before its first. So the tests that flip
-/// lie between the old and the new end, or from that end to the edge of
-/// `bounds` when the row held no solid before or holds none after.
+/// Toward larger coordinates a voxel's test is open past the row's last opaque
+/// voxel, and toward smaller ones before its first. So the tests that flip lie
+/// between the old and the new end, or from that end to the edge of `bounds`
+/// when the row held no opaque voxel before or holds none after.
 fn flipped_span(
     before: Option<(i32, i32)>,
     after: Option<(i32, i32)>,
@@ -608,7 +615,7 @@ mod tests {
 
     #[test]
     fn a_solid_two_chunks_along_a_row_blocks_the_line_past_an_empty_one() {
-        // The chunk between holds a solid, but not on the row.
+        // The chunk between holds an opaque voxel, but not on the row.
         let solids = Solids::from([IVec3::new(70, 5, 5), IVec3::new(40, 6, 5)]);
         let record = record_of(&solids);
 
@@ -815,8 +822,8 @@ mod tests {
             let flips = edit(&mut record, &mut solids, &edited, rng.random_bool(0.6));
             let (ends_before, ends_after) = (row_ends(&before), row_ends(&solids));
 
-            // A voxel outside the chunks holding a solid always has an open
-            // line, so its flips aren't reported. Only the rows holding a
+            // A voxel outside the chunks holding an opaque voxel always has an
+            // open line, so its flips aren't reported. Only the rows holding a
             // solid can flip, so every other test stays as it was.
             let Some((low, high)) = chunk_bounds(before.iter().chain(&solids)) else {
                 assert!(flips.is_empty());

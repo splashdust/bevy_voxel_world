@@ -56,6 +56,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use bevy::prelude::*;
 
 use super::config::Sky;
+use super::inputs::is_opaque;
 use crate::chunk::{ChunkData, FillType, CHUNK_SIZE_I, CHUNK_SIZE_U, PADDED_CHUNK_SIZE};
 use crate::configuration::{FillHint, VoxelLookupDelegate};
 use crate::level_0_reader::Hinted;
@@ -143,7 +144,7 @@ impl SkyRule {
 /// A chunk position above a chunk, as its walk reads it.
 pub(crate) struct Above<I> {
     hinted: Hinted,
-    /// The position's columns holding a solid, from the sky record.
+    /// The position's columns holding an opaque voxel, from the sky record.
     recorded: Option<Columns>,
     /// The voxel edits in the position, read before the world's lookups.
     edits: Option<crate::voxel_edits::EditBucket<I>>,
@@ -233,7 +234,11 @@ impl<I: Copy + PartialEq> SkyWalk<I> {
         }
         found.open = padding_row(chunk);
         let mut open = found.open;
-        if self.above.iter().any(|above| above.hinted == Hinted::Solid) {
+        if self
+            .above
+            .iter()
+            .any(|above| above.hinted == Hinted::Opaque)
+        {
             return (ColumnAnswer::none(), found);
         }
         for (known, above) in found.known.iter_mut().zip(&self.above) {
@@ -305,7 +310,7 @@ impl<I: Copy + PartialEq> SkyWalk<I> {
                             .as_ref()
                             .and_then(|edits| edits.get(at))
                             .unwrap_or_else(|| lookup(at, None));
-                        if voxel.is_solid() {
+                        if is_opaque(&voxel) {
                             *open &= !(1 << z);
                         }
                     }
@@ -341,7 +346,7 @@ pub(crate) fn padding_row<I: Copy + PartialEq>(chunk: &ChunkData<I>) -> Columns 
     match (&chunk.fill_type, &chunk.voxels) {
         (FillType::Empty, _) => [!0; CHUNK],
         (FillType::Uniform(voxel), _) => {
-            if voxel.is_solid() {
+            if is_opaque(voxel) {
                 [0; CHUNK]
             } else {
                 [!0; CHUNK]
@@ -353,7 +358,7 @@ pub(crate) fn padding_row<I: Copy + PartialEq>(chunk: &ChunkData<I>) -> Columns 
             for z in 0..CHUNK {
                 let row = 1 + top + (z + 1) * PADDED * PADDED;
                 for (x, voxel) in voxels[row..row + CHUNK].iter().enumerate() {
-                    open[x] |= (!voxel.is_solid() as u32) << z;
+                    open[x] |= (!is_opaque(voxel) as u32) << z;
                 }
             }
             open

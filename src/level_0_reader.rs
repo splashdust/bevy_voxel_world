@@ -70,7 +70,9 @@ pub(crate) fn hint_step<I>(hint: FillHint<I>) -> Option<WorldVoxel<I>> {
 pub(crate) enum Hinted {
     Unknown,
     Air,
-    Solid,
+    /// Every voxel of the chunk blocks light. A hint of a solid voxel says
+    /// so, since today every solid voxel blocks light.
+    Opaque,
 }
 
 #[cfg_attr(not(feature = "light_propagation"), allow(dead_code))]
@@ -80,7 +82,7 @@ impl Hinted {
         match hint {
             _ if edited => Hinted::Unknown,
             FillHint::Unknown => Hinted::Unknown,
-            FillHint::Uniform(voxel) if voxel.is_solid() => Hinted::Solid,
+            FillHint::Uniform(voxel) if voxel.is_solid() => Hinted::Opaque,
             FillHint::Uniform(_) => Hinted::Air,
         }
     }

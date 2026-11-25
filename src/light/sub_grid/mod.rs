@@ -112,7 +112,7 @@ use super::color::{unpack, ChunkColor, EmissionTable};
 use super::config::SubGridSky;
 use super::edit::{reach_of, within_reach, within_reach_of_box};
 use super::faces::FaceHashes;
-use super::inputs::{EmissiveVoxel, LightInputs, Occupancy};
+use super::inputs::{is_opaque, EmissiveVoxel, LightInputs, Occupancy};
 use super::levels::LightLevels;
 use super::relight::LightWork;
 use super::sky::ColumnAnswer;
@@ -398,7 +398,7 @@ fn inputs_of<I: Copy + PartialEq>(
         };
         let local = (at - min).as_uvec3();
         let (x, y, z) = (local.x as usize, local.y as usize, local.z as usize);
-        occupancy.set(x, y, z, true);
+        occupancy.set(x, y, z, is_opaque(&voxel));
         if let Some(emitter) = emission.get(material) {
             emissive.push(EmissiveVoxel::new(x as u8, y as u8, z as u8, emitter));
         }
@@ -443,7 +443,7 @@ fn inputs_updated<I: Copy + PartialEq>(
             _ => None,
         };
         let (x, y, z) = (local.x as usize, local.y as usize, local.z as usize);
-        occupancy.set(x, y, z, material.is_some());
+        occupancy.set(x, y, z, voxel.as_ref().is_some_and(is_opaque));
         placed.insert((x as u8, y as u8, z as u8), material);
     }
     occupancy.normalize();
@@ -487,7 +487,7 @@ impl<C: VoxelWorldConfig> LightSettings<C> {
         let local = (position - chunk * CHUNK_SIZE_I).as_uvec3();
         let (x, y, z) = (local.x as usize, local.y as usize, local.z as usize);
         let inputs = &light.inputs;
-        if inputs.occupancy.is_solid(x, y, z) {
+        if inputs.opaque().holds(x, y, z) {
             let emitter = inputs
                 .emissive
                 .iter()

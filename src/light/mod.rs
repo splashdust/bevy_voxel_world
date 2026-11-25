@@ -73,7 +73,7 @@ use coarse::{takes_coarse_path, CoarseSolved, CoarseTask, CoarseWalk};
 use config::{Emission, LightPropagation, Sky};
 use fill::driver::SkyFillWork;
 use fill::FillCells;
-use inputs::Occupancy;
+use inputs::{is_opaque, Occupancy};
 use levels::LevelScale;
 pub use levels::LightLevels;
 use probe::SkyProbes;
@@ -395,11 +395,11 @@ impl<C: VoxelWorldConfig> LightSettings<C> {
     ) -> Option<LightLevels> {
         let own = edits.reader().get(position);
         let open = match own {
-            Some(voxel) => !voxel.is_solid(),
+            Some(voxel) => !is_opaque(&voxel),
             None => {
                 let chunk = crate::chunk::chunk_containing(position);
                 match world.chunk_fill_hint(ChunkKey::new(chunk, 0)) {
-                    crate::configuration::FillHint::Uniform(voxel) => !voxel.is_solid(),
+                    crate::configuration::FillHint::Uniform(voxel) => !is_opaque(&voxel),
                     crate::configuration::FillHint::Unknown => return None,
                 }
             }
@@ -483,7 +483,7 @@ impl<C: VoxelWorldConfig> LightSettings<C> {
             .clone();
         let local = (position - chunk * crate::chunk::CHUNK_SIZE_I).as_uvec3();
         let (x, y, z) = (local.x as usize, local.y as usize, local.z as usize);
-        if light.inputs.occupancy.is_solid(x, y, z) {
+        if light.inputs.opaque().holds(x, y, z) {
             let emitter = light
                 .inputs
                 .emissive
@@ -1141,9 +1141,9 @@ fn relight_settings<C: VoxelWorldConfig>(
         .filter(|(position, chunk)| {
             sky_changed_at.contains(position)
                 || chunk.is_entry()
-                || match &chunk.light.inputs.occupancy {
+                || match chunk.light.inputs.opaque() {
                     Occupancy::Mixed(_) => true,
-                    Occupancy::Solid => emission_changed,
+                    Occupancy::Full => emission_changed,
                     Occupancy::Open => chunk_map
                         .get(&ChunkKey::new(*position, 0))
                         .is_some_and(|data| matches!(data.fill_type, FillType::Mixed)),
@@ -1163,7 +1163,7 @@ fn relight_settings<C: VoxelWorldConfig>(
             .iter()
             .filter(|(key, chunk)| {
                 !key.is_world()
-                    && (emission_changed || chunk.light.inputs.occupancy.has_open_voxel())
+                    && (emission_changed || chunk.light.inputs.opaque().has_open_voxel())
             })
             .map(|(key, _)| *key)
             .collect();

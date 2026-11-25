@@ -4,7 +4,7 @@
 //! The field learns a position's cells whenever the sky record takes in its
 //! voxels or forgets it, a chunk lands or retires there, or whether its
 //! columns are proved clear changes. A loaded chunk's open cells come from its
-//! occupancy and its direct sky from its own column answer, once no column
+//! solid voxels and its direct sky from its own column answer, once no column
 //! of it waits for sky probes. Any other position's come from the record: its
 //! cells, and its columns clear through the sky rule's window, read from the
 //! masks the record holds for the positions above it. A position above that
@@ -157,11 +157,11 @@ impl<C: VoxelWorldConfig> SkyFillWork<C> {
         world: &C,
     ) {
         for (position, chunk) in view.read().world_chunks() {
-            let occupancy = &chunk.light.inputs.occupancy;
+            let inputs = &chunk.light.inputs;
             let count = edits.edit_stamp(position);
             if chunk.edits == count {
-                let open = Some(open_cells(occupancy));
-                record.insert(position, &occupancy.solid_columns(), open, count);
+                let open = Some(open_cells(inputs.solid()));
+                record.insert(position, &inputs.opaque().columns_along_y(), open, count);
             }
             self.dirty.insert(position);
         }
@@ -198,7 +198,7 @@ impl<C: VoxelWorldConfig> SkyFillWork<C> {
             // Hinted air is learned from its hint, with no lookups.
             let inputs = view.inputs(in_world(position));
             let open = match inputs {
-                Some(inputs) => Some(open_cells(&inputs.occupancy)),
+                Some(inputs) => Some(open_cells(inputs.solid())),
                 None => record.cells(position, count).map(|cells| cells.open),
             };
             let Some(open) = open else {
@@ -300,9 +300,9 @@ impl<C: VoxelWorldConfig> SkyFillWork<C> {
             {
                 continue;
             }
-            record.insert(probe.position, &read.solid, read.open, probe.edits);
+            record.insert(probe.position, &read.opaque, read.open, probe.edits);
             if let Some(probes) = probes.as_mut() {
-                probes.learned(probe.position, &read.solid, &settings.view);
+                probes.learned(probe.position, &read.opaque, &settings.view);
             }
         }
         budget.set_finished_last_frame(JobKind::FillProbe, finished);
@@ -483,7 +483,7 @@ fn top_from_record<C: VoxelWorldConfig>(
         let count = edits.edit_stamp(above);
         let solid = match view.get(&above) {
             Some(chunk) if chunk.edits == count => {
-                Some(chunk.light.inputs.occupancy.solid_columns())
+                Some(chunk.light.inputs.solid().columns_along_y())
             }
             _ => record.get(above, count),
         };
@@ -494,7 +494,7 @@ fn top_from_record<C: VoxelWorldConfig>(
                 edits.stamp_has_edits(count),
             ) {
                 Hinted::Air => continue,
-                Hinted::Solid | Hinted::Unknown => return 0,
+                Hinted::Opaque | Hinted::Unknown => return 0,
             },
         };
         for (sky, solid) in sky.iter_mut().zip(&solid) {

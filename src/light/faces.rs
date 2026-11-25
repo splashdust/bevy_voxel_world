@@ -233,14 +233,15 @@ impl FaceRun {
 }
 
 impl BorderLevels {
-    /// Returns the border levels of a chunk with `occupancy`, lit by `runs`.
+    /// Returns the border levels of a chunk whose opaque voxels are `opaque`,
+    /// lit by `runs`.
     ///
     /// Each run gives its packed light colour and its level at every voxel of
     /// the chunk, in steps of `precision`, indexed by [`voxel_index`]. A face
     /// that fewer than two runs light keeps no border levels.
     pub fn of<'a>(
         runs: impl IntoIterator<Item = (u16, &'a [u8])> + Clone,
-        occupancy: &Occupancy,
+        opaque: &Occupancy,
         precision: LightPrecision,
     ) -> Self {
         let mut faces: [Box<[FaceRun]>; 6] = Default::default();
@@ -254,7 +255,7 @@ impl BorderLevels {
                     for v in 0..CHUNK {
                         let (x, y, z) = face.voxel(u, v);
                         let level = levels[voxel_index(x, y, z)];
-                        if level == 0 || occupancy.is_solid(x, y, z) {
+                        if level == 0 || opaque.holds(x, y, z) {
                             continue;
                         }
                         lights = true;
@@ -353,8 +354,8 @@ pub(crate) fn could_reach_sooner<I>(
             for v in 0..CHUNK {
                 let (fx, fy, fz) = face.voxel(u, v);
                 let (tx, ty, tz) = back.voxel(u, v);
-                if from.inputs.occupancy.is_solid(fx, fy, fz)
-                    || to.inputs.occupancy.is_solid(tx, ty, tz)
+                if from.inputs.opaque().holds(fx, fy, fz)
+                    || to.inputs.opaque().holds(tx, ty, tz)
                 {
                     continue;
                 }
@@ -402,8 +403,8 @@ fn runs_reach_sooner(
         for v in 0..CHUNK {
             let (fx, fy, fz) = face.voxel(u, v);
             let (tx, ty, tz) = back.voxel(u, v);
-            if from.inputs.occupancy.is_solid(fx, fy, fz)
-                || to.inputs.occupancy.is_solid(tx, ty, tz)
+            if from.inputs.opaque().holds(fx, fy, fz)
+                || to.inputs.opaque().holds(tx, ty, tz)
             {
                 continue;
             }
@@ -456,7 +457,7 @@ fn emissive_reaches_sooner<I>(
             return false;
         };
         let (tx, ty, tz) = back.voxel(u, v);
-        if to.inputs.occupancy.is_solid(tx, ty, tz) {
+        if to.inputs.opaque().holds(tx, ty, tz) {
             return false;
         }
         let Some(start) = scale.start(scale.precision().of_whole(voxel.level())) else {

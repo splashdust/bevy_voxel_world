@@ -38,7 +38,7 @@ use bevy::prelude::*;
 use super::color::{ChunkColor, EmissionTable};
 use super::config::LightPrecision;
 use super::faces::{Face, FaceHashes};
-use super::inputs::{uniform_emission, EmissiveVoxel, LightInputs, Occupancy};
+use super::inputs::{is_opaque, uniform_emission, EmissiveVoxel, LightInputs, Occupancy};
 use super::probe::{air_answer, replace_columns, SkyProbes};
 use super::record::SkyRecord;
 use super::relight::LightWork;
@@ -81,7 +81,7 @@ pub(crate) fn air_inputs<C: VoxelWorldConfig>(
             for (at, voxel) in bucket.iter() {
                 let local = (at - min).as_uvec3();
                 let (x, y, z) = (local.x as usize, local.y as usize, local.z as usize);
-                occupancy.set(x, y, z, voxel.is_solid());
+                occupancy.set(x, y, z, is_opaque(&voxel));
                 if let Some(emitter) = uniform_emission(voxel, emission) {
                     emissive.push(EmissiveVoxel::new(x as u8, y as u8, z as u8, emitter));
                 }
@@ -100,13 +100,13 @@ pub(crate) fn air_inputs<C: VoxelWorldConfig>(
     }
 }
 
-/// Whether a solid voxel of a chunk with `occupancy` touches, by a face, an
-/// edge or a corner, a voxel of the chunk position `offset` from it, one of
-/// its 26 neighbours.
-pub(crate) fn solid_touches(occupancy: &Occupancy, offset: IVec3) -> bool {
-    match occupancy {
+/// Whether a solid voxel of a chunk whose solid voxels are `solid` touches,
+/// by a face, an edge or a corner, a voxel of the chunk position `offset`
+/// from it, one of its 26 neighbours.
+pub(crate) fn solid_touches(solid: &Occupancy, offset: IVec3) -> bool {
+    match solid {
         Occupancy::Open => false,
-        Occupancy::Solid => true,
+        Occupancy::Full => true,
         Occupancy::Mixed(_) => {
             let range = |d: i32| match d {
                 1 => CHUNK - 1..CHUNK,
@@ -118,8 +118,7 @@ pub(crate) fn solid_touches(occupancy: &Occupancy, offset: IVec3) -> bool {
                 -1 => 1,
                 _ => !0,
             };
-            range(offset.y)
-                .any(|y| range(offset.x).any(|x| occupancy.solid_column(x, y) & z != 0))
+            range(offset.y).any(|y| range(offset.x).any(|x| solid.column(x, y) & z != 0))
         }
     }
 }
@@ -141,7 +140,7 @@ pub(crate) fn touched(view: &ViewMaps, position: IVec3) -> bool {
     around(position).any(|neighbour| {
         view.get(&neighbour).is_some_and(|chunk| {
             !chunk.is_entry()
-                && solid_touches(&chunk.light.inputs.occupancy, position - neighbour)
+                && solid_touches(chunk.light.inputs.solid(), position - neighbour)
         })
     })
 }
@@ -440,8 +439,8 @@ pub(crate) fn passes_into_air(
         (0..CHUNK).any(|v| {
             let (fx, fy, fz) = face.voxel(u, v);
             let (tx, ty, tz) = back.voxel(u, v);
-            if light.inputs.occupancy.is_solid(fx, fy, fz)
-                || inputs.occupancy.is_solid(tx, ty, tz)
+            if light.inputs.opaque().holds(fx, fy, fz)
+                || inputs.opaque().holds(tx, ty, tz)
             {
                 return false;
             }

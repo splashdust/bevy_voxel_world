@@ -115,7 +115,7 @@ use super::config::LightShape;
 use super::faces::{could_reach_sooner, run_hashes, BorderLevels, Face, FaceHashes};
 use super::fill::seed::{CellsAround, FillSeeds, Seeding};
 use super::fill::{FillCells, CELL};
-use super::inputs::{EmissiveVoxel, LightInputs, Occupancy, Rescan};
+use super::inputs::{is_opaque, EmissiveVoxel, LightInputs, Occupancy, Rescan};
 use super::kernel::{LightBox, Plane, Row, Seed, TwoWords, MAX_ONE_WORD_REACH};
 use super::levels::{LevelScale, LightLevels};
 use super::sky::{ColumnAnswer, SkyFound, SkyWalk, WalkCounters};
@@ -194,8 +194,8 @@ impl ChunkLight {
     }
 
     /// Returns the light at the voxel `local` of the chunk, which holds
-    /// `voxel`. A solid voxel holds no light, except an emissive one, which
-    /// holds its own level and light colour.
+    /// `voxel`. An opaque voxel holds no light, except an emissive one,
+    /// which holds its own level and light colour.
     pub fn levels_at<I: Copy + PartialEq>(
         &self,
         local: UVec3,
@@ -203,7 +203,9 @@ impl ChunkLight {
         emission: &EmissionTable<I>,
     ) -> LightLevels {
         match voxel {
-            WorldVoxel::Solid(material) => emitted(emission, emission.get(material)),
+            WorldVoxel::Solid(material) if is_opaque(&voxel) => {
+                emitted(emission, emission.get(material))
+            }
             _ => {
                 self.open_levels_at(local.x as usize, local.y as usize, local.z as usize)
             }
@@ -221,8 +223,8 @@ impl ChunkLight {
     }
 }
 
-/// Returns the light that a solid voxel holds when its material gives off
-/// `emitter`, with the light colour that `emission` names for it. A solid
+/// Returns the light that an opaque voxel holds when its material gives off
+/// `emitter`, with the light colour that `emission` names for it. An opaque
 /// voxel that isn't emissive, with no `emitter`, holds no light.
 pub(crate) fn emitted<I: Copy + PartialEq>(
     emission: &EmissionTable<I>,
@@ -430,7 +432,7 @@ fn direct_sky(key: GridKey, snapshot: &Snapshot, inputs: &LightInputs) -> Direct
     let _ = snapshot;
     let mut own: Box<Plane> = Box::new([0; CHUNK * CHUNK]);
     for (index, column) in own.iter_mut().enumerate() {
-        *column = !inputs.occupancy.solid_column(index % CHUNK, index / CHUNK);
+        *column = !inputs.opaque().column(index % CHUNK, index / CHUNK);
     }
     let mut cells: Box<DirectCells> = Box::new(std::array::from_fn(|_| None));
     cells[neighbour_index(IVec3::ZERO)] = Some(own);
@@ -873,7 +875,7 @@ pub(crate) fn solve_voxel(
 ) -> (ChunkLevels, [u64; 6]) {
     let centre = centre(neighbours);
     let unlit = (ChunkLevels::Uniform(0), FaceHashes::uniform(0));
-    if !centre.occupancy.has_open_voxel() {
+    if !centre.opaque().has_open_voxel() {
         return unlit;
     }
     let seeds = seeds(neighbours, scale, shape, |_| true);
@@ -888,7 +890,7 @@ pub(crate) fn solve_voxel(
         return unlit;
     }
     let (planes, faces) = spread(neighbours, missing, scale, shape, &seeds, None, None);
-    (chunk_levels(planes, &centre.occupancy), faces)
+    (chunk_levels(planes, centre.opaque()), faces)
 }
 
 /// Solves voxel light for the chunk at the centre of `neighbours`, as
@@ -942,7 +944,7 @@ pub(crate) fn solve_voxel_colors<I>(
         BorderLevels::default(),
     );
     let centre = centre(neighbours);
-    if !centre.occupancy.has_open_voxel() {
+    if !centre.opaque().has_open_voxel() {
         return unlit;
     }
     let (mut colors, mut seeded): (Vec<u16>, Vec<Vec<Seed>>) = colors
@@ -976,7 +978,7 @@ pub(crate) fn solve_voxel_colors<I>(
         let (planes, faces) =
             spread(neighbours, missing, scale, shape, &seeds, None, None);
         counters.color_runs.fetch_add(1, Ordering::Relaxed);
-        if lights_any(&planes, &centre.occupancy) {
+        if lights_any(&planes, centre.opaque()) {
             runs.push(Run {
                 color,
                 planes,
@@ -989,13 +991,13 @@ pub(crate) fn solve_voxel_colors<I>(
         1 => {
             let run = runs.pop().expect("one run");
             (
-                chunk_levels(run.planes, &centre.occupancy),
+                chunk_levels(run.planes, centre.opaque()),
                 run_hashes([(run.color, run.faces)]),
                 ChunkColor::of(run.color),
                 BorderLevels::default(),
             )
         }
-        _ => mixed(&runs, &centre.occupancy, scale.precision()),
+        _ => mixed(&runs, centre.opaque(), scale.precision()),
     }
 }
 
@@ -1031,10 +1033,10 @@ fn light_colors<I>(neighbours: &Neighbourhood, emission: &EmissionTable<I>) -> V
 }
 
 /// Whether `planes` light any open voxel of the chunk.
-fn lights_any(planes: &[Plane], occupancy: &Occupancy) -> bool {
+fn lights_any(planes: &[Plane], opaque: &Occupancy) -> bool {
     planes.iter().any(|plane| {
         plane.iter().enumerate().any(|(column, bits)| {
-            bits & !occupancy.solid_column(column % CHUNK, column / CHUNK) != 0
+            bits & !opaque.column(column % CHUNK, column / CHUNK) != 0
         })
     })
 }
@@ -1052,7 +1054,7 @@ fn lights_any(planes: &[Plane], occupancy: &Occupancy) -> bool {
 /// ends up with the same light colour.
 fn mixed(
     runs: &[Run],
-    occupancy: &Occupancy,
+    opaque: &Occupancy,
     precision: LightPrecision,
 ) -> (ChunkLevels, [u64; 6], ChunkColor, BorderLevels) {
     let levels: Vec<Vec<u8>> = runs.iter().map(|run| voxel_levels(&run.planes)).collect();
@@ -1062,7 +1064,7 @@ fn mixed(
     let mut planes = empty_planes(precision);
     let (mut one, mut uniform) = (None, true);
     for column in 0..CHUNK * CHUNK {
-        let mut open = !occupancy.solid_column(column % CHUNK, column / CHUNK);
+        let mut open = !opaque.column(column % CHUNK, column / CHUNK);
         while open != 0 {
             let z = open.trailing_zeros() as usize;
             open &= open - 1;
@@ -1083,14 +1085,14 @@ fn mixed(
         runs.iter()
             .zip(&levels)
             .map(|(run, levels)| (run.color, &levels[..])),
-        occupancy,
+        opaque,
         precision,
     );
     let color = match one {
         Some(one) if uniform => ChunkColor::of(one),
         _ => ChunkColor::Mixed(packed.into()),
     };
-    (chunk_levels(planes, occupancy), faces, color, borders)
+    (chunk_levels(planes, opaque), faces, color, borders)
 }
 
 /// Returns the level in `planes` of each voxel of the chunk, at
@@ -1140,7 +1142,7 @@ pub(crate) fn solve_sky(
 ) -> (ChunkLevels, [u64; 6]) {
     let centre = centre(neighbours);
     let unlit = (ChunkLevels::Uniform(0), FaceHashes::uniform(0));
-    if !centre.occupancy.has_open_voxel() {
+    if !centre.opaque().has_open_voxel() {
         return unlit;
     }
     let mut direct: DirectCells = match direct {
@@ -1157,10 +1159,7 @@ pub(crate) fn solve_sky(
     let own = direct[neighbour_index(IVec3::ZERO)].as_deref();
     if let Some(own) = own {
         let all_direct = (0..CHUNK * CHUNK).all(|column| {
-            own[column]
-                == !centre
-                    .occupancy
-                    .solid_column(column % CHUNK, column / CHUNK)
+            own[column] == !centre.opaque().column(column % CHUNK, column / CHUNK)
         });
         if all_direct {
             let top = scale.precision().top();
@@ -1187,7 +1186,7 @@ pub(crate) fn solve_sky(
             }
         }
     }
-    (chunk_levels(planes, &centre.occupancy), faces)
+    (chunk_levels(planes, centre.opaque()), faces)
 }
 
 /// Adds to `direct` the voxels of the cells `sunlit` holds for each position
@@ -1219,9 +1218,8 @@ fn centre(neighbours: &Neighbourhood) -> &LightInputs {
         .expect("the chunk's own inputs")
 }
 
-fn chunk_levels(planes: Box<[Plane]>, occupancy: &Occupancy) -> ChunkLevels {
-    one_level(&planes, occupancy)
-        .map_or(ChunkLevels::Planes(planes), ChunkLevels::Uniform)
+fn chunk_levels(planes: Box<[Plane]>, opaque: &Occupancy) -> ChunkLevels {
+    one_level(&planes, opaque).map_or(ChunkLevels::Planes(planes), ChunkLevels::Uniform)
 }
 
 /// Sky fill's seeds for a solve, the time finding them took, and where to
@@ -1314,7 +1312,7 @@ fn open_box<'a, R: Row>(
     let reach = light_box.reach();
     fill_rows(light_box.open_rows_mut(), reach, |index, x, y| {
         match (&neighbours[index], missing) {
-            (Some(inputs), _) => Some(!inputs.occupancy.solid_column(x, y)),
+            (Some(inputs), _) => Some(!inputs.opaque().column(x, y)),
             (None, Missing::Solid) => None,
             (None, Missing::Air) => Some(!0),
         }
@@ -1500,11 +1498,11 @@ pub(crate) fn empty_planes(precision: LightPrecision) -> Box<[Plane]> {
 }
 
 /// The level every open voxel of the chunk holds, if they all hold the same.
-fn one_level(planes: &[Plane], occupancy: &Occupancy) -> Option<u8> {
+fn one_level(planes: &[Plane], opaque: &Occupancy) -> Option<u8> {
     let mut level = None;
     for y in 0..CHUNK {
         for x in 0..CHUNK {
-            let open = !occupancy.solid_column(x, y);
+            let open = !opaque.column(x, y);
             if open == 0 {
                 continue;
             }
@@ -1538,7 +1536,7 @@ mod tests {
 
     /// A chunk whose voxels are all solid except `open`.
     fn solid_except(open: impl IntoIterator<Item = (usize, usize, usize)>) -> Occupancy {
-        let mut occupancy = Occupancy::Solid;
+        let mut occupancy = Occupancy::Full;
         for (x, y, z) in open {
             occupancy.set(x, y, z, false);
         }

@@ -31,7 +31,7 @@ use crate::chunk::{chunk_containing, CHUNK_SIZE_I, CHUNK_SIZE_U};
 use crate::configuration::VoxelWorldConfig;
 use crate::grid::{GridId, GridKey};
 use crate::light::config::SubGridSky;
-use crate::light::inputs::LightInputs;
+use crate::light::inputs::{is_opaque, LightInputs};
 use crate::light::kernel::Plane;
 use crate::light::solver::{DirectCells, Neighbourhood};
 use crate::light::view::{LightView, ViewMaps};
@@ -72,13 +72,13 @@ pub(crate) fn direct_cells(
     record: &LineRecord,
 ) -> Box<DirectCells> {
     let centre = index(1, 1, 1);
-    let solid = |at: usize, x: usize, y: usize| -> u32 {
+    let opaque = |at: usize, x: usize, y: usize| -> u32 {
         if at == centre {
-            return own.occupancy.solid_column(x, y);
+            return own.opaque().column(x, y);
         }
         neighbours[at]
             .as_ref()
-            .map_or(0, |inputs| inputs.occupancy.solid_column(x, y))
+            .map_or(0, |inputs| inputs.opaque().column(x, y))
     };
     let mut planes: [Box<Plane>; 27] =
         std::array::from_fn(|_| Box::new([0; CHUNK * CHUNK]));
@@ -93,7 +93,7 @@ pub(crate) fn direct_cells(
             for y in 0..CHUNK {
                 for x in 0..CHUNK {
                     let words: [u32; 3] =
-                        std::array::from_fn(|oz| solid(index(ox, oy, oz), x, y));
+                        std::array::from_fn(|oz| opaque(index(ox, oy, oz), x, y));
                     // The record's lines across z are at (x, y): bit y of
                     // word x.
                     let blocked_up = past_up[x] >> y & 1 != 0;
@@ -125,11 +125,11 @@ pub(crate) fn direct_cells(
                 let at = |along: usize| (index(along / CHUNK, oy, oz), along % CHUNK);
                 sweep(&mut planes, past_up[y], (0..SIDE).rev(), |along| {
                     let (chunk, x) = at(along);
-                    (chunk, x + y * CHUNK, solid(chunk, x, y))
+                    (chunk, x + y * CHUNK, opaque(chunk, x, y))
                 });
                 sweep(&mut planes, past_down[y], 0..SIDE, |along| {
                     let (chunk, x) = at(along);
-                    (chunk, x + y * CHUNK, solid(chunk, x, y))
+                    (chunk, x + y * CHUNK, opaque(chunk, x, y))
                 });
             }
         }
@@ -141,11 +141,11 @@ pub(crate) fn direct_cells(
                 let at = |along: usize| (index(ox, along / CHUNK, oz), along % CHUNK);
                 sweep(&mut planes, past_up[x], (0..SIDE).rev(), |along| {
                     let (chunk, y) = at(along);
-                    (chunk, x + y * CHUNK, solid(chunk, x, y))
+                    (chunk, x + y * CHUNK, opaque(chunk, x, y))
                 });
                 sweep(&mut planes, past_down[x], 0..SIDE, |along| {
                     let (chunk, y) = at(along);
-                    (chunk, x + y * CHUNK, solid(chunk, x, y))
+                    (chunk, x + y * CHUNK, opaque(chunk, x, y))
                 });
             }
         }
@@ -154,7 +154,7 @@ pub(crate) fn direct_cells(
     let mut cells: Box<DirectCells> = Box::new(std::array::from_fn(|_| None));
     for (at, mut plane) in planes.into_iter().enumerate() {
         for (column, direct) in plane.iter_mut().enumerate() {
-            *direct &= !solid(at, column % CHUNK, column / CHUNK);
+            *direct &= !opaque(at, column % CHUNK, column / CHUNK);
         }
         if plane.iter().any(|column| *column != 0) {
             cells[at] = Some(plane);
@@ -273,10 +273,10 @@ pub(crate) fn follow_edits<'a, C: VoxelWorldConfig>(
                 .flat_map(|set| set.voxels.iter())
                 .map(|(p, voxel)| {
                     let key = GridKey::level_0(grid, chunk_containing(*p));
-                    let was_solid = match view.chunks.get(&key) {
+                    let was_opaque = match view.chunks.get(&key) {
                         Some(chunk) => {
                             let local = (*p - key.position() * CHUNK_SIZE_I).as_uvec3();
-                            chunk.light.inputs.occupancy.is_solid(
+                            chunk.light.inputs.opaque().holds(
                                 local.x as usize,
                                 local.y as usize,
                                 local.z as usize,
@@ -284,19 +284,19 @@ pub(crate) fn follow_edits<'a, C: VoxelWorldConfig>(
                         }
                         None => voxel.is_none(),
                     };
-                    (*p, was_solid)
+                    (*p, was_opaque)
                 })
                 .collect();
             let lines = view.lines.as_mut().unwrap().get_mut(&grid).unwrap();
             let record = Arc::make_mut(&mut lines.record);
-            let solid = |p: IVec3| {
+            let opaque = |p: IVec3| {
                 committed
                     .get_in(grid, p)
-                    .is_some_and(|voxel| voxel.is_solid())
+                    .is_some_and(|voxel| is_opaque(&voxel))
             };
             flips.extend(
                 record
-                    .edit(changes, solid)
+                    .edit(changes, opaque)
                     .into_iter()
                     .map(|flip| (grid, flip)),
             );
@@ -328,7 +328,7 @@ pub(crate) fn follow_edits<'a, C: VoxelWorldConfig>(
     flips
 }
 
-/// The lines of the sub-grid chunk at `key` that hold a solid, from its
+/// The lines of the sub-grid chunk at `key` that hold an opaque voxel, from its
 /// committed edits.
 fn chunk_lines<I: Copy + PartialEq>(
     committed: &CommittedEdits<'_, I>,
@@ -338,10 +338,10 @@ fn chunk_lines<I: Copy + PartialEq>(
         return ChunkLines::default();
     };
     let min = key.position() * CHUNK_SIZE_I;
-    ChunkLines::of_solids(
+    ChunkLines::of_opaque(
         bucket
             .iter()
-            .filter(|(_, voxel)| voxel.is_solid())
+            .filter(|(_, voxel)| is_opaque(voxel))
             .map(|(p, _)| (p - min).as_uvec3()),
     )
 }
@@ -394,7 +394,7 @@ pub(crate) fn switch<C: VoxelWorldConfig>(
     view.chunks
         .iter()
         .filter(|(key, chunk)| {
-            !key.is_world() && chunk.light.inputs.occupancy.has_open_voxel()
+            !key.is_world() && chunk.light.inputs.opaque().has_open_voxel()
         })
         .map(|(key, _)| *key)
         .collect()

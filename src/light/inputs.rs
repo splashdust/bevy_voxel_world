@@ -14,45 +14,54 @@ use super::sky::{ColumnAnswer, Columns};
 const CHUNK: usize = CHUNK_SIZE_U as usize;
 const PADDED: usize = PADDED_CHUNK_SIZE as usize;
 
-/// Which of a chunk's voxels are solid. Only a chunk with both stores them,
-/// 4 KiB as one `u32` column along z at `x + y × 32`, a set bit for a solid.
+/// A set of the voxels of a chunk, one bit each. Only a chunk with voxels
+/// both in and out of the set stores them, 4 KiB as one `u32` column along z
+/// at `x + y × 32`, a set bit for a voxel in the set.
+///
+/// The light occupancy of a chunk, [`LightInputs::occupancy`], holds the
+/// voxels that block light. Light code reads it through
+/// [`LightInputs::opaque`] where it asks whether a voxel blocks light, and
+/// through [`LightInputs::solid`] where it asks whether a voxel holds a
+/// material whose faces need light. A voxel outside the set is open.
 #[derive(Clone, Debug)]
 pub(crate) enum Occupancy {
     Open,
-    Solid,
+    Full,
     Mixed(Box<Plane>),
 }
 
 impl Occupancy {
-    /// The column of solid voxels at `x` and `y`, bit `z` for the voxel at `z`.
+    /// The column of voxels in the set at `x` and `y`, bit `z` for the voxel
+    /// at `z`.
     #[inline]
-    pub fn solid_column(&self, x: usize, y: usize) -> u32 {
+    pub fn column(&self, x: usize, y: usize) -> u32 {
         match self {
             Occupancy::Open => 0,
-            Occupancy::Solid => !0,
+            Occupancy::Full => !0,
             Occupancy::Mixed(columns) => columns[x + y * CHUNK],
         }
     }
 
+    /// Whether the voxel at `x`, `y`, `z` is in the set.
     #[inline]
-    pub fn is_solid(&self, x: usize, y: usize, z: usize) -> bool {
-        self.solid_column(x, y) >> z & 1 == 1
+    pub fn holds(&self, x: usize, y: usize, z: usize) -> bool {
+        self.column(x, y) >> z & 1 == 1
     }
 
     pub fn has_open_voxel(&self) -> bool {
-        !matches!(self, Occupancy::Solid)
+        !matches!(self, Occupancy::Full)
     }
 
-    /// Makes the voxel at `x`, `y`, `z` solid or open. Call
+    /// Puts the voxel at `x`, `y`, `z` in the set or takes it out. Call
     /// [`normalize`](Self::normalize) once done setting voxels.
-    pub fn set(&mut self, x: usize, y: usize, z: usize, solid: bool) {
-        if self.is_solid(x, y, z) == solid {
+    pub fn set(&mut self, x: usize, y: usize, z: usize, held: bool) {
+        if self.holds(x, y, z) == held {
             return;
         }
         let columns = match self {
             Occupancy::Mixed(columns) => columns,
             _ => {
-                let fill = if matches!(self, Occupancy::Solid) {
+                let fill = if matches!(self, Occupancy::Full) {
                     !0
                 } else {
                     0
@@ -67,7 +76,7 @@ impl Occupancy {
         columns[x + y * CHUNK] ^= 1 << z;
     }
 
-    /// Stores a chunk whose voxels are all solid or all open as such, after
+    /// Stores a set holding every voxel or none as such, after
     /// [`set`](Self::set).
     pub fn normalize(&mut self) {
         let Occupancy::Mixed(columns) = self else {
@@ -76,27 +85,33 @@ impl Occupancy {
         if columns.iter().all(|column| *column == 0) {
             *self = Occupancy::Open;
         } else if columns.iter().all(|column| *column == !0) {
-            *self = Occupancy::Solid;
+            *self = Occupancy::Full;
         }
     }
 
-    /// Which of the chunk's columns along y hold a solid voxel, as the sky
-    /// record keeps them.
-    pub fn solid_columns(&self) -> Columns {
+    /// Which of the columns along y of the chunk hold a voxel in the set, as
+    /// the sky record keeps them.
+    pub fn columns_along_y(&self) -> Columns {
         match self {
             Occupancy::Open => [0; CHUNK],
-            Occupancy::Solid => [!0; CHUNK],
+            Occupancy::Full => [!0; CHUNK],
             Occupancy::Mixed(columns) => {
-                let mut solid = [0; CHUNK];
+                let mut held = [0; CHUNK];
                 for row in columns.as_chunks::<CHUNK>().0 {
                     for (x, column) in row.iter().enumerate() {
-                        solid[x] |= column;
+                        held[x] |= column;
                     }
                 }
-                solid
+                held
             }
         }
     }
+}
+
+/// Whether `voxel` blocks light, which every solid voxel does.
+#[inline]
+pub(crate) fn is_opaque<I: PartialEq>(voxel: &WorldVoxel<I>) -> bool {
+    voxel.is_solid()
 }
 
 /// An emissive voxel of a chunk, packed into 32 bits: where it is in the
@@ -242,6 +257,9 @@ impl std::ops::Deref for Emissive {
 /// What a chunk's neighbours read of it when they solve.
 #[derive(Debug)]
 pub(crate) struct LightInputs {
+    /// The light occupancy of the chunk: the voxels that block light, which
+    /// is every solid voxel. Read it through [`opaque`](Self::opaque)
+    /// or [`solid`](Self::solid), by the question asked.
     pub occupancy: Occupancy,
     pub emissive: Emissive,
     /// Which columns sky light enters at the chunk's top.
@@ -282,8 +300,8 @@ impl LightInputs {
                 )
             }
             (FillType::Uniform(voxel), _) => {
-                let occupancy = if voxel.is_solid() {
-                    Occupancy::Solid
+                let occupancy = if is_opaque(voxel) {
+                    Occupancy::Full
                 } else {
                     Occupancy::Open
                 };
@@ -305,28 +323,28 @@ impl LightInputs {
             (FillType::Mixed, None) => unreachable!("a mixed chunk stores its voxels"),
         };
 
-        let mut solid: Box<Plane> = Box::new([0; CHUNK * CHUNK]);
+        let mut opaque: Box<Plane> = Box::new([0; CHUNK * CHUNK]);
         let mut emissive = Vec::new();
-        let mut solids = 0;
+        let mut opaques = 0;
         for z in 0..CHUNK {
             for y in 0..CHUNK {
                 let start = 1 + (y + 1) * PADDED + (z + 1) * PADDED * PADDED;
                 let row = &voxels[start..start + CHUNK];
-                let solid = &mut solid[y * CHUNK..(y + 1) * CHUNK];
-                for (column, voxel) in solid.iter_mut().zip(row) {
-                    let solid = voxel.is_solid() as u32;
-                    *column |= solid << z;
-                    solids += solid;
+                let opaque = &mut opaque[y * CHUNK..(y + 1) * CHUNK];
+                for (column, voxel) in opaque.iter_mut().zip(row) {
+                    let opaque = is_opaque(voxel) as u32;
+                    *column |= opaque << z;
+                    opaques += opaque;
                 }
                 if scanned {
                     find_emissive(row, emission, y, z, &mut emissive);
                 }
             }
         }
-        let occupancy = match solids as usize {
+        let occupancy = match opaques as usize {
             0 => Occupancy::Open,
-            n if n == CHUNK * CHUNK * CHUNK => Occupancy::Solid,
-            _ => Occupancy::Mixed(solid),
+            n if n == CHUNK * CHUNK * CHUNK => Occupancy::Full,
+            _ => Occupancy::Mixed(opaque),
         };
         (
             Self {
@@ -391,6 +409,22 @@ impl LightInputs {
         }
     }
 
+    /// The voxels of the chunk that block light.
+    #[inline]
+    pub fn opaque(&self) -> &Occupancy {
+        &self.occupancy
+    }
+
+    /// The voxels of the chunk that hold a material, whose faces need light.
+    ///
+    /// Every solid voxel blocks light, so this is the same set as
+    /// [`opaque`](Self::opaque). The two names keep apart the readers that ask
+    /// each question.
+    #[inline]
+    pub fn solid(&self) -> &Occupancy {
+        &self.occupancy
+    }
+
     /// Whether the chunk takes sky fill: it has an open voxel touching a
     /// solid by a face, an edge or a corner, counting the solids in its
     /// padding. The solver also leaves out a chunk whose open voxels all have
@@ -399,10 +433,10 @@ impl LightInputs {
     /// A chunk with both open and solid voxels always has one, and a chunk of
     /// air has one exactly when its padding holds a solid.
     pub fn touches_solid(&self) -> bool {
-        match self.occupancy {
+        match self.solid() {
             Occupancy::Mixed(_) => true,
             Occupancy::Open => self.ring,
-            Occupancy::Solid => false,
+            Occupancy::Full => false,
         }
     }
 
@@ -411,7 +445,7 @@ impl LightInputs {
     /// cells know, and the light shown at each of its voxels is the larger
     /// of the two.
     pub fn reads_fill_cells(&self) -> bool {
-        matches!(self.occupancy, Occupancy::Open) && !self.ring
+        matches!(self.solid(), Occupancy::Open) && !self.ring
     }
 
     /// Whether every open voxel of the chunk has direct sky. False for a
@@ -421,7 +455,7 @@ impl LightInputs {
             return false;
         };
         (0..CHUNK * CHUNK).all(|column| {
-            direct[column] == !self.occupancy.solid_column(column % CHUNK, column / CHUNK)
+            direct[column] == !self.opaque().column(column % CHUNK, column / CHUNK)
         })
     }
 
@@ -429,7 +463,7 @@ impl LightInputs {
     /// answer lets sky light into, the open voxels from the chunk's top down
     /// to the first solid voxel. `None` if no voxel has direct sky.
     pub fn direct_sky(&self) -> Option<Box<Plane>> {
-        if !self.columns.has_sky() || !self.occupancy.has_open_voxel() {
+        if !self.columns.has_sky() || !self.opaque().has_open_voxel() {
             return None;
         }
         let mut plane: Box<Plane> = Box::new([0; CHUNK * CHUNK]);
@@ -439,7 +473,7 @@ impl LightInputs {
                 if falling == 0 {
                     break;
                 }
-                falling &= !self.occupancy.solid_column(x, y);
+                falling &= !self.opaque().column(x, y);
                 plane[x + y * CHUNK] = falling;
             }
         }

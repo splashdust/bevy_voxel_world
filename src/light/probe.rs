@@ -1,13 +1,13 @@
 //! Sky probes: settling the columns a chunk's own task left provisional.
 //!
-//! A chunk whose task couldn't settle every column it lets sky light into
-//! waits here, with the positions above it whose voxels its answer takes in.
-//! A sky probe reads one of the other positions through the world's lookups
-//! and keeps only its mask of columns holding a solid: it creates no entity,
-//! mesh or voxel data, and doesn't touch the streaming policy. The mask goes
-//! into the [sky record](super::record) and into every waiting chunk below.
-//! A chunk whose direct sky changes relights, and its relight ripples on to
-//! the chunks its light reaches.
+//! A chunk whose task couldn't settle every column it lets sky light into waits
+//! here, with the positions above it whose voxels its answer takes in. A sky
+//! probe reads one of the other positions through the world's lookups and keeps
+//! only its mask of columns holding an opaque voxel: it creates no entity, mesh
+//! or voxel data, and doesn't touch the streaming policy. The mask goes into
+//! the [sky record](super::record) and into every waiting chunk below. A chunk
+//! whose direct sky changes relights, and its relight ripples on to the chunks
+//! its light reaches.
 //!
 //! Probes start after chunk tasks, with the room left in the world's
 //! [`PoolBudget`]: as many start as the task pool has idle threads, so none
@@ -38,6 +38,7 @@ use futures_lite::future;
 use super::faces::Face;
 use super::fill::driver::{field_of, SkyFillWork};
 use super::fill::open_cells;
+use super::inputs::is_opaque;
 use super::record::SkyRecord;
 use super::relight::LightWork;
 use super::sky::{padding_row, proved, provisional, ColumnAnswer, Columns, SkyRule};
@@ -103,19 +104,20 @@ struct Probe {
 
 /// What a probe read of a position.
 pub(crate) struct ProbeRead {
-    /// The columns holding a solid.
-    pub solid: Columns,
-    /// The cells holding no solid, when asked for.
+    /// The columns holding an opaque voxel.
+    pub opaque: Columns,
+    /// The cells holding no solid voxel, when asked for.
     pub open: Option<u64>,
     pub lookups: u64,
 }
 
 /// Reads the voxels of `position` through `lookup`, voxel edits first, for
-/// which of its columns hold a solid and, with `cells`, which of its cells
-/// hold none.
+/// which of its columns hold an opaque voxel and, with `cells`, which of its
+/// cells hold no solid voxel.
 ///
-/// Each column is read upward to its first solid. With `cells`, a column goes
-/// on past it, skipping only voxels whose cell already holds a solid.
+/// Each column is read upward to its first opaque voxel. With `cells`, a
+/// column goes on past it, skipping only voxels whose cell already holds a
+/// solid voxel.
 pub(crate) fn probe_position<I: Copy + PartialEq>(
     position: IVec3,
     mut lookup: impl FnMut(IVec3) -> crate::voxel::WorldVoxel<I>,
@@ -123,14 +125,14 @@ pub(crate) fn probe_position<I: Copy + PartialEq>(
     cells: bool,
 ) -> ProbeRead {
     let min = position * CHUNK_SIZE_I;
-    let mut solid = [0; CHUNK];
+    let mut opaque = [0; CHUNK];
     let mut closed = 0u64;
     let mut lookups = 0;
     for z in 0..CHUNK {
-        for (x, solid) in solid.iter_mut().enumerate() {
+        for (x, opaque) in opaque.iter_mut().enumerate() {
             for y in 0..CHUNK {
                 let cell = crate::light::fill::cell_bit(x / 8, y / 8, z / 8);
-                let column_blocked = *solid >> z & 1 == 1;
+                let column_blocked = *opaque >> z & 1 == 1;
                 if column_blocked && (!cells || closed & cell != 0) {
                     if !cells {
                         break;
@@ -142,15 +144,17 @@ pub(crate) fn probe_position<I: Copy + PartialEq>(
                 let voxel = edits
                     .and_then(|edits| edits.get(at))
                     .unwrap_or_else(|| lookup(at));
+                if is_opaque(&voxel) {
+                    *opaque |= 1 << z;
+                }
                 if voxel.is_solid() {
-                    *solid |= 1 << z;
                     closed |= cell;
                 }
             }
         }
     }
     ProbeRead {
-        solid,
+        opaque,
         open: cells.then_some(!closed),
         lookups,
     }
@@ -267,8 +271,8 @@ impl<C: VoxelWorldConfig> SkyProbes<C> {
         }
 
         if fresh && edits.edit_stamp(position) == found.own_edits {
-            let mask = inputs.occupancy.solid_columns();
-            let open = record.keeps_cells().then(|| open_cells(&inputs.occupancy));
+            let mask = inputs.opaque().columns_along_y();
+            let open = record.keeps_cells().then(|| open_cells(inputs.solid()));
             record.insert(position, &mask, open, found.own_edits);
             self.learned(position, &mask, view);
         }
@@ -424,9 +428,9 @@ impl<C: VoxelWorldConfig> SkyProbes<C> {
         answer
     }
 
-    /// Takes the mask of `position`, the columns holding a solid there, into
-    /// every waiting chunk below it. A chunk whose direct sky changes gets its
-    /// new answer in the world view and is queued to relight.
+    /// Takes the mask of `position`, the columns holding an opaque voxel there,
+    /// into every waiting chunk below it. A chunk whose direct sky changes gets
+    /// its new answer in the world view and is queued to relight.
     pub fn learned(&mut self, position: IVec3, mask: &Columns, view: &LightView) {
         let Some(heights) = self.columns.get(&position.xz()) else {
             return;
@@ -572,8 +576,8 @@ impl<C: VoxelWorldConfig> SkyProbes<C> {
                     counters.probes_discarded.fetch_add(1, Ordering::Relaxed);
                     continue;
                 }
-                record.insert(probe.position, &read.solid, read.open, probe.edits);
-                probes.learned(probe.position, &read.solid, &settings.view);
+                record.insert(probe.position, &read.opaque, read.open, probe.edits);
+                probes.learned(probe.position, &read.opaque, &settings.view);
             }
         }
         for position in probes.take_relights() {
@@ -712,11 +716,11 @@ pub(crate) fn answer_loaded_again<C: VoxelWorldConfig>(
     let loaded: Vec<(IVec3, Entity, ColumnAnswer)> = {
         let view = view.read();
         for (position, chunk) in view.world_chunks() {
-            let occupancy = &chunk.light.inputs.occupancy;
-            let open = record.keeps_cells().then(|| open_cells(occupancy));
+            let inputs = &chunk.light.inputs;
+            let open = record.keeps_cells().then(|| open_cells(inputs.solid()));
             record.insert(
                 position,
-                &occupancy.solid_columns(),
+                &inputs.opaque().columns_along_y(),
                 open,
                 edits.edit_stamp(position),
             );
@@ -783,7 +787,7 @@ fn from_hints<C: VoxelWorldConfig>(
         let edited = edits.stamp_has_edits(*count);
         match Hinted::of(world.chunk_fill_hint(ChunkKey::new(above, 0)), edited) {
             Hinted::Air => known[index] = true,
-            Hinted::Solid => sky = [0; CHUNK],
+            Hinted::Opaque => sky = [0; CHUNK],
             Hinted::Unknown => {}
         }
     }

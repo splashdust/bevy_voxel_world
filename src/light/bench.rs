@@ -764,11 +764,11 @@ fn same_colors(held: &ChunkLight, fresh: &ChunkLight) -> bool {
         return true;
     }
     const STEP: f32 = 1.0 / 127.0 + 1e-5;
-    let occupancy = &fresh.inputs.occupancy;
+    let opaque = fresh.inputs.opaque();
     (0..CHUNK).all(|z| {
         (0..CHUNK).all(|y| {
             (0..CHUNK).all(|x| {
-                if occupancy.is_solid(x, y, z) || fresh.voxel.at(x, y, z) == 0 {
+                if opaque.holds(x, y, z) || fresh.voxel.at(x, y, z) == 0 {
                     return true;
                 }
                 let (a, b) = (held.color.at(x, y, z), fresh.color.at(x, y, z));
@@ -786,14 +786,13 @@ fn same_levels(held: &ChunkLight, fresh: &ChunkLight) -> bool {
     if held.precision != fresh.precision {
         return false;
     }
-    let occupancy = &fresh.inputs.occupancy;
+    let opaque = fresh.inputs.opaque();
     let same = |a: &ChunkLevels, b: &ChunkLevels| {
         a == b
             || (0..CHUNK).all(|z| {
                 (0..CHUNK).all(|y| {
-                    (0..CHUNK).all(|x| {
-                        occupancy.is_solid(x, y, z) || a.at(x, y, z) == b.at(x, y, z)
-                    })
+                    (0..CHUNK)
+                        .all(|x| opaque.holds(x, y, z) || a.at(x, y, z) == b.at(x, y, z))
                 })
             })
     };

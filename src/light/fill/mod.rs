@@ -120,11 +120,12 @@ pub(crate) fn cell_level(fill: &CellFill, local: UVec3) -> u8 {
     ((sixteenths + 8) / 16).min(15) as u8
 }
 
-/// The cells of a chunk with `occupancy` that hold no solid voxel.
-pub(crate) fn open_cells(occupancy: &Occupancy) -> u64 {
-    let columns = match occupancy {
+/// The cells of a chunk whose solid voxels are `solid` that hold no solid
+/// voxel.
+pub(crate) fn open_cells(solid: &Occupancy) -> u64 {
+    let columns = match solid {
         Occupancy::Open => return !0,
-        Occupancy::Solid => return 0,
+        Occupancy::Full => return 0,
         Occupancy::Mixed(columns) => columns,
     };
     let mut open = 0;

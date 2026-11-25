@@ -121,10 +121,7 @@ impl ChangeCensus {
             None => {
                 self.arrived.insert(key, self.frame);
                 self.counts.arrivals += 1;
-                if visible_voxels(&new.inputs.occupancy)
-                    .iter()
-                    .any(|c| *c != 0)
-                {
+                if visible_voxels(new.inputs.solid()).iter().any(|c| *c != 0) {
                     self.counts.shown += 1;
                 }
             }
@@ -148,7 +145,7 @@ impl ChangeCensus {
             else {
                 continue;
             };
-            let solid = &neighbour.light.inputs.occupancy;
+            let solid = neighbour.light.inputs.solid();
             if shell_change_shows(old, new, face, solid) {
                 self.count_visible(beside, Change::Shell);
             }
@@ -194,8 +191,8 @@ impl ChangeCensus {
 
 /// The chunk's open voxels touching one of its solid voxels by a face, one
 /// `u32` column along z at `x + y × 32`.
-fn visible_voxels(occupancy: &Occupancy) -> Vec<u32> {
-    let Occupancy::Mixed(solid) = occupancy else {
+fn visible_voxels(solid: &Occupancy) -> Vec<u32> {
+    let Occupancy::Mixed(solid) = solid else {
         return vec![0; CHUNK * CHUNK];
     };
     let mut visible = vec![0; CHUNK * CHUNK];
@@ -232,7 +229,7 @@ fn own_change_shows(old: &ChunkLight, new: &ChunkLight) -> bool {
     if !levels && !colors {
         return false;
     }
-    let visible = visible_voxels(&new.inputs.occupancy);
+    let visible = visible_voxels(new.inputs.solid());
     visible.iter().enumerate().any(|(column, bits)| {
         let (x, y) = (column % CHUNK, column / CHUNK);
         let mut bits = *bits;
@@ -269,7 +266,7 @@ fn color_changed(
 /// Whether light changed between `old` and `new` at an open voxel on `face`
 /// that lies in front of a solid voxel of the neighbour across that face.
 ///
-/// `solid` is the occupancy of that neighbour. A change counts if the sky
+/// `solid` holds the solid voxels of that neighbour. A change counts if the sky
 /// light level, the voxel light level or the light colour of the voxel light
 /// differs there. With `old` as `None`, the levels before count as 0, and
 /// light colours aren't compared.
@@ -288,7 +285,7 @@ fn shell_change_shows(
         (0..CHUNK).any(|u| {
             let (x, y, z) = face.voxel(u, v);
             let (ax, ay, az) = face.opposite().voxel(u, v);
-            if new.inputs.occupancy.is_solid(x, y, z) || !solid.is_solid(ax, ay, az) {
+            if new.inputs.solid().holds(x, y, z) || !solid.holds(ax, ay, az) {
                 return false;
             }
             kinds.iter().any(|kind| {

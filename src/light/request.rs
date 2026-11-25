@@ -22,6 +22,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use bevy::platform::collections::HashMap;
 use bevy::prelude::*;
 
+use super::inputs::is_opaque;
 use super::sky::SkyRule;
 use crate::chunk::{chunk_containing, CHUNK_SIZE_I};
 use crate::configuration::VoxelWorldConfig;
@@ -125,14 +126,14 @@ pub(crate) fn column_is_open<C: VoxelWorldConfig>(
             // the voxel whatever else is edited there.
             None => match lookups.hinted(world, chunk_containing(at)) {
                 Hinted::Air => continue,
-                Hinted::Solid => break false,
+                Hinted::Opaque => break false,
                 Hinted::Unknown => {
                     made += 1;
                     lookups.lookup(at)
                 }
             },
         };
-        if voxel.is_solid() {
+        if is_opaque(&voxel) {
             break false;
         }
     };

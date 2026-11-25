@@ -2104,9 +2104,9 @@ impl<C: VoxelWorldConfig> LightRoute<C> {
     ) -> u16 {
         let chunk = &self.chunks[&id];
         let mut counts = Vec::new();
-        let own = match &light.inputs.occupancy {
-            Occupancy::Mixed(solid) if !chunk.kept => Some(touching_open(solid)),
-            occupancy if chunk.kept => open_voxels(occupancy),
+        let own = match light.inputs.solid() {
+            _ if chunk.kept => open_voxels(light.inputs.opaque()),
+            Occupancy::Mixed(solid) => Some(touching_open(solid)),
             _ => None,
         };
         if let Some(own) = own {

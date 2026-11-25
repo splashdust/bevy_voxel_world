@@ -1993,12 +1993,13 @@ impl<C: VoxelWorldConfig> Relights<C> {
                         (Some(probes), Some(record), Some(position)) => {
                             let own = landing.solved.own_edits;
                             if edits.edit_stamp(position) == own {
-                                let occupancy = &landing.solved.light.inputs.occupancy;
-                                let open =
-                                    record.keeps_cells().then(|| open_cells(occupancy));
+                                let inputs = &landing.solved.light.inputs;
+                                let open = record
+                                    .keeps_cells()
+                                    .then(|| open_cells(inputs.solid()));
                                 record.insert(
                                     position,
-                                    &occupancy.solid_columns(),
+                                    &inputs.opaque().columns_along_y(),
                                     open,
                                     own,
                                 );

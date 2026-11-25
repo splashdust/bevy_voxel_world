@@ -298,7 +298,7 @@ mod tests {
         // position, and the sub-grid has one chunk beside it, across +X.
         for offset in offsets() {
             view.chunks
-                .insert(in_world(position + offset), chunk(Occupancy::Solid));
+                .insert(in_world(position + offset), chunk(Occupancy::Full));
         }
         let own = GridKey::level_0(GridId::new(1), position);
         view.chunks.insert(own + IVec3::X, chunk(Occupancy::Open));
