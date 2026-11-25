@@ -494,7 +494,7 @@ pub trait VoxelWorldConfig: Resource + Default + Clone {
 
 /// Makes the meshing function of the built-in mesher, which meshes with
 /// [`generate_chunk_mesh`].
-pub fn default_chunk_meshing_delegate<I: PartialEq + Copy, UB: Bundle>(
+pub fn default_chunk_meshing_delegate<I: Copy + Eq + std::hash::Hash, UB: Bundle>(
     _pos: IVec3,
     _lod_level: LodLevel,
     _data_shape: UVec3,

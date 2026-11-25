@@ -1,6 +1,7 @@
 //! Tests of the mesher function, called with plain voxels.
 
 use std::collections::{BTreeMap, HashMap};
+use std::ops::Range;
 use std::sync::Arc;
 
 use bevy::mesh::{Indices, VertexAttributeValues};
@@ -9,7 +10,8 @@ use ndshape::{RuntimeShape, Shape};
 use rand::{rngs::StdRng, RngExt, SeedableRng};
 
 use crate::chunk::{VoxelArray, CHUNK_SIZE_F, PADDED_CHUNK_SIZE};
-use crate::meshing::{generate_chunk_mesh, FaceGroup, MeshingInput};
+use crate::material_table::MaterialTable;
+use crate::meshing::{generate_chunk_mesh, FaceGroup, MeshingInput, MeshingMaterials};
 use crate::prelude::*;
 use crate::test::{meshing_input, opaque_mesh};
 use crate::voxel_material::ATTRIBUTE_TEX_INDEX;
@@ -202,9 +204,13 @@ fn mesh_quads(mesh: &Mesh, shape: UVec3) -> Vec<MeshQuad> {
         .collect()
 }
 
-/// Voxels of a few solid boxes of random materials on solid ground, with a
-/// sprinkling of single voxels.
-fn blocky_voxels(rng: &mut StdRng, shape: UVec3) -> Vec<WorldVoxel<u8>> {
+/// Voxels of a few solid boxes of random materials from `materials` on
+/// ground of material 1, with a sprinkling of single voxels.
+fn blocky_voxels(
+    rng: &mut StdRng,
+    shape: UVec3,
+    materials: Range<u8>,
+) -> Vec<WorldVoxel<u8>> {
     let runtime_shape = RuntimeShape::<u32, 3>::new(shape.to_array());
     let ground = rng.random_range(0..shape.y);
     let boxes: Vec<_> = (0..rng.random_range(1..8))
@@ -220,7 +226,7 @@ fn blocky_voxels(rng: &mut StdRng, shape: UVec3) -> Vec<WorldVoxel<u8>> {
             (
                 a.min(b),
                 a.max(b),
-                WorldVoxel::Solid(rng.random_range(1..4)),
+                WorldVoxel::Solid(rng.random_range(materials.clone())),
             )
         })
         .collect();
@@ -232,7 +238,7 @@ fn blocky_voxels(rng: &mut StdRng, shape: UVec3) -> Vec<WorldVoxel<u8>> {
                 position.cmpge(*min).all() && position.cmple(*max).all()
             });
             if rng.random_bool(0.01) {
-                WorldVoxel::Solid(rng.random_range(1..4))
+                WorldVoxel::Solid(rng.random_range(materials.clone()))
             } else if let Some((_, _, voxel)) = in_box {
                 *voxel
             } else if position.y < ground {
@@ -244,17 +250,18 @@ fn blocky_voxels(rng: &mut StdRng, shape: UVec3) -> Vec<WorldVoxel<u8>> {
         .collect()
 }
 
-/// Voxels each solid with the chance `solid_chance`, of a random material, and
-/// otherwise air or unset.
+/// Voxels each solid with the chance `solid_chance`, of a random material from
+/// `materials`, and otherwise air or unset.
 fn noisy_voxels(
     rng: &mut StdRng,
     shape: UVec3,
     solid_chance: f64,
+    materials: Range<u8>,
 ) -> Vec<WorldVoxel<u8>> {
     (0..shape.element_product())
         .map(|_| {
             if rng.random_bool(solid_chance) {
-                WorldVoxel::Solid(rng.random_range(1..4))
+                WorldVoxel::Solid(rng.random_range(materials.clone()))
             } else if rng.random_bool(0.5) {
                 WorldVoxel::Air
             } else {
@@ -408,7 +415,27 @@ fn reference_faces(input: &MeshingInput<u8>) -> HashMap<FaceGroup, Vec<MeshQuad>
 /// occlusion and winding, at every mesh shape up to a padded 64.
 #[test]
 fn the_mesher_covers_the_reference_faces_with_quads_that_look_the_same() {
-    let mut rng = StdRng::seed_from_u64(0x5EED);
+    let rng = StdRng::seed_from_u64(0x5EED);
+    covers_the_reference_faces(rng, 1..4, MeshingMaterials::all_opaque);
+}
+
+/// The built-in mesher covers the faces of the reference mesher among voxels
+/// of several translucent materials of each kind, with both settings of inner
+/// faces and of ambient occlusion.
+#[test]
+fn the_mesher_covers_the_reference_faces_among_translucent_voxels() {
+    let rng = StdRng::seed_from_u64(0x61A55);
+    covers_the_reference_faces(rng, 1..13, translucent_materials);
+}
+
+/// Meshes random voxels of the materials in `materials` with the face rules
+/// of `face_rules`, and checks that the built-in mesher covers the faces of
+/// the reference mesher with quads that look the same, in each face group.
+fn covers_the_reference_faces(
+    mut rng: StdRng,
+    materials: Range<u8>,
+    face_rules: fn() -> MeshingMaterials<u8>,
+) {
     let texture_index_mapper: TextureIndexMapperFn<u8> =
         Arc::new(|material| [material as u32, material as u32 + 4, material as u32 + 8]);
     let (mut quad_count, mut face_count) = (0, 0);
@@ -423,15 +450,16 @@ fn the_mesher_covers_the_reference_faces_with_quads_that_look_the_same() {
                 UVec3::new(dim(&mut rng), dim(&mut rng), dim(&mut rng))
             }
         };
-        let voxels = round_voxels(&mut rng, round, shape);
+        let voxels = round_voxels(&mut rng, round, shape, materials.clone());
         let lod_level = rng.random_range(0..=3);
-        let input = meshing_input(
+        let mut input = meshing_input(
             Arc::from(voxels),
             shape,
             shape,
             lod_level,
             texture_index_mapper.clone(),
         );
+        input.materials = face_rules();
         let meshes = generate_chunk_mesh(&input);
         let reference = reference_faces(&input);
         for group in meshes.iter().map(|(group, _)| group) {
@@ -457,7 +485,7 @@ fn the_mesher_covers_the_reference_faces_with_quads_that_look_the_same() {
                     "shape {shape}: two quads cover {face:?}"
                 );
             }
-            assert_eq!(covered.len(), faces.len(), "shape {shape}");
+            assert_eq!(covered.len(), faces.len(), "shape {shape}, {group:?}");
             let whole_voxels =
                 (CHUNK_SIZE_F / (shape - 2).as_vec3()).fract() == Vec3::ZERO;
             for face in faces {
@@ -576,12 +604,18 @@ fn default_mesh(
     meshes.take(FaceGroup::OPAQUE).unwrap()
 }
 
-/// Random voxels for the round `round` of a test.
-fn round_voxels(rng: &mut StdRng, round: usize, shape: UVec3) -> Vec<WorldVoxel<u8>> {
+/// Random voxels of the materials in `materials`, for the round `round` of
+/// a test.
+fn round_voxels(
+    rng: &mut StdRng,
+    round: usize,
+    shape: UVec3,
+    materials: Range<u8>,
+) -> Vec<WorldVoxel<u8>> {
     if round.is_multiple_of(2) {
-        blocky_voxels(rng, shape)
+        blocky_voxels(rng, shape, materials)
     } else {
-        noisy_voxels(rng, shape, [0.1, 0.5, 0.9][round % 3])
+        noisy_voxels(rng, shape, [0.1, 0.5, 0.9][round % 3], materials)
     }
 }
 
@@ -601,7 +635,7 @@ fn opaque_meshes_keep_every_byte() {
     let mut cubes = 0;
     for (round, extent) in (3..=64).enumerate() {
         let shape = UVec3::splat(extent);
-        let voxels = round_voxels(&mut rng, round, shape);
+        let voxels = round_voxels(&mut rng, round, shape, 1..4);
         combine(&mut cubes, &default_mesh(voxels, shape, shape, 0));
     }
     hashes.push(cubes);
@@ -610,7 +644,7 @@ fn opaque_meshes_keep_every_byte() {
     for round in 0..40 {
         let dim = |rng: &mut StdRng| rng.random_range(3..=64);
         let shape = UVec3::new(dim(&mut rng), dim(&mut rng), dim(&mut rng));
-        let voxels = round_voxels(&mut rng, round, shape);
+        let voxels = round_voxels(&mut rng, round, shape, 1..4);
         combine(&mut boxes, &default_mesh(voxels, shape, shape, 0));
     }
     hashes.push(boxes);
@@ -624,7 +658,7 @@ fn opaque_meshes_keep_every_byte() {
             rng.random_range(3..=data_shape.y.min(64)),
             rng.random_range(3..=data_shape.z.min(64)),
         );
-        let voxels = round_voxels(&mut rng, round, data_shape);
+        let voxels = round_voxels(&mut rng, round, data_shape, 1..4);
         combine(
             &mut resampled,
             &default_mesh(voxels, data_shape, mesh_shape, 0),
@@ -635,7 +669,7 @@ fn opaque_meshes_keep_every_byte() {
     let mut levels = 0;
     for lod_level in 0..=MAX_LOD_LEVEL {
         let shape = UVec3::splat(PADDED_CHUNK_SIZE);
-        let voxels = round_voxels(&mut rng, lod_level as usize, shape);
+        let voxels = round_voxels(&mut rng, lod_level as usize, shape, 1..4);
         combine(&mut levels, &default_mesh(voxels, shape, shape, lod_level));
     }
     hashes.push(levels);
@@ -656,7 +690,7 @@ fn opaque_meshes_keep_every_byte() {
 fn a_mesh_shape_over_a_padded_64_meshes_as_one_of_64() {
     let mut rng = StdRng::seed_from_u64(0xCA9);
     let data_shape = UVec3::new(80, 70, 66);
-    let voxels: VoxelArray<u8> = Arc::from(blocky_voxels(&mut rng, data_shape));
+    let voxels: VoxelArray<u8> = Arc::from(blocky_voxels(&mut rng, data_shape, 1..4));
     let mesh = |mesh_shape| {
         let input = meshing_input(
             voxels.clone(),
@@ -677,7 +711,7 @@ fn a_mesh_turned_into_chunk_meshes_is_the_opaque_mesh() {
     let shape = UVec3::splat(PADDED_CHUNK_SIZE);
     let mut rng = StdRng::seed_from_u64(0x0BA);
     let input: MeshingInput<u8> = meshing_input(
-        Arc::from(noisy_voxels(&mut rng, shape, 0.5)),
+        Arc::from(noisy_voxels(&mut rng, shape, 0.5, 1..4)),
         shape,
         shape,
         0,
@@ -691,4 +725,255 @@ fn a_mesh_turned_into_chunk_meshes_is_the_opaque_mesh() {
     let groups: Vec<_> = meshes.iter().map(|(group, _)| group).collect();
     assert_eq!(groups, [input.materials.face_group(1)]);
     assert_eq!(mesh_bytes_hash(opaque_mesh(&meshes)), hash);
+}
+
+const STONE: u8 = 1;
+const LEAVES: u8 = 4;
+const GLASS: u8 = 5;
+const WATER: u8 = 6;
+const STAINED_GLASS: u8 = 7;
+const GLASS_BRICKS: u8 = 8;
+const GRATE: u8 = 9;
+const AMBER: u8 = 10;
+const ICE: u8 = 11;
+const VINES: u8 = 12;
+
+/// The face rules of a world with stone and two more opaque materials below
+/// 4, and translucent materials of each kind from 4 to 12, with both settings
+/// of inner faces and of ambient occlusion.
+fn translucent_materials() -> MeshingMaterials<u8> {
+    MeshingMaterials::of_table(Arc::new(MaterialTable::of_translucent(vec![
+        (LEAVES, Translucency::cutout()),
+        (GLASS, Translucency::blended()),
+        (WATER, Translucency::blended()),
+        (STAINED_GLASS, Translucency::multiplied()),
+        (
+            GLASS_BRICKS,
+            Translucency::blended().with_inner_faces(InnerFaces::Shown),
+        ),
+        (
+            GRATE,
+            Translucency::cutout()
+                .with_inner_faces(InnerFaces::Hidden)
+                .with_casts_ao(false),
+        ),
+        (
+            AMBER,
+            Translucency::multiplied()
+                .with_inner_faces(InnerFaces::Shown)
+                .with_casts_ao(true),
+        ),
+        (ICE, Translucency::blended().with_takes_ao(false)),
+        (VINES, Translucency::cutout().with_takes_ao(false)),
+    ])))
+}
+
+#[test]
+fn the_face_rules_show_the_faces_a_player_should_see() {
+    let materials = translucent_materials();
+    let solid = WorldVoxel::Solid;
+    let shows = |voxel, neighbour| materials.face_shows(voxel, neighbour);
+
+    // Stone shows behind glass, and glass hides its face against stone.
+    assert!(shows(solid(STONE), solid(GLASS)));
+    assert!(!shows(solid(GLASS), solid(STONE)));
+    assert!(!shows(solid(STONE), solid(STONE)));
+    // Translucent faces show beside air and unset voxels.
+    for open in [WorldVoxel::Air, WorldVoxel::Unset] {
+        assert!(shows(solid(GLASS), open));
+        assert!(shows(solid(LEAVES), open));
+        assert!(shows(solid(STONE), open));
+    }
+    // Water in a glass tank shows both.
+    assert!(shows(solid(WATER), solid(GLASS)));
+    assert!(shows(solid(GLASS), solid(WATER)));
+    // Inner faces follow the setting of the material.
+    assert!(!shows(solid(WATER), solid(WATER)));
+    assert!(!shows(solid(STAINED_GLASS), solid(STAINED_GLASS)));
+    assert!(shows(solid(LEAVES), solid(LEAVES)));
+    assert!(shows(solid(GLASS_BRICKS), solid(GLASS_BRICKS)));
+    // Nothing shows a face of air.
+    assert!(!shows(WorldVoxel::Air, solid(GLASS)));
+}
+
+/// Meshes a chunk of the padded shape 8³ that is `around` everywhere except
+/// at `voxels`, with the face rules of [`translucent_materials`] and a
+/// texture layer per material.
+fn mesh_of(around: WorldVoxel<u8>, voxels: &[(IVec3, u8)]) -> ChunkMeshes {
+    mesh_at_level(around, voxels, 0)
+}
+
+/// Meshes the voxels as [`mesh_of`] does, for a chunk at `lod_level`.
+fn mesh_at_level(
+    around: WorldVoxel<u8>,
+    voxels: &[(IVec3, u8)],
+    lod_level: LodLevel,
+) -> ChunkMeshes {
+    let shape = UVec3::splat(8);
+    let runtime_shape = RuntimeShape::<u32, 3>::new(shape.to_array());
+    let mut array = vec![around; runtime_shape.size() as usize];
+    for &(position, material) in voxels {
+        let index = runtime_shape.linearize(position.as_uvec3().to_array());
+        array[index as usize] = WorldVoxel::Solid(material);
+    }
+    let mut input = meshing_input(
+        Arc::from(array),
+        shape,
+        shape,
+        lod_level,
+        Arc::new(|material| [material as u32; 3]),
+    );
+    input.materials = translucent_materials();
+    generate_chunk_mesh(&input)
+}
+
+/// The quads of the mesh of the face group of `material` in `meshes`, none
+/// when the group has no mesh.
+fn quads_of(meshes: &ChunkMeshes, material: u8) -> Vec<MeshQuad> {
+    let group = translucent_materials().face_group(material);
+    meshes
+        .get(group)
+        .map(|mesh| mesh_quads(mesh, UVec3::splat(8)))
+        .unwrap_or_default()
+}
+
+/// The voxels of a box from `min` to `max`, both included, of `material`.
+fn block(min: IVec3, max: IVec3, material: u8) -> Vec<(IVec3, u8)> {
+    let mut voxels = Vec::new();
+    for z in min.z..=max.z {
+        for y in min.y..=max.y {
+            for x in min.x..=max.x {
+                voxels.push((IVec3::new(x, y, z), material));
+            }
+        }
+    }
+    voxels
+}
+
+#[test]
+fn each_blended_quad_is_one_voxel_side() {
+    let pane = block(IVec3::new(2, 3, 2), IVec3::new(5, 3, 5), GLASS);
+    let quads = quads_of(&mesh_of(WorldVoxel::Air, &pane), GLASS);
+
+    // 16 faces on top, 16 below, and 4 along each of the four edges.
+    assert_eq!(quads.len(), 48);
+    for quad in quads {
+        assert_eq!(quad.faces().len(), 1, "{quad:?}");
+    }
+}
+
+#[test]
+fn multiplied_faces_merge_as_opaque_ones_do() {
+    let pane = block(IVec3::new(2, 3, 2), IVec3::new(5, 3, 5), STAINED_GLASS);
+    let quads = quads_of(&mesh_of(WorldVoxel::Air, &pane), STAINED_GLASS);
+
+    assert_eq!(quads.len(), 6);
+}
+
+/// The shades of the corners of the top face of the stone voxel at
+/// `position`.
+fn top_face_shades(meshes: &ChunkMeshes, position: IVec3) -> [f32; 4] {
+    let up = [0.0, 1.0, 0.0].map(f32::to_bits);
+    let face = quads_of(meshes, STONE)
+        .iter()
+        .flat_map(MeshQuad::faces)
+        .find(|face| {
+            face.normals[0] == up
+                && face
+                    .corners
+                    .iter()
+                    .min_by_key(|corner| (corner.x, corner.z))
+                    == Some(&(position + IVec3::Y))
+        })
+        .unwrap_or_else(|| panic!("no top face at {position}"));
+    face.colors.map(|color| f32::from_bits(color[0]))
+}
+
+#[test]
+fn faces_beside_a_cutout_voxel_that_casts_occlusion_take_its_darkening() {
+    let mut voxels = block(IVec3::new(1, 1, 1), IVec3::new(6, 1, 6), STONE);
+    voxels.push((IVec3::new(4, 2, 3), LEAVES));
+    let meshes = mesh_of(WorldVoxel::Air, &voxels);
+
+    // The two corners of the top of (3, 1, 3) that touch the leaves darken.
+    let shades = top_face_shades(&meshes, IVec3::new(3, 1, 3));
+    assert_eq!(shades.iter().filter(|&&shade| shade < 1.0).count(), 2);
+}
+
+#[test]
+fn faces_beside_water_take_no_darkening() {
+    let mut voxels = block(IVec3::new(1, 1, 1), IVec3::new(6, 1, 6), STONE);
+    voxels.push((IVec3::new(4, 2, 3), WATER));
+    let meshes = mesh_of(WorldVoxel::Air, &voxels);
+
+    assert_eq!(top_face_shades(&meshes, IVec3::new(3, 1, 3)), [1.0; 4]);
+}
+
+#[test]
+fn a_translucent_face_beside_unset_shows() {
+    let meshes = mesh_of(WorldVoxel::Unset, &[(IVec3::splat(3), GLASS)]);
+
+    assert_eq!(quads_of(&meshes, GLASS).len(), 6);
+}
+
+#[test]
+fn a_material_listed_twice_takes_its_first_entry() {
+    let materials =
+        MeshingMaterials::of_table(Arc::new(MaterialTable::of_translucent(vec![
+            (LEAVES, Translucency::cutout()),
+            (GLASS, Translucency::cutout()),
+            (GLASS, Translucency::blended()),
+        ])));
+
+    assert_eq!(materials.face_group(GLASS), materials.face_group(LEAVES));
+    // A cutout material shows its inner faces, where a blended one hides them.
+    let glass = WorldVoxel::Solid(GLASS);
+    assert!(materials.face_shows(glass, glass));
+}
+
+#[test]
+fn texture_coordinates_come_out_scaled_by_the_level() {
+    let top_length = |lod_level| {
+        let stone = [(IVec3::splat(3), STONE)];
+        let up = [0.0, 1.0, 0.0].map(f32::to_bits);
+        let top = quads_of(&mesh_at_level(WorldVoxel::Air, &stone, lod_level), STONE)
+            .into_iter()
+            .find(|quad| quad.normals[0] == up)
+            .unwrap();
+        (top.tex_coords[1] - top.tex_coords[0]).abs().max_element()
+    };
+
+    // A voxel of the padded shape 8³ is 32 / 6 long.
+    let voxel = CHUNK_SIZE_F / 6.0;
+    assert!((top_length(0) - voxel).abs() < 1e-4);
+    assert!((top_length(3) - 8.0 * voxel).abs() < 1e-4);
+}
+
+/// Opaque voxels mesh to the same bytes whether or not the world declares
+/// translucent materials, as long as none of them is placed.
+#[test]
+fn opaque_voxels_mesh_alike_beside_unplaced_translucent_materials() {
+    let mut rng = StdRng::seed_from_u64(0x0A0E);
+    for round in 0..12 {
+        let shape = UVec3::splat(rng.random_range(3..=64));
+        let voxels: VoxelArray<u8> =
+            Arc::from(round_voxels(&mut rng, round, shape, 1..4));
+        let mesh = |materials| {
+            let mut input = meshing_input(
+                voxels.clone(),
+                shape,
+                shape,
+                0,
+                Arc::new(|material| [material as u32; 3]),
+            );
+            input.materials = materials;
+            mesh_bytes_hash(opaque_mesh(&generate_chunk_mesh(&input)))
+        };
+
+        assert_eq!(
+            mesh(MeshingMaterials::all_opaque()),
+            mesh(translucent_materials()),
+            "shape {shape}"
+        );
+    }
 }

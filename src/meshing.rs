@@ -7,11 +7,25 @@
 //! columns of voxels and merges the faces that look the same into larger quads.
 //!
 //! [`MeshingMaterials`] carries the face rules of the world into the mesher, so
-//! that a custom mesher decides which faces show the way the crate does. Every
-//! material is opaque so far: a face shows only where its neighbour isn't
-//! solid, and every face is in one group.
+//! that a custom mesher decides which faces show the way the crate does. The
+//! rules come from the material table of the world. The faces of opaque,
+//! cutout, blended and multiplied materials each go in a face group of their
+//! own, since each group draws with its own material.
+//!
+//! # Translucent faces
+//!
+//! A face of a translucent voxel shows beside air, beside `Unset` and beside
+//! another translucent material, and never against an opaque voxel. With back
+//! faces culled, a blended voxel draws only the faces turned to the camera.
+//! So a lake whose material hides its inner faces draws one layer of tint,
+//! however deep the lake is.
+//!
+//! Blended faces stay one quad per voxel side, since the crate sorts blended
+//! meshes by the centre of each triangle, and a merged quad has one centre
+//! for faces at many distances. Multiplied faces give the same picture in any
+//! order, so they merge as opaque faces do.
 
-use std::marker::PhantomData;
+use std::{hash::Hash, sync::Arc};
 
 use bevy::{
     asset::RenderAssetUsages,
@@ -24,7 +38,9 @@ use ndshape::{RuntimeShape, Shape};
 use crate::{
     chunk::{VoxelArray, CHUNK_SIZE_F},
     configuration::LodLevel,
+    material_table::{Drawn, MaterialTable, Seen},
     prelude::TextureIndexMapperFn,
+    translucency::TranslucentKind,
     voxel::WorldVoxel,
     voxel_material::ATTRIBUTE_TEX_INDEX,
 };
@@ -63,49 +79,114 @@ pub struct MeshingInput<I> {
 /// mesh each face goes in, and how ambient occlusion falls.
 ///
 /// A custom mesher asks these instead of reading the config, so that it shows
-/// the same faces as the built-in mesher. Every material is opaque so far.
+/// the same faces as the built-in mesher and puts them in the same meshes.
+/// The answers come from the materials the world declares in
+/// [`translucent_materials`](crate::prelude::VoxelWorldConfig::translucent_materials).
+/// Every other material is opaque.
+///
+/// Each answer about a material looks the material up in a hash map. In a
+/// world without translucent materials, no answer looks anything up.
 pub struct MeshingMaterials<I> {
-    material: PhantomData<fn() -> I>,
+    /// The table of the world, or `None` when every material is opaque.
+    table: Option<Arc<MaterialTable<I>>>,
 }
 
 impl<I> Clone for MeshingMaterials<I> {
     fn clone(&self) -> Self {
         Self {
-            material: PhantomData,
+            table: self.table.clone(),
         }
     }
 }
 
-impl<I: PartialEq> MeshingMaterials<I> {
+impl<I> MeshingMaterials<I> {
     /// The face rules of a world whose materials are all opaque.
     pub(crate) fn all_opaque() -> Self {
+        Self { table: None }
+    }
+}
+
+impl<I: Copy + Eq + Hash> MeshingMaterials<I> {
+    /// The face rules of a world with the material table `table`.
+    #[cfg_attr(
+        not(test),
+        allow(dead_code, reason = "chunk tasks pass the table once face groups draw")
+    )]
+    pub(crate) fn of_table(table: Arc<MaterialTable<I>>) -> Self {
         Self {
-            material: PhantomData,
+            table: (!table.all_opaque()).then_some(table),
         }
+    }
+
+    /// Returns the material table of the world, or `None` when every material
+    /// is opaque.
+    pub(crate) fn table(&self) -> Option<&MaterialTable<I>> {
+        self.table.as_deref()
     }
 
     /// Returns whether the face of `voxel` towards `neighbour` shows.
     ///
-    /// A face shows where `voxel` is solid and `neighbour` isn't.
+    /// - The face of an opaque voxel shows where `neighbour` isn't opaque, so
+    ///   stone shows behind glass.
+    /// - The face of a translucent voxel shows where `neighbour` is neither
+    ///   opaque nor a voxel of the same material with its inner faces hidden.
+    ///   So glass shows beside air and beside `Unset`, and both faces show
+    ///   where water meets glass.
+    /// - Between two voxels of one translucent material, the faces follow the
+    ///   [`InnerFaces`](crate::prelude::InnerFaces) of the material.
+    ///
+    /// Air and `Unset` voxels have no faces.
     pub fn face_shows(&self, voxel: WorldVoxel<I>, neighbour: WorldVoxel<I>) -> bool {
-        voxel.is_solid() && !neighbour.is_solid()
+        let WorldVoxel::Solid(material) = voxel else {
+            return false;
+        };
+        let Some(table) = self.table() else {
+            return !neighbour.is_solid();
+        };
+        let WorldVoxel::Solid(beside) = neighbour else {
+            return true;
+        };
+        let neighbour = table.get(beside);
+        if neighbour.seen == Seen::Opaque {
+            return false;
+        }
+        !(beside == material && neighbour.hides_inner_faces())
     }
 
     /// Returns the face group the faces of `material` go in.
-    pub fn face_group(&self, _material: I) -> FaceGroup {
-        FaceGroup::OPAQUE
+    ///
+    /// Opaque, cutout, blended and multiplied materials each have a group of
+    /// their own. A mesher passes the group on to [`ChunkMeshes::insert`]
+    /// without looking inside it.
+    pub fn face_group(&self, material: I) -> FaceGroup {
+        match self.table() {
+            None => FaceGroup::OPAQUE,
+            Some(table) => FaceGroup::of(table.get(material).drawn),
+        }
     }
 
     /// Returns whether `voxel` darkens the corners of the faces around it with
-    /// ambient occlusion. Every solid voxel does.
+    /// ambient occlusion.
+    ///
+    /// Every opaque voxel does. A translucent voxel does when its material
+    /// casts ambient occlusion, as cutout materials do by default.
     pub fn casts_ao(&self, voxel: WorldVoxel<I>) -> bool {
-        voxel.is_solid()
+        let WorldVoxel::Solid(material) = voxel else {
+            return false;
+        };
+        match self.table() {
+            None => true,
+            Some(table) => table.get(material).casts_ao(),
+        }
     }
 
     /// Returns whether the faces of `material` are darkened by the ambient
     /// occlusion of the voxels around them.
-    pub fn takes_ao(&self, _material: I) -> bool {
-        true
+    pub fn takes_ao(&self, material: I) -> bool {
+        match self.table() {
+            None => true,
+            Some(table) => table.get(material).takes_ao(),
+        }
     }
 }
 
@@ -120,6 +201,25 @@ pub struct FaceGroup(u8);
 impl FaceGroup {
     /// The faces of opaque materials, drawn in the mesh of the chunk entity.
     pub(crate) const OPAQUE: Self = Self(0);
+    /// The faces of cutout materials.
+    pub(crate) const CUTOUT: Self = Self(1);
+    /// The faces of blended materials that don't draw by multiplying.
+    pub(crate) const BLENDED: Self = Self(2);
+    /// The faces of multiplied materials.
+    pub(crate) const MULTIPLIED: Self = Self(3);
+    /// The number of groups the built-in mesher fills.
+    const COUNT: usize = 4;
+
+    /// Returns the group of the faces of a material that draws as `drawn`
+    /// says, or the opaque group for `None`.
+    fn of(drawn: Option<Drawn>) -> Self {
+        match drawn.map(|drawn| drawn.kind) {
+            None => Self::OPAQUE,
+            Some(TranslucentKind::Cutout) => Self::CUTOUT,
+            Some(TranslucentKind::Blended) => Self::BLENDED,
+            Some(TranslucentKind::Multiplied) => Self::MULTIPLIED,
+        }
+    }
 }
 
 /// The meshes of one chunk, one for each [`FaceGroup`] that has faces.
@@ -169,8 +269,17 @@ impl ChunkMeshes {
     }
 }
 
-/// Meshes the chunk of `input` with the built-in mesher, putting every face in
-/// the opaque group.
+/// Meshes the chunk of `input` with the built-in mesher, putting each face in
+/// the mesh of the face group its material names.
+///
+/// The faces that show are the ones [`MeshingMaterials::face_shows`] shows.
+/// Faces next to each other merge into one quad where they look the same. The
+/// faces of a blended material never merge, so that the crate can sort them
+/// one voxel side at a time.
+///
+/// The returned meshes always hold a mesh for the opaque group, which may have
+/// no vertices. The other groups have a mesh only where the chunk has faces
+/// in them.
 ///
 /// The voxels are resampled to the nearest voxel when `input.mesh_shape`
 /// differs from `input.data_shape`. The built-in mesher meshes at most a
@@ -180,7 +289,7 @@ impl ChunkMeshes {
 /// The texture coordinates advance by `1 << input.lod_level` per voxel, so a
 /// texture covers one level-0 voxel at every level once the crate scales the
 /// mesh up to the extent of the chunk.
-pub fn generate_chunk_mesh<I: PartialEq + Copy>(input: &MeshingInput<I>) -> ChunkMeshes {
+pub fn generate_chunk_mesh<I: Copy + Eq + Hash>(input: &MeshingInput<I>) -> ChunkMeshes {
     let mesh_shape = input.mesh_shape.min(UVec3::splat(MAX_BINARY_MESH_EXTENT));
     let shape = RuntimeShape::<u32, 3>::new(mesh_shape.to_array());
 
@@ -194,7 +303,13 @@ pub fn generate_chunk_mesh<I: PartialEq + Copy>(input: &MeshingInput<I>) -> Chun
     };
 
     let texture_scale = (1u32 << input.lod_level) as f32;
-    binary_chunk_mesh(voxels, &shape, &input.texture_index_mapper, texture_scale).into()
+    binary_chunk_mesh(
+        voxels,
+        &shape,
+        &input.texture_index_mapper,
+        &input.materials,
+        texture_scale,
+    )
 }
 
 /// The most voxels along an axis that [`binary_chunk_mesh`] meshes. It keeps
@@ -301,42 +416,140 @@ struct Quad {
     height: u32,
 }
 
+/// The column bit sets of the translucent voxels of a chunk, kept only in a
+/// world with translucent materials. Bit z of the column at x + y * size_x
+/// stands for voxel (x, y, z), as in the opaque columns.
+struct TranslucentColumns {
+    /// Where the voxel is translucent.
+    translucent: Vec<u64>,
+    /// Where the voxel darkens the faces around it with ambient occlusion.
+    /// Opaque voxels always do.
+    casters: Vec<u64>,
+    /// Where the voxel is translucent and hides the faces between two voxels
+    /// of its material. The mesher compares materials only where two such
+    /// voxels meet.
+    hidden: Vec<u64>,
+}
+
+/// What decides how a face looks, and whether it merges with the faces next
+/// to it.
+#[derive(Clone, Copy)]
+struct FaceLook<I> {
+    /// Which of the 3×3 voxels around the voxel in front of the face cast
+    /// ambient occlusion: bit 3 * (b + 1) + a + 1 for the voxel a along u and
+    /// b along v from it. It is 0 for a face that takes no ambient occlusion.
+    casters_around: u16,
+    voxel: WorldVoxel<I>,
+    group: FaceGroup,
+    /// Whether the face stays a quad of its own, as blended faces do.
+    alone: bool,
+}
+
+impl<I: PartialEq> PartialEq for FaceLook<I> {
+    /// Two faces look the same when they have the same voxel and the same
+    /// casters around them, unless their faces stay alone.
+    fn eq(&self, other: &Self) -> bool {
+        self.casters_around == other.casters_around
+            && self.voxel == other.voxel
+            && !self.alone
+    }
+}
+
 /// Meshes `voxels`, finding the visible faces with bitwise operations on columns
 /// of voxels. `shape` is at most [`MAX_BINARY_MESH_EXTENT`] voxels along each
 /// axis. Texture coordinates advance by `texture_scale` per voxel.
 ///
 /// Neighbouring faces merge into one quad when they have the same material and
-/// the same solid voxels among the eight around the voxel in front of them.
-/// Their ambient occlusion is then the same, so the mesh looks as if each face
-/// were a quad of its own.
-pub(crate) fn binary_chunk_mesh<I: PartialEq + Copy>(
+/// the same ambient occlusion casters among the eight voxels around the voxel
+/// in front of them. Their ambient occlusion is then the same, so the mesh
+/// looks as if each face were a quad of its own. Blended faces never merge,
+/// since a sort by the centre of each triangle needs them one voxel side at a
+/// time.
+///
+/// # Column bit sets
+///
+/// Each column of voxels along z is the bits of a `u64`. A world whose
+/// materials are all opaque keeps one bit set, of the opaque voxels, which
+/// also stands for the voxels that cast ambient occlusion. Its meshes come out
+/// as they did before translucent materials existed. A world with translucent
+/// materials keeps the three bit sets of [`TranslucentColumns`] beside it, and
+/// looks each material up once per run of that material.
+///
+/// A face shows where its voxel is solid and the voxel in front isn't opaque.
+/// The face is hidden again where both voxels are translucent, hide their
+/// inner faces, and hold the same material. Only those pairs of voxels are
+/// compared, so a world with no such material compares none.
+pub(crate) fn binary_chunk_mesh<I: Copy + Eq + Hash>(
     voxels: &[WorldVoxel<I>],
     shape: &RuntimeShape<u32, 3>,
     texture_index_mapper: &TextureIndexMapperFn<I>,
+    materials: &MeshingMaterials<I>,
     texture_scale: f32,
-) -> Mesh {
+) -> ChunkMeshes {
     let extents = shape.as_array().map(|extent| extent as usize);
     let [size_x, size_y, size_z] = extents;
     // Faces are made only for the voxels inside the padding.
     if size_x < 3 || size_y < 3 || size_z < 3 {
-        return MeshBuffers::new(0, shape, texture_scale).into_mesh();
+        return MeshBuffers::new(0, shape, texture_scale).into_mesh().into();
     }
+    let layer_size = size_x * size_y;
 
-    // Bit z of the column at x + y * size_x is set where voxel (x, y, z) is solid.
-    let mut columns = vec![0u64; size_x * size_y];
-    for (z, layer) in voxels.chunks_exact(size_x * size_y).enumerate() {
-        for (column, voxel) in columns.iter_mut().zip(layer) {
-            *column |= (voxel.is_solid() as u64) << z;
+    // Bit z of the column at x + y * size_x is set where voxel (x, y, z) is
+    // opaque.
+    let mut opaque = vec![0u64; layer_size];
+    let mut lookup = materials.table().map(MaterialTable::lookup);
+    let translucent = match &mut lookup {
+        None => {
+            for (z, layer) in voxels.chunks_exact(layer_size).enumerate() {
+                for (column, voxel) in opaque.iter_mut().zip(layer) {
+                    *column |= (voxel.is_solid() as u64) << z;
+                }
+            }
+            None
         }
-    }
+        Some(lookup) => {
+            let mut columns = TranslucentColumns {
+                translucent: vec![0u64; layer_size],
+                casters: vec![0u64; layer_size],
+                hidden: vec![0u64; layer_size],
+            };
+            for (z, layer) in voxels.chunks_exact(layer_size).enumerate() {
+                for (column, voxel) in layer.iter().enumerate() {
+                    let WorldVoxel::Solid(material) = *voxel else {
+                        continue;
+                    };
+                    let properties = lookup.get(material);
+                    let bit = 1u64 << z;
+                    match properties.seen {
+                        Seen::Opaque => opaque[column] |= bit,
+                        Seen::Through(_) => columns.translucent[column] |= bit,
+                    }
+                    if properties.casts_ao() {
+                        columns.casters[column] |= bit;
+                    }
+                    if properties.hides_inner_faces() {
+                        columns.hidden[column] |= bit;
+                    }
+                }
+            }
+            Some(columns)
+        }
+    };
     let interior_z = ((1u64 << (size_z - 1)) - 1) & !1;
-    let column = |x: usize, y: usize| columns[x + y * size_x];
+    let column = |x: usize, y: usize| opaque[x + y * size_x];
+    let casters = translucent
+        .as_ref()
+        .map_or(&opaque, |translucent| &translucent.casters);
+    let caster_column = |x: usize, y: usize| casters[x + y * size_x];
     // Which of the 3×3 voxels centred on the voxel at u and v of `layer` across
-    // `normal_axis` are solid: bit 3 * (b + 1) + a + 1 for the voxel a along u
-    // and b along v from it.
-    let solid_around = |normal_axis: usize, layer: usize, u: usize, v: usize| {
-        let three = |x, y| (column(x, y) >> (u - 1)) as u16 & 0b111;
-        let one = |x, y| (column(x, y) >> layer) as u16 & 1;
+    // `normal_axis` cast ambient occlusion: bit 3 * (b + 1) + a + 1 for the
+    // voxel a along u and b along v from it. The centre voxel never darkens
+    // its own face, but a translucent one can cast. Two faces whose front
+    // voxels differ in that would merge into a quad whose ambient occlusion
+    // changes across it, so the centre bit is kept too.
+    let casters_around = |normal_axis: usize, layer: usize, u: usize, v: usize| {
+        let three = |x, y| (caster_column(x, y) >> (u - 1)) as u16 & 0b111;
+        let one = |x, y| (caster_column(x, y) >> layer) as u16 & 1;
         match normal_axis {
             0 => three(layer, v - 1) | three(layer, v) << 3 | three(layer, v + 1) << 6,
             1 => three(v - 1, layer) | three(v, layer) << 3 | three(v + 1, layer) << 6,
@@ -345,6 +558,7 @@ pub(crate) fn binary_chunk_mesh<I: PartialEq + Copy>(
                     | one(u, v - 1) << 1
                     | one(u + 1, v - 1) << 2
                     | one(u - 1, v) << 3
+                    | one(u, v) << 4
                     | one(u + 1, v) << 5
                     | one(u - 1, v + 1) << 6
                     | one(u, v + 1) << 7
@@ -364,15 +578,59 @@ pub(crate) fn binary_chunk_mesh<I: PartialEq + Copy>(
     let mut row_masks = [[0u64; MAX_BINARY_MESH_EXTENT as usize]; 6];
     for y in 1..size_y - 1 {
         for x in 1..size_x - 1 {
-            let solid = column(x, y) & interior_z;
-            let [neg_x, neg_y, neg_z, pos_x, pos_y, pos_z] = [
-                solid & !column(x - 1, y),
-                solid & !column(x, y - 1),
-                solid & !(column(x, y) << 1),
-                solid & !column(x + 1, y),
-                solid & !column(x, y + 1),
-                solid & !(column(x, y) >> 1),
-            ];
+            let [neg_x, neg_y, neg_z, pos_x, pos_y, pos_z] = match &translucent {
+                None => {
+                    let solid = column(x, y) & interior_z;
+                    [
+                        solid & !column(x - 1, y),
+                        solid & !column(x, y - 1),
+                        solid & !(column(x, y) << 1),
+                        solid & !column(x + 1, y),
+                        solid & !column(x, y + 1),
+                        solid & !(column(x, y) >> 1),
+                    ]
+                }
+                Some(translucent) => {
+                    let at = x + y * size_x;
+                    let solid = (column(x, y) | translucent.translucent[at]) & interior_z;
+                    let hidden_column =
+                        |x: usize, y: usize| translucent.hidden[x + y * size_x];
+                    let hidden = hidden_column(x, y) & interior_z;
+                    // The bits of `candidates` where voxel z of this column
+                    // holds the same voxel as the one `step` further on in
+                    // `voxels`.
+                    let same = |candidates: u64, step: isize| {
+                        set_bits(candidates)
+                            .filter(|z| {
+                                let index = at + z * layer_size;
+                                voxels[index] == voxels[index.wrapping_add_signed(step)]
+                            })
+                            .fold(0, |bits, z| bits | 1 << z)
+                    };
+                    let (step_x, step_y, step_z) =
+                        (1, size_x as isize, layer_size as isize);
+                    [
+                        solid
+                            & !column(x - 1, y)
+                            & !same(hidden & hidden_column(x - 1, y), -step_x),
+                        solid
+                            & !column(x, y - 1)
+                            & !same(hidden & hidden_column(x, y - 1), -step_y),
+                        solid
+                            & !(column(x, y) << 1)
+                            & !same(hidden & hidden_column(x, y) << 1, -step_z),
+                        solid
+                            & !column(x + 1, y)
+                            & !same(hidden & hidden_column(x + 1, y), step_x),
+                        solid
+                            & !column(x, y + 1)
+                            & !same(hidden & hidden_column(x, y + 1), step_y),
+                        solid
+                            & !(column(x, y) >> 1)
+                            & !same(hidden & hidden_column(x, y) >> 1, step_z),
+                    ]
+                }
+            };
             for (face, bits) in [(0, neg_x), (3, pos_x)] {
                 face_rows[face][x * size_y + y] = bits;
                 row_masks[face][x] |= ((bits != 0) as u64) << y;
@@ -391,12 +649,16 @@ pub(crate) fn binary_chunk_mesh<I: PartialEq + Copy>(
         }
     }
 
-    let strides = [1, size_x, size_x * size_y];
+    let strides = [1, size_x, layer_size];
     let row_length = MAX_BINARY_MESH_EXTENT as usize;
-    // What decides how the face at u and v of a layer looks, stored at
-    // u + v * row_length: which voxels around the one in front of it are
-    // solid, and its voxel.
-    let mut looks = vec![(0, WorldVoxel::Unset); row_length * row_length];
+    // How the face at u and v of a layer looks, stored at u + v * row_length.
+    let unset = FaceLook {
+        casters_around: 0,
+        voxel: WorldVoxel::Unset,
+        group: FaceGroup::OPAQUE,
+        alone: false,
+    };
+    let mut looks = vec![unset; row_length * row_length];
     let mut quads = Vec::new();
     for (face, direction) in FACE_DIRECTIONS.iter().enumerate() {
         let [normal_axis, u_axis, v_axis] = direction.axes;
@@ -414,17 +676,37 @@ pub(crate) fn binary_chunk_mesh<I: PartialEq + Copy>(
                     let voxel_index = layer * strides[normal_axis]
                         + u * strides[u_axis]
                         + v * strides[v_axis];
-                    looks[u + v * row_length] = (
-                        solid_around(normal_axis, front_layer, u, v),
-                        voxels[voxel_index],
-                    );
+                    let voxel = voxels[voxel_index];
+                    let around = || casters_around(normal_axis, front_layer, u, v);
+                    looks[u + v * row_length] = match (&mut lookup, voxel) {
+                        (Some(lookup), WorldVoxel::Solid(material)) => {
+                            let properties = lookup.get(material);
+                            let group = FaceGroup::of(properties.drawn);
+                            FaceLook {
+                                casters_around: if properties.takes_ao() {
+                                    around()
+                                } else {
+                                    0
+                                },
+                                voxel,
+                                group,
+                                alone: group == FaceGroup::BLENDED,
+                            }
+                        }
+                        _ => FaceLook {
+                            casters_around: around(),
+                            voxel,
+                            group: FaceGroup::OPAQUE,
+                            alone: false,
+                        },
+                    };
                 }
             }
             merge_faces(
                 rows,
                 row_mask,
                 |u, v| looks[u + v * row_length],
-                |u, v, width, height, looks| {
+                |u, v, width, height, look| {
                     let mut minimum = [0; 3];
                     minimum[normal_axis] = layer as u32;
                     minimum[u_axis] = u as u32;
@@ -434,35 +716,53 @@ pub(crate) fn binary_chunk_mesh<I: PartialEq + Copy>(
                         width,
                         height,
                     };
-                    quads.push((face, quad, looks));
+                    quads.push((face, quad, look));
                 },
             );
         }
     }
 
     let faces = FaceNumbers::of_chunk(voxel_size_from_shape(shape));
-    let mut buffers = MeshBuffers::new(quads.len(), shape, texture_scale);
-    for (face, quad, (solid_around, voxel)) in quads {
-        let material_type = match voxel {
+    let mut quad_counts = [0; FaceGroup::COUNT];
+    for (_, _, look) in &quads {
+        quad_counts[look.group.0 as usize] += 1;
+    }
+    // The opaque group always has a mesh, the others only where they have
+    // quads.
+    let mut buffers: [Option<MeshBuffers>; FaceGroup::COUNT] =
+        std::array::from_fn(|group| {
+            (group == FaceGroup::OPAQUE.0 as usize || quad_counts[group] > 0)
+                .then(|| MeshBuffers::new(quad_counts[group], shape, texture_scale))
+        });
+    for (face, quad, look) in quads {
+        let material_type = match look.voxel {
             WorldVoxel::Solid(mt) => texture_index_mapper(mt),
             _ => [0, 0, 0],
         };
-        let solid = |bit: u16| solid_around >> bit & 1 == 1;
+        let casts = |bit: u16| look.casters_around >> bit & 1 == 1;
         // Around the voxel in front, starting at the one before it along u and
         // going round towards the one before it along v.
         let ao = side_aos([
-            solid(3),
-            solid(0),
-            solid(1),
-            solid(2),
-            solid(5),
-            solid(8),
-            solid(7),
-            solid(6),
+            casts(3),
+            casts(0),
+            casts(1),
+            casts(2),
+            casts(5),
+            casts(8),
+            casts(7),
+            casts(6),
         ]);
-        buffers.push_quad(&faces[face], &quad, ao, material_type);
+        if let Some(buffers) = &mut buffers[look.group.0 as usize] {
+            buffers.push_quad(&faces[face], &quad, ao, material_type);
+        }
     }
-    buffers.into_mesh()
+    let mut meshes = ChunkMeshes::default();
+    for (group, buffers) in buffers.into_iter().enumerate() {
+        if let Some(buffers) = buffers {
+            meshes.insert(FaceGroup(group as u8), buffers.into_mesh());
+        }
+    }
+    meshes
 }
 
 /// The indices of the set bits of `bits`, lowest first.

@@ -81,6 +81,25 @@ impl MaterialProperties {
         emission: None,
     };
 
+    /// Returns whether a voxel of the material darkens the faces around it
+    /// with ambient occlusion. Every opaque voxel does.
+    pub fn casts_ao(&self) -> bool {
+        self.drawn.is_none_or(|drawn| drawn.casts_ao)
+    }
+
+    /// Returns whether the faces of the material take the ambient occlusion
+    /// of the voxels around them. Every opaque face does.
+    pub fn takes_ao(&self) -> bool {
+        self.drawn.is_none_or(|drawn| drawn.takes_ao)
+    }
+
+    /// Returns whether the material is translucent and hides the faces
+    /// between two of its voxels.
+    pub fn hides_inner_faces(&self) -> bool {
+        self.drawn
+            .is_some_and(|drawn| drawn.inner_faces == InnerFaces::Hidden)
+    }
+
     fn translucent(translucency: Translucency) -> Self {
         Self {
             seen: Seen::Through(translucency.light_filter),
@@ -139,6 +158,18 @@ impl<I: Copy + Eq + std::hash::Hash> MaterialTable<I> {
             translucent: any_translucent,
             version,
         }
+    }
+
+    /// Returns the table of a world that declares the translucent materials
+    /// of `translucent` and no emissive one.
+    #[cfg(test)]
+    pub fn of_translucent(translucent: Vec<(I, Translucency)>) -> Self {
+        Self::new(
+            translucent,
+            #[cfg(feature = "light_propagation")]
+            Vec::new(),
+            0,
+        )
     }
 
     /// Returns the table of the lists that `config` declares, at `version`.
