@@ -12,6 +12,7 @@ use crate::{
     configuration::{LodLevel, VoxelWorldConfig},
     edits::{EditDelta, EditsCommitted},
     grid::{GridId, GridKey},
+    material_table::WorldMaterials,
     mesh_cache::*,
     plugin::WorldMaterial,
     pool_budget::PoolBudget,
@@ -145,6 +146,7 @@ where
         chunks: Query<&Chunk<C>>,
         world_root: Query<Entity, With<WorldRoot<C>>>,
         configuration: Res<C>,
+        materials: Res<WorldMaterials<C>>,
         camera_info: CameraInfo<C>,
     ) {
         #[cfg(feature = "trace")]
@@ -183,6 +185,7 @@ where
         // checks run measurably slower in the scattered order.
         let plan = streaming_policy::plan(
             configuration.as_ref(),
+            &materials.table,
             &cameras,
             chunks
                 .iter()

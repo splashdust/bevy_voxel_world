@@ -25,6 +25,7 @@ use crate::{
     chunk_map::{ChunkMap, ChunkMapData, ChunkMapRemoveBuffer, ChunkMapUpdateBuffer},
     configuration::{FillHint, LodLevel, VoxelLookupFn, VoxelWorldConfig},
     grid::{GridId, GridKey, GridTable, PerGrid},
+    material_table::{MaterialTable, WorldMaterials},
     mesh_cache::{MeshCache, MeshCacheInsertBuffer, MeshRef},
     meshing::{MeshingMaterials, MAX_BINARY_MESH_EXTENT},
     pool_budget::{JobKind, PendingChunks, PoolBudget},
@@ -904,6 +905,7 @@ impl<C: VoxelWorldConfig> ChunkLifecycle<C> {
         voxel_edits: Res<VoxelEdits<C, C::MaterialIndex>>,
         chunk_map: Res<ChunkMap<C, C::MaterialIndex>>,
         configuration: Res<C>,
+        materials: Res<WorldMaterials<C>>,
         #[cfg(feature = "light_propagation")] light: Option<
             Res<crate::light::LightSettings<C>>,
         >,
@@ -923,6 +925,7 @@ impl<C: VoxelWorldConfig> ChunkLifecycle<C> {
                 mesh_cache: mesh_cache.as_ref(),
                 voxel_edits: voxel_edits.as_ref(),
                 chunk_map: &chunk_map_read_lock,
+                materials: &materials.table,
                 #[cfg(feature = "light_propagation")]
                 light: light.as_deref(),
             },
@@ -1026,7 +1029,7 @@ impl<C: VoxelWorldConfig> ChunkLifecycle<C> {
                 None => MeshDecision::Unchanged,
                 Some(mesh_assets) => {
                     let hash = chunk_task.voxels_hash();
-                    let mesh_handle = if chunk_task.is_empty() || chunk_task.is_full() {
+                    let mesh_handle = if chunk_task.skips_mesh() {
                         None
                     } else if let Some(mesh_handle) = mesh_cache.get_mesh_handle(&hash) {
                         user_bundle = mesh_cache.get_user_bundle(&hash);
@@ -1412,6 +1415,9 @@ struct TaskStarter<'a, C: VoxelWorldConfig> {
     mesh_cache: &'a MeshCache<C>,
     voxel_edits: &'a VoxelEdits<C, C::MaterialIndex>,
     chunk_map: &'a RwLockReadGuard<'a, ChunkMapData<C::MaterialIndex>>,
+    /// The material table each task keeps while it runs, so a newer table
+    /// never changes the opacity of a chunk midway.
+    materials: &'a Arc<MaterialTable<C::MaterialIndex>>,
     #[cfg(feature = "light_propagation")]
     light: Option<&'a crate::light::LightSettings<C>>,
 }
@@ -1518,17 +1524,17 @@ impl<C: VoxelWorldConfig> TaskStarter<'_, C> {
         }
 
         let mesh_map = self.mesh_cache.get_mesh_map();
+        let materials = Arc::clone(self.materials);
 
         let task = self.thread_pool.spawn(async move {
             #[cfg(feature = "trace")]
             let _span = bevy::log::info_span!("chunk_task").entered();
-            chunk_task.generate(voxel_data_fn, previous_chunk_data);
+            chunk_task.generate(voxel_data_fn, previous_chunk_data, &materials);
             #[cfg(debug_assertions)]
             chunk_task.check_hint();
             chunk_task.post_voxel();
 
-            // An empty or full chunk has no faces to mesh.
-            if chunk_task.is_empty() || chunk_task.is_full() {
+            if chunk_task.skips_mesh() {
                 return chunk_task;
             }
             if !chunk_task.is_mesh_cached(&mesh_map) {

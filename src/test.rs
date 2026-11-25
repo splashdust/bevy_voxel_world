@@ -3447,12 +3447,17 @@ fn a_coarse_chunk_with_sparse_data_shows_an_edit_past_the_next_level_0_chunk() {
         edits.chunk_edits(key, crate::chunk::padding_depth(shape, key.lod_level)),
         FillHint::Unknown,
     );
-    task.generate(|_, _| WorldVoxel::Air, None);
+    task.generate(|_, _| WorldVoxel::Air, None, &opaque_materials());
 
     assert_eq!(
         task.chunk_data.get_voxel(UVec3::new(0, 1, 1)),
         WorldVoxel::Solid(1)
     );
+}
+
+/// The material table of a world that declares no translucent material.
+fn opaque_materials() -> crate::material_table::MaterialTable<u8> {
+    crate::material_table::MaterialTable::of_config(&DefaultWorld, 0)
 }
 
 /// A chunk task for the level-0 chunk at the origin with the data `shape`.
@@ -3482,6 +3487,7 @@ fn a_densely_sampled_chunk_reads_its_low_padding_from_the_neighbouring_chunk() {
             }
         },
         None,
+        &opaque_materials(),
     );
 
     assert_eq!(
@@ -3521,6 +3527,7 @@ fn a_chunk_with_uneven_spacing_samples_and_answers_at_rounded_down_positions() {
             WorldVoxel::Solid((pos.x + 10) as u8)
         },
         None,
+        &opaque_materials(),
     );
 
     let sampled = sampled.lock().unwrap();
@@ -3561,3 +3568,4 @@ mod meshing;
 mod sub_grids;
 mod sync;
 mod translucency;
+mod translucent_streaming;

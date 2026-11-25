@@ -14,6 +14,7 @@ use crate::{
     configuration::{
         ChunkDespawnStrategy, ChunkSpawnStrategy, FillHint, LodLevel, VoxelWorldConfig,
     },
+    material_table::{MaterialTable, Seen},
     voxel::WorldVoxel,
 };
 
@@ -129,48 +130,59 @@ impl CameraSnapshot {
 }
 
 /// What the streaming policy needs to know about a chunk key.
+///
+/// The occupancy counts opaque voxels only. Spawning rays see through air and
+/// translucent voxels alike, so a chunk of glass and water is `Open`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Occupancy {
     /// No chunk exists here.
     Missing,
     /// A chunk exists here, but its voxels aren't published yet.
     Unpublished,
-    /// A chunk exists here and its published voxels are all air.
-    Empty,
-    /// A chunk exists here and its published voxels are solid in places.
+    /// A chunk exists here and none of its published voxels is opaque.
+    Open,
+    /// A chunk exists here and its published voxels are opaque in places.
     Mixed,
-    /// A chunk exists here and its published voxels are all solid.
-    Full,
+    /// A chunk exists here and its published voxels are all opaque.
+    Opaque,
 }
 
 impl Occupancy {
     /// Whether a chunk exists here with its voxels published.
     fn is_published(self) -> bool {
-        matches!(self, Occupancy::Empty | Occupancy::Mixed | Occupancy::Full)
+        matches!(self, Occupancy::Open | Occupancy::Mixed | Occupancy::Opaque)
     }
 
     /// The occupancy of a chunk with published `data`.
-    ///
-    /// Every solid voxel counts as opaque, so a ray sees nothing behind a full
-    /// chunk. Supporting translucent voxels means changing this and
-    /// [`Occupancy::of_uniform`] together.
     pub fn of_data<I>(data: &ChunkData<I>) -> Self {
-        if data.is_full {
-            Occupancy::Full
-        } else if data.is_empty {
-            Occupancy::Empty
+        if data.all_opaque {
+            Occupancy::Opaque
+        } else if data.no_opaque {
+            Occupancy::Open
         } else {
             Occupancy::Mixed
         }
     }
+}
 
-    /// The occupancy a chunk filled with `voxel` throughout will have once
-    /// published, matching [`Occupancy::of_data`].
-    pub fn of_uniform<I: PartialEq>(voxel: WorldVoxel<I>) -> Self {
-        if voxel.is_solid() {
-            Occupancy::Full
-        } else {
-            Occupancy::Empty
+/// What the fill hint of a missing chunk tells the streaming policy.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Hint {
+    /// The chunk will be air or opaque throughout once published, with this
+    /// occupancy. The hint can stand in for the chunk, so it needn't spawn.
+    StandsIn(Occupancy),
+    /// The chunk will be one translucent material throughout. Rays see
+    /// through it as through an open chunk, but it still spawns and
+    /// generates, since it has faces to draw and light to solve.
+    Translucent,
+}
+
+impl Hint {
+    /// The occupancy the chunk will have once published.
+    fn occupancy(self) -> Occupancy {
+        match self {
+            Hint::StandsIn(occupancy) => occupancy,
+            Hint::Translucent => Occupancy::Open,
         }
     }
 }
@@ -201,8 +213,8 @@ pub(crate) trait ChunkLookup {
 /// before it stops.
 ///
 /// Two covers the next chunk along the ray, and one behind it in case the first
-/// turns out to be air. A larger value spawns more chunks hidden behind solid
-/// ones, wherever a ray reaches solid voxels before their chunk is published.
+/// turns out to be air. A larger value spawns more chunks hidden behind opaque
+/// ones, wherever a ray reaches opaque voxels before their chunk is published.
 const RAY_LOOKAHEAD: usize = 2;
 
 /// The most rays cast in one frame, as a multiple of `spawning_rays`.
@@ -234,10 +246,12 @@ pub(crate) struct StreamingPlan {
 /// Plans this frame's spawns and retirements.
 ///
 /// `chunks` are the chunks that exist, and `lookup` gives the occupancy of any
-/// chunk key. `wanted` is how many chunks the chunk lifecycle could start right
+/// chunk key. `materials` tells which materials a fill hint can be seen
+/// through. `wanted` is how many chunks the chunk lifecycle could start right
 /// away beyond those already Pending. `rng` picks where to cast spawning rays.
 pub(crate) fn plan<C: VoxelWorldConfig>(
     config: &C,
+    materials: &MaterialTable<C::MaterialIndex>,
     cameras: &[CameraSnapshot],
     chunks: impl IntoIterator<Item = ChunkKey>,
     lookup: &impl ChunkLookup,
@@ -248,7 +262,7 @@ pub(crate) fn plan<C: VoxelWorldConfig>(
     if cameras.is_empty() {
         return plan;
     }
-    let planner = Planner::new(config, cameras, lookup);
+    let planner = Planner::new(config, materials, cameras, lookup);
 
     plan.spawn = planner.chunks_to_spawn(wanted, rng);
     if planner.coarsest == 0 && lookup.coarsest_level() == 0 {
@@ -272,8 +286,9 @@ pub(crate) fn plan<C: VoxelWorldConfig>(
 
 /// One frame's view of the configuration, the cameras and the chunks that
 /// exist, and the rules that follow from them.
-struct Planner<'a, C, L> {
+struct Planner<'a, C: VoxelWorldConfig, L> {
     config: &'a C,
+    materials: &'a MaterialTable<C::MaterialIndex>,
     cameras: &'a [CameraSnapshot],
     lookup: &'a L,
     spawning_distance: i32,
@@ -290,7 +305,12 @@ struct Planner<'a, C, L> {
 }
 
 impl<'a, C: VoxelWorldConfig, L: ChunkLookup> Planner<'a, C, L> {
-    fn new(config: &'a C, cameras: &'a [CameraSnapshot], lookup: &'a L) -> Self {
+    fn new(
+        config: &'a C,
+        materials: &'a MaterialTable<C::MaterialIndex>,
+        cameras: &'a [CameraSnapshot],
+        lookup: &'a L,
+    ) -> Self {
         let spawning_distance = config.spawning_distance() as i32;
         let in_view_only = config.chunk_spawn_strategy()
             == ChunkSpawnStrategy::CloseAndInView
@@ -315,6 +335,7 @@ impl<'a, C: VoxelWorldConfig, L: ChunkLookup> Planner<'a, C, L> {
 
         Self {
             config,
+            materials,
             cameras,
             lookup,
             spawning_distance,
@@ -396,28 +417,42 @@ impl<'a, C: VoxelWorldConfig, L: ChunkLookup> Planner<'a, C, L> {
 
     // --- Fill hints ---------------------------------------------------------
 
-    /// The occupancy a missing chunk will have once published, according to
-    /// its fill hint.
+    /// What the fill hint of a missing chunk says of it.
     ///
     /// Returns `None` when the world gives no hint, or when a voxel edit
-    /// reaches the chunk, since the hint doesn't know about voxel edits.
-    fn hinted(&self, key: ChunkKey) -> Option<Occupancy> {
-        match self.config.chunk_fill_hint(key) {
-            FillHint::Unknown => None,
-            FillHint::Uniform(voxel) => {
-                (!self.lookup.edits_reach(key)).then(|| Occupancy::of_uniform(voxel))
-            }
+    /// reaches the chunk, since the hint doesn't know about voxel edits. A hint
+    /// of a solid voxel takes one lookup in the material table.
+    fn hinted(&self, key: ChunkKey) -> Option<Hint> {
+        let FillHint::Uniform(voxel) = self.config.chunk_fill_hint(key) else {
+            return None;
+        };
+        if self.lookup.edits_reach(key) {
+            return None;
         }
+        Some(match voxel {
+            WorldVoxel::Solid(material) => {
+                if self.materials.all_opaque()
+                    || self.materials.get(material).seen == Seen::Opaque
+                {
+                    Hint::StandsIn(Occupancy::Opaque)
+                } else {
+                    Hint::Translucent
+                }
+            }
+            _ => Hint::StandsIn(Occupancy::Open),
+        })
     }
 
-    /// Whether a missing chunk's fill hint is used instead of spawning it.
+    /// Whether the fill hint of a missing chunk is used instead of spawning it.
     ///
     /// Such a chunk is never spawned, and covers its extent just as a published
-    /// chunk would. This holds when the chunk is [`hinted`](Self::hinted) and
-    /// outside every camera's protected radius. Chunks inside the protected
-    /// radius spawn whatever their fill hint.
+    /// chunk would. This holds when the hint is of air or of an opaque voxel,
+    /// and the chunk is outside the protected radius of every camera. Chunks
+    /// inside the protected radius spawn whatever their fill hint. A chunk
+    /// hinted translucent spawns too, and is waited for as a chunk with no
+    /// hint is.
     fn hint_stands_for(&self, key: ChunkKey) -> bool {
-        self.hinted(key).is_some()
+        matches!(self.hinted(key), Some(Hint::StandsIn(_)))
             && !self.is_close_to_any_camera(key, self.protected_distance_squared)
     }
 
@@ -540,9 +575,9 @@ impl<'a, C: VoxelWorldConfig, L: ChunkLookup> Planner<'a, C, L> {
         }
     }
 
-    /// Whether solid chunks hide the missing chunk at `key` from every camera.
+    /// Whether opaque chunks hide the missing chunk at `key` from every camera.
     ///
-    /// A spawning ray stops at a solid chunk, so it may never reach a chunk
+    /// A spawning ray stops at an opaque chunk, so it may never reach a chunk
     /// behind one. The check follows the same rule along lines from each camera
     /// to the chunk's centre and corners, leaving out the ones out of that
     /// camera's view when only chunks in view are spawned, since no ray goes
@@ -574,17 +609,17 @@ impl<'a, C: VoxelWorldConfig, L: ChunkLookup> Planner<'a, C, L> {
                 }))
                 .all(|point| {
                     (self.in_view_only && !camera.sees_point(point, 0.0))
-                        || self.solid_chunk_between(camera.position, point, key)
+                        || self.opaque_chunk_between(camera.position, point, key)
                 })
         })
     }
 
     /// Whether a line from `from` to `to`, a point in the chunk at `target`,
-    /// meets a solid chunk before it enters that chunk.
+    /// meets an opaque chunk before it enters that chunk.
     ///
     /// Published and hinted chunks count, as they do for a spawning ray. A chunk
-    /// not yet published doesn't, since it may turn out not to be solid.
-    fn solid_chunk_between(&self, from: Vec3, to: Vec3, target: ChunkKey) -> bool {
+    /// not yet published doesn't, since it may turn out not to be opaque.
+    fn opaque_chunk_between(&self, from: Vec3, to: Vec3, target: ChunkKey) -> bool {
         let Ok(direction) = Dir3::new(to - from) else {
             return false;
         };
@@ -598,10 +633,10 @@ impl<'a, C: VoxelWorldConfig, L: ChunkLookup> Planner<'a, C, L> {
             }
             let (key, occupancy, behind) = self.chunk_along_ray(chunk_pos);
             let occupancy = match occupancy {
-                Occupancy::Missing => self.hinted(key).unwrap_or(behind),
+                Occupancy::Missing => self.hinted(key).map_or(behind, Hint::occupancy),
                 occupancy => occupancy,
             };
-            if occupancy == Occupancy::Full {
+            if occupancy == Occupancy::Opaque {
                 return true;
             }
             t += key.voxel_extent() as f32;
@@ -763,20 +798,27 @@ impl<'a, C: VoxelWorldConfig, L: ChunkLookup> Planner<'a, C, L> {
     /// camera, where `chunk_lod` asks for large chunks, the steps are large too,
     /// so the ray crosses open air in a few steps.
     ///
-    /// The ray passes through chunks that contain air. It stops at a chunk that
-    /// is completely solid, because nothing behind it can be seen. It also stops
-    /// at a chunk that is spawned but not yet published, because what lies
-    /// behind it is unknown until it has generated. As a result, chunks spawn
-    /// from the camera outwards as the chunks in front of them publish, and
-    /// chunks hidden behind solid ones are rarely spawned.
+    /// The ray passes through chunks that hold voxels that aren't opaque: air,
+    /// or translucent voxels such as glass, leaves and water. It stops at a
+    /// chunk that is opaque throughout, because nothing behind it can be seen.
+    /// It also stops at a chunk that is spawned but not yet published, because
+    /// what lies behind it is unknown until it has generated. As a result,
+    /// chunks spawn from the camera outwards as the chunks in front of them
+    /// publish, and chunks hidden behind opaque ones are rarely spawned.
     ///
     /// When the ray reaches a chunk that has not been spawned yet, it queues it
     /// and continues. It queues at most `RAY_LOOKAHEAD` such chunks, then stops.
     ///
-    /// A chunk with a fill hint is never queued. The ray passes through a chunk
-    /// hinted empty and stops at a chunk hinted solid, just as if the chunk
-    /// existed. A world that hints the air above its terrain therefore lets the
-    /// ray reach the terrain in one go.
+    /// A chunk with a fill hint of air or of an opaque voxel is never queued.
+    /// The ray passes through a chunk hinted air and stops at a chunk hinted
+    /// opaque, just as if the chunk existed. A world that hints the air above
+    /// its terrain therefore lets the ray reach the terrain in one go.
+    ///
+    /// A chunk hinted to be one translucent material throughout must still
+    /// spawn, since it has faces to draw. The ray queues it without counting it
+    /// against `RAY_LOOKAHEAD`, and passes through it as through air, whether
+    /// it is missing or spawned but not yet published. So the floor of a deep
+    /// hinted lake is reached in one go too.
     fn queue_chunks_intersecting_ray_from_point(
         &self,
         camera: &CameraSnapshot,
@@ -796,7 +838,14 @@ impl<'a, C: VoxelWorldConfig, L: ChunkLookup> Planner<'a, C, L> {
             let (key, mut occupancy, behind) = self.chunk_along_ray(chunk_pos);
             if occupancy == Occupancy::Missing {
                 match self.hinted(key) {
-                    Some(hinted) => occupancy = hinted,
+                    Some(Hint::StandsIn(hinted)) => occupancy = hinted,
+                    Some(Hint::Translucent) => {
+                        if queued.insert(key) {
+                            queue.push_back(key);
+                            found += 1;
+                        }
+                        occupancy = Occupancy::Open;
+                    }
                     None => {
                         if queued.insert(key) {
                             queue.push_back(key);
@@ -810,11 +859,20 @@ impl<'a, C: VoxelWorldConfig, L: ChunkLookup> Planner<'a, C, L> {
                     }
                 }
             }
+            // Only a world with translucent materials reads the hint of an
+            // unpublished chunk, so a world without them walks as it would
+            // with no such hints.
+            if occupancy == Occupancy::Unpublished
+                && !self.materials.all_opaque()
+                && self.hinted(key) == Some(Hint::Translucent)
+            {
+                occupancy = Occupancy::Open;
+            }
             match occupancy {
-                Occupancy::Missing | Occupancy::Empty => {}
-                // Past a chunk with solid voxels, the next one is likely solid.
+                Occupancy::Missing | Occupancy::Open => {}
+                // Past a chunk with opaque voxels, the next one is likely opaque.
                 Occupancy::Mixed => lookahead = lookahead.min(1),
-                Occupancy::Full | Occupancy::Unpublished => break,
+                Occupancy::Opaque | Occupancy::Unpublished => break,
             }
             t += key.voxel_extent() as f32;
             current = ray.origin + ray.direction * t;
@@ -832,7 +890,7 @@ impl<'a, C: VoxelWorldConfig, L: ChunkLookup> Planner<'a, C, L> {
             // Only level 0 is planned, so the wanted chunk is the level-0 chunk
             // here.
             let key = ChunkKey::new(chunk_pos, 0);
-            return (key, self.lookup.occupancy(key), Occupancy::Empty);
+            return (key, self.lookup.occupancy(key), Occupancy::Open);
         }
         let covering = self.lookup.covering(chunk_pos);
         let key = self.wanted_key(chunk_pos, covering.map(|(key, _)| key.lod_level));
@@ -844,7 +902,7 @@ impl<'a, C: VoxelWorldConfig, L: ChunkLookup> Planner<'a, C, L> {
             }
             _ => Occupancy::Missing,
         };
-        let behind = covering.map_or(Occupancy::Empty, |(_, occupancy)| occupancy);
+        let behind = covering.map_or(Occupancy::Open, |(_, occupancy)| occupancy);
         (key, occupancy, behind)
     }
 }
@@ -945,6 +1003,7 @@ const HALF_DIAGONAL: f32 = 0.87;
 mod tests {
     use super::*;
     use crate::chunk::CHUNK_SIZE_F;
+    use crate::translucency::Translucency;
     use bevy::{camera::CameraProjection, platform::collections::HashMap};
     use rand::{rngs::StdRng, SeedableRng};
 
@@ -967,6 +1026,8 @@ mod tests {
         /// The fill hints of particular chunks, and of every other chunk.
         hinted: HashMap<ChunkKey, FillHint<u8>>,
         hint_elsewhere: FillHint<u8>,
+        /// The materials the world declares translucent.
+        translucent: Vec<(u8, Translucency)>,
     }
 
     impl Default for TestWorld {
@@ -983,6 +1044,7 @@ mod tests {
                 sticky_lod: false,
                 hinted: HashMap::new(),
                 hint_elsewhere: FillHint::Unknown,
+                translucent: Vec::new(),
             }
         }
     }
@@ -1047,6 +1109,10 @@ mod tests {
                 .get(&key)
                 .copied()
                 .unwrap_or(self.hint_elsewhere)
+        }
+
+        fn translucent_materials(&self) -> Vec<(u8, Translucency)> {
+            self.translucent.clone()
         }
     }
 
@@ -1161,6 +1227,7 @@ mod tests {
     ) -> StreamingPlan {
         plan(
             config,
+            &MaterialTable::of_config(config, 0),
             cameras,
             occupied.keys().copied(),
             occupied,
@@ -1231,7 +1298,7 @@ mod tests {
         let plan = plan_with(
             &TestWorld::default(),
             &[camera(C, Vec3::NEG_Z)],
-            &level_0(within(C, 1), Occupancy::Empty),
+            &level_0(within(C, 1), Occupancy::Open),
         );
 
         let expected: HashSet<_> =
@@ -1445,7 +1512,7 @@ mod tests {
     /// The chunks around a camera's chunk, published as air, so rays pass out
     /// through them.
     fn air_around(chunk: IVec3) -> Occupied {
-        level_0(within(chunk, 1), Occupancy::Empty)
+        level_0(within(chunk, 1), Occupancy::Open)
     }
 
     #[test]
@@ -1459,9 +1526,9 @@ mod tests {
         let behind_it = C + IVec3::new(0, 0, -3);
 
         for (occupancy, walks_through) in [
-            (Occupancy::Empty, true),
+            (Occupancy::Open, true),
             (Occupancy::Mixed, true),
-            (Occupancy::Full, false),
+            (Occupancy::Opaque, false),
             (Occupancy::Unpublished, false),
         ] {
             let mut occupied = air_around(C);
@@ -1489,7 +1556,7 @@ mod tests {
         // What is two chunks ahead, and how far ahead the farthest spawn is.
         for (occupancy, farthest) in [
             (Occupancy::Missing, 3),
-            (Occupancy::Empty, 4),
+            (Occupancy::Open, 4),
             (Occupancy::Mixed, 3),
         ] {
             let mut occupied = air_around(C);
@@ -1564,6 +1631,95 @@ mod tests {
         }
     }
 
+    const STONE: u8 = 1;
+    const GLASS: u8 = 2;
+
+    /// [`hinting_two_ahead`] in a world that declares glass translucent.
+    fn hinting_two_ahead_with_glass(voxel: WorldVoxel) -> TestWorld {
+        TestWorld {
+            translucent: vec![(GLASS, Translucency::blended())],
+            ..hinting_two_ahead(voxel)
+        }
+    }
+
+    #[test]
+    fn rays_spawn_a_chunk_hinted_translucent_and_two_past_it() {
+        let config = hinting_two_ahead_with_glass(WorldVoxel::Solid(GLASS));
+
+        let plan = plan_with(&config, &[camera(C, Vec3::NEG_Z)], &air_around(C));
+
+        let spawned = spawned(&plan);
+        // The hinted chunk spawns, and the ray goes on as through air, with
+        // its lookahead whole.
+        for distance in [2, 3, 4] {
+            assert!(
+                spawned.contains(&ahead(distance)),
+                "{distance} chunks ahead did not spawn"
+            );
+        }
+        assert!(!spawned.contains(&ahead(5)));
+    }
+
+    #[test]
+    fn a_hint_of_an_opaque_material_stands_in_beside_translucent_ones() {
+        let config = hinting_two_ahead_with_glass(WorldVoxel::Solid(STONE));
+
+        let plan = plan_with(&config, &[camera(C, Vec3::NEG_Z)], &air_around(C));
+
+        let spawned = spawned(&plan);
+        assert!(!spawned.contains(&ahead(2)));
+        assert!(!spawned.contains(&ahead(3)));
+    }
+
+    #[test]
+    fn rays_pass_an_unpublished_chunk_only_when_it_is_hinted_translucent() {
+        for (voxel, walks_through) in [
+            (WorldVoxel::Solid(GLASS), true),
+            (WorldVoxel::Solid(STONE), false),
+            (WorldVoxel::Air, false),
+        ] {
+            let config = hinting_two_ahead_with_glass(voxel);
+            let mut occupied = air_around(C);
+            occupied.insert(existing(ahead(2)), Occupancy::Unpublished);
+
+            let plan = plan_with(&config, &[camera(C, Vec3::NEG_Z)], &occupied);
+
+            assert_eq!(
+                spawned(&plan).contains(&ahead(3)),
+                walks_through,
+                "past an unpublished chunk hinted {voxel:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn chunks_hinted_translucent_hide_nothing_behind_them() {
+        let config = TestWorld {
+            far_lod: 1,
+            translucent: vec![(GLASS, Translucency::blended())],
+            ..default()
+        };
+        let glass = TestWorld {
+            hint_elsewhere: FillHint::Uniform(WorldVoxel::Solid(GLASS)),
+            ..config.clone()
+        };
+        let stone = TestWorld {
+            hint_elsewhere: FillHint::Uniform(WorldVoxel::Solid(STONE)),
+            ..config
+        };
+        let occupied = Occupied::new();
+        let cameras = [camera(C, Vec3::NEG_Z)];
+        let far = ChunkKey::new(C + IVec3::new(0, 0, -6), 0);
+
+        let hidden = |config: &TestWorld| {
+            let materials = MaterialTable::of_config(config, 0);
+            Planner::new(config, &materials, &cameras, &occupied).hidden(far)
+        };
+
+        assert!(!hidden(&glass), "glass hid the chunk");
+        assert!(hidden(&stone), "stone left the chunk in sight");
+    }
+
     #[test]
     fn a_chunk_a_voxel_edit_reaches_spawns_whatever_its_hint() {
         let config = hinting_two_ahead(WorldVoxel::Air);
@@ -1575,6 +1731,7 @@ mod tests {
 
         let plan = plan(
             &config,
+            &MaterialTable::of_config(&config, 0),
             &[camera(C, Vec3::NEG_Z)],
             occupied.keys().copied(),
             &lookup,
@@ -1639,13 +1796,13 @@ mod tests {
         // The level-1 chunk is published; level 0 is wanted here. Of its
         // children only those in the protected radius spawn, and until they
         // publish the parent stays.
-        let mut occupied: Occupied = [(parent, Occupancy::Empty)].into_iter().collect();
+        let mut occupied: Occupied = [(parent, Occupancy::Open)].into_iter().collect();
         let plan = plan_with(&config, &[camera(C, Vec3::NEG_Z)], &occupied);
         assert_eq!(spawned(&plan), within(C, 1));
         assert!(plan.retire.is_empty(), "retired {:?}", plan.retire);
 
         for child in &protected {
-            occupied.insert(*child, Occupancy::Empty);
+            occupied.insert(*child, Occupancy::Open);
         }
         let plan = plan_with(&config, &[camera(C, Vec3::NEG_Z)], &occupied);
         assert!(
@@ -1689,7 +1846,7 @@ mod tests {
             spawning_rays: 4,
             ..default()
         };
-        let air = level_0(within(C, 5), Occupancy::Empty);
+        let air = level_0(within(C, 5), Occupancy::Open);
         let camera = camera(C, Vec3::NEG_Z);
 
         let unwanted = plan_wanting(&config, &[camera], &air, 0);
@@ -1835,7 +1992,7 @@ mod tests {
 
         let occupied: Occupied = [near_corner, far_corner]
             .into_iter()
-            .map(|key| (key, Occupancy::Empty))
+            .map(|key| (key, Occupancy::Open))
             .collect();
         let plan = plan_with(&config, &[camera(C, Vec3::NEG_Z)], &occupied);
         assert_eq!(plan.retire, vec![far_corner]);
@@ -1848,7 +2005,7 @@ mod tests {
         let children: Vec<_> = parent.children().collect();
 
         // The level-1 chunk is published; level 0 is wanted here.
-        let mut occupied: Occupied = [(parent, Occupancy::Empty)].into_iter().collect();
+        let mut occupied: Occupied = [(parent, Occupancy::Open)].into_iter().collect();
         let plan = plan_with(&config, &[camera(C, Vec3::NEG_Z)], &occupied);
         for child in &children {
             assert!(
@@ -1864,7 +2021,7 @@ mod tests {
             let occupancy = if i == 3 {
                 Occupancy::Unpublished
             } else {
-                Occupancy::Empty
+                Occupancy::Open
             };
             occupied.insert(*child, occupancy);
         }
@@ -1895,7 +2052,7 @@ mod tests {
         let parent = ChunkKey::new(C + IVec3::new(2, 0, 0), 1);
         let near_child = ChunkKey::new(C + IVec3::new(2, 0, 0), 0);
 
-        let occupied: Occupied = [(parent, Occupancy::Empty)].into_iter().collect();
+        let occupied: Occupied = [(parent, Occupancy::Open)].into_iter().collect();
         let plan = plan_with(&config, &[camera(C, Vec3::NEG_Z)], &occupied);
         assert!(plan.spawn.contains(&near_child));
         assert!(
@@ -1910,7 +2067,7 @@ mod tests {
         assert!(plan.retire.is_empty(), "retired {:?}", plan.retire);
 
         let occupied: Occupied =
-            [(parent, Occupancy::Empty), (near_child, Occupancy::Empty)]
+            [(parent, Occupancy::Open), (near_child, Occupancy::Open)]
                 .into_iter()
                 .collect();
         let plan = plan_with(&config, &[camera(C, Vec3::NEG_Z)], &occupied);
@@ -2036,6 +2193,7 @@ mod tests {
         // The retiring chunk is left out, as its fate is already decided.
         plan(
             config,
+            &MaterialTable::of_config(config, 0),
             &[camera(C, Vec3::NEG_Z)],
             occupied.keys().copied().filter(|key| *key != retiring),
             &lookup,
@@ -2110,9 +2268,9 @@ mod tests {
         let in_opening = opening
             .is_some_and(|opening| key.lod_level == 0 && key.position.xz() == opening);
         if key.position.y >= 12 {
-            Occupancy::Empty
+            Occupancy::Open
         } else if key.position.y + key.extent() <= 11 && !in_opening {
-            Occupancy::Full
+            Occupancy::Opaque
         } else {
             Occupancy::Mixed
         }
@@ -2132,7 +2290,15 @@ mod tests {
         let mut rng = StdRng::seed_from_u64(7);
         for frame in 0..frames {
             let keys: Vec<_> = occupied.keys().copied().collect();
-            let plan = plan(&config, cameras, keys, &*occupied, 1000, &mut rng);
+            let plan = plan(
+                &config,
+                &MaterialTable::of_config(&config, 0),
+                cameras,
+                keys,
+                &*occupied,
+                1000,
+                &mut rng,
+            );
             for key in plan.spawn {
                 occupied.insert(key, surface_with_opening(key, opening));
             }
@@ -2173,7 +2339,15 @@ mod tests {
         let mut rng = StdRng::seed_from_u64(8);
         for _ in 0..50 {
             let keys: Vec<_> = occupied.keys().copied().collect();
-            let plan = plan(&config, &cameras, keys, &occupied, 1000, &mut rng);
+            let plan = plan(
+                &config,
+                &MaterialTable::of_config(&config, 0),
+                &cameras,
+                keys,
+                &occupied,
+                1000,
+                &mut rng,
+            );
             assert!(plan.retire.is_empty(), "retired {:?}", plan.retire);
             assert!(
                 !plan.spawn.contains(&coarse),
@@ -2229,7 +2403,7 @@ mod tests {
         let missing = parent.children().next().unwrap();
         let mut occupied: Occupied = within(C, 4)
             .into_iter()
-            .map(|position| (existing(position), Occupancy::Full))
+            .map(|position| (existing(position), Occupancy::Opaque))
             .collect();
         occupied.remove(&missing);
         occupied.insert(parent, Occupancy::Mixed);
@@ -2257,7 +2431,8 @@ mod tests {
         let mut occupied: Occupied = [(child, Occupancy::Mixed)].into_iter().collect();
         for x in (0..20).step_by(2) {
             for y in (0..20).step_by(2) {
-                occupied.insert(ChunkKey::new(IVec3::new(x, y, 14), 1), Occupancy::Full);
+                occupied
+                    .insert(ChunkKey::new(IVec3::new(x, y, 14), 1), Occupancy::Opaque);
             }
         }
 
@@ -2308,7 +2483,7 @@ mod tests {
 
         // Level 0 would be wanted here, but `chunk_lod` keeps the level the
         // chunk has, so nothing replaces it.
-        let occupied: Occupied = [(parent, Occupancy::Empty)].into_iter().collect();
+        let occupied: Occupied = [(parent, Occupancy::Open)].into_iter().collect();
         let plan = plan_with(&config, &[camera(C, Vec3::NEG_Z)], &occupied);
         assert!(
             plan.spawn

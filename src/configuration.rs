@@ -149,10 +149,15 @@ pub trait VoxelWorldConfig: Resource + Default + Clone {
 
     /// Number of rays to cast when spawning chunks.
     ///
-    /// A ray passes through generated chunks that are not completely solid, and
+    /// A ray passes through generated chunks that are not completely opaque, and
     /// through missing chunks whose [fill hint](Self::chunk_fill_hint) says they
-    /// are empty. It spawns the first chunks past them. So chunks spawn from the
+    /// are air. It spawns the first chunks past them. So chunks spawn from the
     /// camera outwards as the chunks in front of them are generated.
+    ///
+    /// Voxels of a material that
+    /// [`translucent_materials`](Self::translucent_materials) declares don't
+    /// stop a ray, so the chunks behind glass and the floor of a deep lake
+    /// spawn. No setting makes a ray stop at them.
     ///
     /// Higher values will result in more chunks being spawned per frame, but
     /// will also increase cpu load.
@@ -168,14 +173,19 @@ pub trait VoxelWorldConfig: Resource + Default + Clone {
     /// optional speed-up: the world works fully without them, and a hint never
     /// fills a chunk's data.
     ///
-    /// Spawning rays pass through missing chunks hinted empty and stop at
-    /// missing chunks hinted solid, and spawn neither. A world that hints where
-    /// it is empty and where it is solid therefore streams only the chunks in
+    /// Spawning rays pass through missing chunks hinted air and stop at missing
+    /// chunks hinted opaque, and spawn neither. A world that hints where it is
+    /// air and where it is opaque therefore streams only the chunks in
     /// between. Its rays reach those chunks, up to the spawning distance, in one
     /// frame instead of finding them chunk by chunk. Where no chunk covers a
     /// voxel, [`get_voxel`](crate::prelude::VoxelWorld::get_voxel) and
     /// [`raycast`](crate::prelude::VoxelWorld::raycast) answer from the hint of
     /// the voxel's level-0 chunk.
+    ///
+    /// A chunk hinted to be one translucent material throughout still spawns
+    /// and generates, since it has faces to draw. Spawning rays pass through it
+    /// as through air, before and after it spawns, so every chunk of a hinted
+    /// lake spawns along with the floor below it.
     ///
     /// Chunks within `min_despawn_distance` of a camera spawn whatever their
     /// hint, and are generated through the voxel lookup delegate like any other.
@@ -184,8 +194,9 @@ pub trait VoxelWorldConfig: Resource + Default + Clone {
     /// the chunk or in the level-0 chunks its padding samples, is treated as
     /// `Unknown`, since the hint doesn't know about voxel edits.
     ///
-    /// This is called for every missing chunk a spawning ray passes through.
-    /// With [`ChunkSpawnStrategy::Close`] it is also called each frame for every
+    /// This is called for every missing chunk a spawning ray passes through. In
+    /// a world with translucent materials, it is also called for every chunk a
+    /// ray reaches that is spawned but not yet published. With [`ChunkSpawnStrategy::Close`] it is also called each frame for every
     /// hinted chunk within the spawning distance, since the flood fill continues
     /// past hinted chunks without spawning them. Keep it cheap: a few
     /// comparisons on the key, not a noise sample.
@@ -294,7 +305,7 @@ pub trait VoxelWorldConfig: Resource + Default + Clone {
     /// When a position's level changes, the chunks at the new level spawn first,
     /// and the old ones retire once the new ones cover them. The levels overlap
     /// briefly instead of leaving a hole. A new chunk hidden from every camera
-    /// behind solid chunks isn't waited for, since it may never spawn. Chunks
+    /// behind opaque chunks isn't waited for, since it may never spawn. Chunks
     /// generate largest on screen first, so far coarse chunks fill in alongside
     /// near fine ones.
     ///

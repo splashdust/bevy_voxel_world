@@ -173,7 +173,7 @@ impl<I: Copy + Eq + std::hash::Hash> MaterialTable<I> {
     }
 
     /// Returns the table of the lists that `config` declares, at `version`.
-    fn of_config<C: VoxelWorldConfig<MaterialIndex = I>>(
+    pub(crate) fn of_config<C: VoxelWorldConfig<MaterialIndex = I>>(
         config: &C,
         version: u32,
     ) -> Self {
