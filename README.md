@@ -137,9 +137,11 @@ See this [full example of ray casting](https://github.com/splashdust/bevy_voxel_
 
 ## Custom meshing
 
-Custom meshing is supported though a delegate function that can be specified in the config. The function recives an array of voxel data for the chunk to be meshed, and a reference to the texture index mapper functon. This delegate is then called from a thread in the task pool and needs to return a Bevy Mesh that can be inserted on the chunk entity.
+Custom meshing is supported through a delegate function that can be specified in the config. The delegate makes a meshing function for each chunk, which runs on a thread in the task pool. The meshing function gets a `MeshingInput`, holding the voxels of the chunk, its shapes, its LOD level, the texture index mapper and the face rules of the world, and returns the meshes of the chunk as `ChunkMeshes`. A mesher whose faces are all opaque returns `mesh.into()`. A mesher that only adds to the built-in one calls `generate_chunk_mesh(&input)`.
 
-The meshing delegate function can also return a Bevy component or bundle that will be inserted along with the mesh. This is useful for generating additional data based on the meshing data, such as nav meshes. It can be beneficial to do all such processing at once, while the voxel data is already hot in the caches.
+The meshing function can also return a Bevy component or bundle that will be inserted along with the mesh. This is useful for generating additional data based on the meshing data, such as nav meshes. It can be beneficial to do all such processing at once, while the voxel data is already hot in the caches.
+
+The crate no longer builds in [block-mesh](https://crates.io/crates/block-mesh). A game that meshes with it wraps `WorldVoxel` in a type of its own and implements the block-mesh traits for that type, since Rust forbids implementing a trait of one crate for a type of another. The `custom_meshing` example shows the wrapper, `BlockVoxel`.
 
 See this [full example of custom meshing](https://github.com/splashdust/bevy_voxel_world/blob/main/examples/custom_meshing.rs) for more details.
 

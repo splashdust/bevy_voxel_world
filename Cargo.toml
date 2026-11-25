@@ -133,7 +133,6 @@ bevy = { version = "0.20", default-features = false, features = [
   "bevy_gizmos",
   "png",
 ] }
-block-mesh = "0.2.0"
 futures-lite = "2.6.1"
 hashbrown = "0.17.1"
 ndshape = "0.3.0"
@@ -157,6 +156,8 @@ avian3d = { version = "0.8.0", default-features = false, features = [
   "parry-f32",
 ] }
 bevy_northstar = { version = "0.8.0" }
+# The greedy mesher of the `custom_meshing` example.
+block-mesh = "0.2.0"
 # `bevy_feathers` draws the `light_tuning` example's settings panel.
 bevy = { version = "0.20", default-features = false, features = [
   "3d",

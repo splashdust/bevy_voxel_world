@@ -60,6 +60,7 @@ pub mod prelude {
     pub use crate::light::LightLevels;
     #[cfg(not(feature = "light_propagation"))]
     pub use crate::light_off::*;
+    pub use crate::meshing::{ChunkMeshes, FaceGroup, MeshingInput, MeshingMaterials};
     pub use crate::plugin::VoxelWorldPlugin;
     #[cfg(feature = "sub_grids")]
     pub use crate::sub_grid::snap::GridRotation;
@@ -88,8 +89,6 @@ pub mod custom_meshing {
     pub use crate::chunk::CHUNK_SIZE_I;
     pub use crate::chunk::CHUNK_SIZE_U;
     pub use crate::meshing::generate_chunk_mesh;
-    pub use crate::meshing::generate_chunk_mesh_for_shape;
-    pub use crate::meshing::mesh_from_quads;
     pub use crate::meshing::scale_texture_coordinates;
 }
 

@@ -1,12 +1,12 @@
 use std::hash::Hash;
 use std::sync::Arc;
 
-use crate::chunk::{ChunkData, ChunkKey, VoxelArray, PADDED_CHUNK_SIZE};
+use crate::chunk::{ChunkData, ChunkKey, PADDED_CHUNK_SIZE};
 #[cfg(feature = "dislodged_fragments")]
 use crate::dislodged_fragments::FragmentDetection;
 #[cfg(feature = "light_propagation")]
 use crate::light::config::{Emission, LightPropagation};
-use crate::meshing::{generate_chunk_mesh_for_shape, scale_texture_coordinates};
+use crate::meshing::{generate_chunk_mesh, ChunkMeshes, MeshingInput};
 use crate::voxel::WorldVoxel;
 use bevy::prelude::*;
 
@@ -42,11 +42,12 @@ pub const fn padded_chunk_shape_uniform(edge: u32) -> UVec3 {
     UVec3::splat(edge + 2)
 }
 
-pub type ChunkMeshingFn<I, UB> = Box<
-    dyn FnMut(VoxelArray<I>, UVec3, UVec3, TextureIndexMapperFn<I>) -> (Mesh, Option<UB>)
-        + Send
-        + Sync,
->;
+/// Meshes one chunk, returning its meshes and an optional bundle to insert on
+/// the chunk entity.
+///
+/// See [`VoxelWorldConfig::chunk_meshing_delegate`].
+pub type ChunkMeshingFn<I, UB> =
+    Box<dyn FnMut(MeshingInput<I>) -> (ChunkMeshes, Option<UB>) + Send + Sync>;
 pub type ChunkMeshingDelegate<I, UB> = Option<
     Box<
         dyn Fn(
@@ -229,29 +230,35 @@ pub trait VoxelWorldConfig: Resource + Default + Clone {
         Box::new(|_, _, _| Box::new(|_, _| WorldVoxel::Unset))
     }
 
-    /// A function that returns a function that computes the mesh for a chunk
+    /// Makes the meshing function of one chunk, for a mesher of your own.
     ///
-    /// The delegate will be called every time a new chunk needs to be computed. The delegate should
-    /// return a function that returns a Mesh. This function needs to be thread-safe, since chunk computation
-    /// happens on a separate thread.
+    /// The delegate is called with the position of the chunk in level-0
+    /// chunks, its LOD level, its data and mesh shapes, and its previous data
+    /// if the chunk was generated before. The function it returns runs on a
+    /// thread of the task pool, so it may take as long as it needs.
     ///
-    /// The input to the function is the voxel array for the chunk, the position of the chunk and the texture
-    /// index mapper function.
+    /// The function gets a [`MeshingInput`] and returns [`ChunkMeshes`], with
+    /// an optional bundle to insert on the chunk entity. A mesher whose faces
+    /// are all opaque returns `(mesh.into(), None)`. A mesher that adds to the
+    /// built-in mesher calls
+    /// [`generate_chunk_mesh`](crate::custom_meshing::generate_chunk_mesh) with
+    /// the input. The faces a mesher shows should follow the face rules in
+    /// [`MeshingInput::materials`], so that they agree with the rest of the
+    /// world.
     ///
-    /// The delegate builds the mesh as for a level-0 chunk, with the corner of
-    /// the chunk's first voxel at (1, 1, 1), just inside the padding. The mesh
-    /// of a chunk above level 0 is then scaled up to the chunk's extent.
+    /// The function builds the mesh as for a level-0 chunk, with the corner of
+    /// the first voxel of the chunk at (1, 1, 1), just inside the padding. The
+    /// crate scales the mesh of a chunk above level 0 up to the extent of the
+    /// chunk. Only positions are scaled, and other attributes are left as
+    /// built. A mesher whose texture coordinates advance by one per voxel
+    /// should scale them by `1 << lod_level` itself, as `generate_chunk_mesh`
+    /// does, so that the texture stays the same size at every level.
     ///
-    /// Only positions are scaled; other attributes are left as built. A delegate
-    /// whose texture coordinates advance by one per voxel, as the default
-    /// mesher's do, should scale them by `1 << lod_level` itself, so the texture
-    /// stays the same size at every level.
-    ///
-    /// With the `sub_grids` feature it meshes sub-grids' chunks too. A
-    /// sub-grid's chunk is at level 0, and the delegate gets its position on
-    /// the sub-grid's own grid and isn't told which grid it is on, so a
-    /// chunk holding the same voxels meshes the same in any grid, and the
-    /// grids share its mesh.
+    /// With the `sub_grids` feature, the delegate meshes the chunks of
+    /// sub-grids too. The chunk of a sub-grid is at level 0. The delegate gets
+    /// its position on the grid of the sub-grid, and isn't told which grid it
+    /// is on. A chunk holding the same voxels then meshes the same in any
+    /// grid, and the grids share its mesh.
     fn chunk_meshing_delegate(
         &self,
     ) -> ChunkMeshingDelegate<Self::MaterialIndex, Self::ChunkUserBundle> {
@@ -320,6 +327,11 @@ pub trait VoxelWorldConfig: Resource + Default + Clone {
 
     /// The padded shape that chunks at the given LOD level are meshed at. The
     /// default is the padded `CHUNK_SIZE` cube at every level.
+    ///
+    /// The built-in mesher meshes at most a padded 64 voxels along each axis.
+    /// It resamples a larger shape down to 64, and the world warns once,
+    /// naming the level. A larger shape needs a
+    /// [`chunk_meshing_delegate`](Self::chunk_meshing_delegate) of your own.
     fn chunk_meshing_shape(&self, _lod_level: LodLevel) -> UVec3 {
         UVec3::splat(PADDED_CHUNK_SIZE)
     }
@@ -427,43 +439,16 @@ pub trait VoxelWorldConfig: Resource + Default + Clone {
     }
 }
 
+/// Makes the meshing function of the built-in mesher, which meshes with
+/// [`generate_chunk_mesh`].
 pub fn default_chunk_meshing_delegate<I: PartialEq + Copy, UB: Bundle>(
-    pos: IVec3,
-    lod_level: LodLevel,
-    data_shape: UVec3,
-    mesh_shape: UVec3,
+    _pos: IVec3,
+    _lod_level: LodLevel,
+    _data_shape: UVec3,
+    _mesh_shape: UVec3,
     _previous_data: Option<ChunkData<I>>,
 ) -> ChunkMeshingFn<I, UB> {
-    Box::new(
-        move |voxels: VoxelArray<I>,
-              data_shape_in: UVec3,
-              mesh_shape_in: UVec3,
-              texture_index_mapper: TextureIndexMapperFn<I>| {
-            let data_shape = if data_shape_in == UVec3::ZERO {
-                data_shape
-            } else {
-                data_shape_in
-            };
-            let mesh_shape = if mesh_shape_in == UVec3::ZERO {
-                mesh_shape
-            } else {
-                mesh_shape_in
-            };
-
-            let voxels_slice: Arc<[WorldVoxel<I>]> = voxels.clone();
-            let mut mesh = generate_chunk_mesh_for_shape(
-                voxels_slice,
-                pos,
-                data_shape,
-                mesh_shape,
-                texture_index_mapper,
-            );
-            // The texture coordinates advance by one per voxel. The mesh of a
-            // chunk above level 0 is scaled up to its extent, so scale them too.
-            scale_texture_coordinates(&mut mesh, (1 << lod_level) as f32);
-            (mesh, None)
-        },
-    )
+    Box::new(|input| (generate_chunk_mesh(&input), None))
 }
 
 /// A predefined world config that can be used instead of creating your own

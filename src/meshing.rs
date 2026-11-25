@@ -1,11 +1,17 @@
-use std::sync::Arc;
+//! Chunk meshes
+//!
+//! This module turns the padded voxels of a chunk into meshes. A chunk task
+//! hands a mesher one [`MeshingInput`], and the mesher returns the meshes of
+//! the chunk in [`ChunkMeshes`], one mesh per [`FaceGroup`]. The built-in
+//! mesher, [`generate_chunk_mesh`], finds faces with bitwise operations on
+//! columns of voxels and merges the faces that look the same into larger quads.
+//!
+//! [`MeshingMaterials`] carries the face rules of the world into the mesher, so
+//! that a custom mesher decides which faces show the way the crate does. Every
+//! material is opaque so far: a face shows only where its neighbour isn't
+//! solid, and every face is in one group.
 
-use block_mesh::{
-    geometry::UnorientedQuad, visible_block_faces, OrientedBlockFace, UnitQuadBuffer,
-    Voxel, VoxelVisibility, RIGHT_HANDED_Y_UP_CONFIG,
-};
-
-use block_mesh::ilattice::glam::Vec3 as BMVec3;
+use std::marker::PhantomData;
 
 use bevy::{
     asset::RenderAssetUsages,
@@ -16,102 +22,319 @@ use bevy::{
 use ndshape::{RuntimeShape, Shape};
 
 use crate::{
-    chunk::{VoxelArray, CHUNK_SIZE_F, PADDED_CHUNK_SIZE},
+    chunk::{VoxelArray, CHUNK_SIZE_F},
+    configuration::LodLevel,
     prelude::TextureIndexMapperFn,
     voxel::WorldVoxel,
     voxel_material::ATTRIBUTE_TEX_INDEX,
 };
 
-/// Generate a mesh for the given chunks, or None of the chunk is empty
-pub fn generate_chunk_mesh<I: PartialEq + Copy>(
-    voxels: VoxelArray<I>,
-    _pos: IVec3,
-    texture_index_mapper: TextureIndexMapperFn<I>,
-) -> Mesh {
-    generate_chunk_mesh_for_shape(
-        voxels,
-        _pos,
-        UVec3::splat(PADDED_CHUNK_SIZE),
-        UVec3::splat(PADDED_CHUNK_SIZE),
-        texture_index_mapper,
-    )
+/// Everything a mesher gets to mesh one chunk.
+///
+/// The voxels are padded by one voxel on every side, taken from the
+/// neighbouring chunks, so a mesher can tell whether a face on the border of
+/// the chunk shows. A mesher builds the mesh as for a level-0 chunk, with the
+/// corner of the first voxel inside the padding at (1, 1, 1). The crate scales
+/// the positions of the mesh of a coarser chunk up to its extent.
+///
+/// New fields may be added in a minor release, so a game reads the fields of
+/// a `MeshingInput` but can't build one.
+#[non_exhaustive]
+pub struct MeshingInput<I> {
+    /// The padded voxels of the chunk, laid out in `data_shape`.
+    pub voxels: VoxelArray<I>,
+    /// The padded shape of `voxels`, from
+    /// [`chunk_data_shape`](crate::prelude::VoxelWorldConfig::chunk_data_shape).
+    pub data_shape: UVec3,
+    /// The padded shape to mesh the chunk at, from
+    /// [`chunk_meshing_shape`](crate::prelude::VoxelWorldConfig::chunk_meshing_shape).
+    /// A mesher resamples `voxels` when it differs from `data_shape`.
+    pub mesh_shape: UVec3,
+    /// The LOD level of the chunk.
+    pub lod_level: LodLevel,
+    /// The texture indices of each material, from
+    /// [`texture_index_mapper`](crate::prelude::VoxelWorldConfig::texture_index_mapper).
+    pub texture_index_mapper: TextureIndexMapperFn<I>,
+    /// The face rules of the world.
+    pub materials: MeshingMaterials<I>,
 }
 
-/// Generate a mesh for the given voxels using an arbitrary padded chunk shape.
-/// If `mesh_padded_shape` differs from `data_padded_shape`, downsample
-pub fn generate_chunk_mesh_for_shape<I: PartialEq + Copy>(
-    voxels: Arc<[WorldVoxel<I>]>,
-    _pos: IVec3,
-    data_padded_shape: UVec3,
-    mesh_padded_shape: UVec3,
-    texture_index_mapper: TextureIndexMapperFn<I>,
-) -> Mesh {
-    let data_shape = RuntimeShape::<u32, 3>::new(data_padded_shape.to_array());
-    let mesh_shape = RuntimeShape::<u32, 3>::new(mesh_padded_shape.to_array());
+/// The face rules of a world, which say which faces of a voxel show, which
+/// mesh each face goes in, and how ambient occlusion falls.
+///
+/// A custom mesher asks these instead of reading the config, so that it shows
+/// the same faces as the built-in mesher. Every material is opaque so far.
+pub struct MeshingMaterials<I> {
+    material: PhantomData<fn() -> I>,
+}
+
+impl<I> Clone for MeshingMaterials<I> {
+    fn clone(&self) -> Self {
+        Self {
+            material: PhantomData,
+        }
+    }
+}
+
+impl<I: PartialEq> MeshingMaterials<I> {
+    /// The face rules of a world whose materials are all opaque.
+    pub(crate) fn all_opaque() -> Self {
+        Self {
+            material: PhantomData,
+        }
+    }
+
+    /// Returns whether the face of `voxel` towards `neighbour` shows.
+    ///
+    /// A face shows where `voxel` is solid and `neighbour` isn't.
+    pub fn face_shows(&self, voxel: WorldVoxel<I>, neighbour: WorldVoxel<I>) -> bool {
+        voxel.is_solid() && !neighbour.is_solid()
+    }
+
+    /// Returns the face group the faces of `material` go in.
+    pub fn face_group(&self, _material: I) -> FaceGroup {
+        FaceGroup::OPAQUE
+    }
+
+    /// Returns whether `voxel` darkens the corners of the faces around it with
+    /// ambient occlusion. Every solid voxel does.
+    pub fn casts_ao(&self, voxel: WorldVoxel<I>) -> bool {
+        voxel.is_solid()
+    }
+
+    /// Returns whether the faces of `material` are darkened by the ambient
+    /// occlusion of the voxels around them.
+    pub fn takes_ao(&self, _material: I) -> bool {
+        true
+    }
+}
+
+/// The faces of a chunk that draw together, in one mesh.
+///
+/// A mesher gets the group of a material from
+/// [`MeshingMaterials::face_group`], and puts the faces of the material in the
+/// mesh of that group with [`ChunkMeshes::insert`].
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct FaceGroup(u8);
+
+impl FaceGroup {
+    /// The faces of opaque materials, drawn in the mesh of the chunk entity.
+    pub(crate) const OPAQUE: Self = Self(0);
+}
+
+/// The meshes of one chunk, one for each [`FaceGroup`] that has faces.
+///
+/// A mesher whose faces are all opaque returns `mesh.into()`.
+#[derive(Clone, Debug, Default)]
+pub struct ChunkMeshes {
+    meshes: Vec<(FaceGroup, Mesh)>,
+}
+
+impl From<Mesh> for ChunkMeshes {
+    /// Puts every face of `mesh` in the opaque group.
+    fn from(mesh: Mesh) -> Self {
+        Self {
+            meshes: vec![(FaceGroup::OPAQUE, mesh)],
+        }
+    }
+}
+
+impl ChunkMeshes {
+    /// Sets the mesh of `group`, replacing any mesh it had.
+    pub fn insert(&mut self, group: FaceGroup, mesh: Mesh) {
+        match self.meshes.iter_mut().find(|(held, _)| *held == group) {
+            Some((_, held)) => *held = mesh,
+            None => self.meshes.push((group, mesh)),
+        }
+    }
+
+    /// Returns the mesh of `group`, if it has one.
+    #[cfg(test)]
+    pub(crate) fn get(&self, group: FaceGroup) -> Option<&Mesh> {
+        self.meshes
+            .iter()
+            .find_map(|(held, mesh)| (*held == group).then_some(mesh))
+    }
+
+    /// Removes the mesh of `group` and returns it.
+    pub(crate) fn take(&mut self, group: FaceGroup) -> Option<Mesh> {
+        let at = self.meshes.iter().position(|(held, _)| *held == group)?;
+        Some(self.meshes.swap_remove(at).1)
+    }
+
+    /// Returns the groups that have a mesh, with their meshes.
+    #[cfg(test)]
+    pub(crate) fn iter(&self) -> impl Iterator<Item = (FaceGroup, &Mesh)> {
+        self.meshes.iter().map(|(group, mesh)| (*group, mesh))
+    }
+}
+
+/// Meshes the chunk of `input` with the built-in mesher, putting every face in
+/// the opaque group.
+///
+/// The voxels are resampled to the nearest voxel when `input.mesh_shape`
+/// differs from `input.data_shape`. The built-in mesher meshes at most a
+/// padded 64 voxels along each axis, and resamples a larger mesh shape down to
+/// 64. A world that needs a finer mesh needs a mesher of its own.
+///
+/// The texture coordinates advance by `1 << input.lod_level` per voxel, so a
+/// texture covers one level-0 voxel at every level once the crate scales the
+/// mesh up to the extent of the chunk.
+pub fn generate_chunk_mesh<I: PartialEq + Copy>(input: &MeshingInput<I>) -> ChunkMeshes {
+    let mesh_shape = input.mesh_shape.min(UVec3::splat(MAX_BINARY_MESH_EXTENT));
+    let shape = RuntimeShape::<u32, 3>::new(mesh_shape.to_array());
 
     let resampled;
-    let voxels_for_mesh: &[WorldVoxel<I>] = if data_padded_shape != mesh_padded_shape {
-        resampled = resample_voxels_nearest(voxels.as_ref(), &data_shape, &mesh_shape);
+    let voxels: &[WorldVoxel<I>] = if input.data_shape != mesh_shape {
+        let data_shape = RuntimeShape::<u32, 3>::new(input.data_shape.to_array());
+        resampled = resample_voxels_nearest(&input.voxels, &data_shape, &shape);
         &resampled
     } else {
-        &voxels
+        &input.voxels
     };
 
-    if mesh_padded_shape.max_element() <= MAX_BINARY_MESH_EXTENT {
-        binary_chunk_mesh(voxels_for_mesh, &mesh_shape, texture_index_mapper)
-    } else {
-        block_mesh_chunk_mesh(voxels_for_mesh, &mesh_shape, texture_index_mapper)
-    }
+    let texture_scale = (1u32 << input.lod_level) as f32;
+    binary_chunk_mesh(voxels, &shape, &input.texture_index_mapper, texture_scale).into()
 }
 
 /// The most voxels along an axis that [`binary_chunk_mesh`] meshes. It keeps
 /// each column of voxels as the bits of a `u64`.
-const MAX_BINARY_MESH_EXTENT: u32 = u64::BITS;
+pub(crate) const MAX_BINARY_MESH_EXTENT: u32 = u64::BITS;
 
-/// The axes of the normal, u and v of each of `RIGHT_HANDED_Y_UP_CONFIG.faces`.
-const FACE_AXES: [[usize; 3]; 6] = [
-    [0, 2, 1],
-    [1, 2, 0],
-    [2, 0, 1],
-    [0, 2, 1],
-    [1, 2, 0],
-    [2, 0, 1],
+/// One of the six directions a face of a voxel can face.
+///
+/// The mesher stores the faces of a direction in layers across its normal
+/// axis, with u along the rows of a layer and v across them. Quads of a
+/// direction keep their corners in the order: least u and v, most u, most v,
+/// and most u and v.
+struct FaceDirection {
+    /// The axes of the normal, u and v.
+    axes: [usize; 3],
+    /// Whether the face looks towards the positive end of its normal axis.
+    positive: bool,
+    /// Whether the corners, in their order, go round counter-clockwise when
+    /// seen from in front of the face. The triangles then use the corners in
+    /// the order 0, 1, 2 and 1, 3, 2.
+    counter_clockwise: bool,
+    /// Whether the texture runs against u. The texture always runs against v,
+    /// so that it stands upright on the side faces.
+    texture_against_u: bool,
+}
+
+/// The six face directions, in the order the mesher adds their quads: -x, -y,
+/// -z, +x, +y and +z.
+///
+/// Side faces have y as v. Seen from in front, each side face shows its
+/// texture upright and unmirrored.
+const FACE_DIRECTIONS: [FaceDirection; 6] = [
+    FaceDirection {
+        axes: [0, 2, 1],
+        positive: false,
+        counter_clockwise: true,
+        texture_against_u: false,
+    },
+    FaceDirection {
+        axes: [1, 2, 0],
+        positive: false,
+        counter_clockwise: false,
+        texture_against_u: true,
+    },
+    FaceDirection {
+        axes: [2, 0, 1],
+        positive: false,
+        counter_clockwise: false,
+        texture_against_u: true,
+    },
+    FaceDirection {
+        axes: [0, 2, 1],
+        positive: true,
+        counter_clockwise: false,
+        texture_against_u: true,
+    },
+    FaceDirection {
+        axes: [1, 2, 0],
+        positive: true,
+        counter_clockwise: true,
+        texture_against_u: false,
+    },
+    FaceDirection {
+        axes: [2, 0, 1],
+        positive: true,
+        counter_clockwise: true,
+        texture_against_u: false,
+    },
 ];
+
+/// What every quad facing one direction shares in one chunk mesh, worked out
+/// once per chunk.
+struct FaceNumbers {
+    direction: &'static FaceDirection,
+    /// The vertex normal.
+    normal: [f32; 3],
+    /// The size of a voxel along u and v, in the mesh.
+    voxel_size_uv: [f32; 2],
+}
+
+impl FaceNumbers {
+    /// The numbers of the six directions, in the order of [`FACE_DIRECTIONS`],
+    /// for voxels of `voxel_size`.
+    fn of_chunk(voxel_size: [f32; 3]) -> [FaceNumbers; 6] {
+        std::array::from_fn(|face| {
+            let direction = &FACE_DIRECTIONS[face];
+            let [normal_axis, u_axis, v_axis] = direction.axes;
+            let mut normal = [0.0; 3];
+            normal[normal_axis] = if direction.positive { 1.0 } else { -1.0 };
+            FaceNumbers {
+                direction,
+                normal,
+                voxel_size_uv: [voxel_size[u_axis], voxel_size[v_axis]],
+            }
+        })
+    }
+}
+
+/// A rectangle of faces of one direction: the voxel of its first face, and its
+/// width along u and height along v, in faces.
+struct Quad {
+    minimum: [u32; 3],
+    width: u32,
+    height: u32,
+}
 
 /// Meshes `voxels`, finding the visible faces with bitwise operations on columns
 /// of voxels. `shape` is at most [`MAX_BINARY_MESH_EXTENT`] voxels along each
-/// axis.
+/// axis. Texture coordinates advance by `texture_scale` per voxel.
 ///
 /// Neighbouring faces merge into one quad when they have the same material and
-/// the same opaque voxels among the eight around the voxel in front of them.
-/// Their ambient occlusion is then the same, so the mesh looks the same as
-/// [`block_mesh_chunk_mesh`]'s.
+/// the same solid voxels among the eight around the voxel in front of them.
+/// Their ambient occlusion is then the same, so the mesh looks as if each face
+/// were a quad of its own.
 pub(crate) fn binary_chunk_mesh<I: PartialEq + Copy>(
     voxels: &[WorldVoxel<I>],
     shape: &RuntimeShape<u32, 3>,
-    texture_index_mapper: TextureIndexMapperFn<I>,
+    texture_index_mapper: &TextureIndexMapperFn<I>,
+    texture_scale: f32,
 ) -> Mesh {
-    let faces = RIGHT_HANDED_Y_UP_CONFIG.faces;
     let extents = shape.as_array().map(|extent| extent as usize);
     let [size_x, size_y, size_z] = extents;
     // Faces are made only for the voxels inside the padding.
     if size_x < 3 || size_y < 3 || size_z < 3 {
-        return MeshBuffers::with_capacity(0, shape).into_mesh();
+        return MeshBuffers::new(0, shape, texture_scale).into_mesh();
     }
 
-    // Bit z of the column at x + y * size_x is set where voxel (x, y, z) is opaque.
+    // Bit z of the column at x + y * size_x is set where voxel (x, y, z) is solid.
     let mut columns = vec![0u64; size_x * size_y];
     for (z, layer) in voxels.chunks_exact(size_x * size_y).enumerate() {
         for (column, voxel) in columns.iter_mut().zip(layer) {
-            *column |= ((voxel.get_visibility() == VoxelVisibility::Opaque) as u64) << z;
+            *column |= (voxel.is_solid() as u64) << z;
         }
     }
     let interior_z = ((1u64 << (size_z - 1)) - 1) & !1;
     let column = |x: usize, y: usize| columns[x + y * size_x];
     // Which of the 3×3 voxels centred on the voxel at u and v of `layer` across
-    // `normal_axis` are opaque: bit 3 * (b + 1) + a + 1 for the voxel a along u
+    // `normal_axis` are solid: bit 3 * (b + 1) + a + 1 for the voxel a along u
     // and b along v from it.
-    let opaque_around = |normal_axis: usize, layer: usize, u: usize, v: usize| {
+    let solid_around = |normal_axis: usize, layer: usize, u: usize, v: usize| {
         let three = |x, y| (column(x, y) >> (u - 1)) as u16 & 0b111;
         let one = |x, y| (column(x, y) >> layer) as u16 & 1;
         match normal_axis {
@@ -132,22 +355,23 @@ pub(crate) fn binary_chunk_mesh<I: PartialEq + Copy>(
 
     // Bit u of face_rows[face][layer * row_counts[face] + v] is set where the
     // voxel at `layer` along the normal, u and v has a visible face facing
-    // `faces[face]`, and bit v of row_masks[face][layer] where that row has any.
-    let row_counts = FACE_AXES.map(|[_, _, v_axis]| extents[v_axis]);
+    // `FACE_DIRECTIONS[face]`, and bit v of row_masks[face][layer] where that
+    // row has any.
+    let row_counts = FACE_DIRECTIONS.map(|direction| extents[direction.axes[2]]);
     let mut face_rows: [Vec<u64>; 6] = std::array::from_fn(|face| {
-        vec![0; extents[FACE_AXES[face][0]] * row_counts[face]]
+        vec![0; extents[FACE_DIRECTIONS[face].axes[0]] * row_counts[face]]
     });
     let mut row_masks = [[0u64; MAX_BINARY_MESH_EXTENT as usize]; 6];
     for y in 1..size_y - 1 {
         for x in 1..size_x - 1 {
-            let opaque = column(x, y) & interior_z;
+            let solid = column(x, y) & interior_z;
             let [neg_x, neg_y, neg_z, pos_x, pos_y, pos_z] = [
-                opaque & !column(x - 1, y),
-                opaque & !column(x, y - 1),
-                opaque & !(column(x, y) << 1),
-                opaque & !column(x + 1, y),
-                opaque & !column(x, y + 1),
-                opaque & !(column(x, y) >> 1),
+                solid & !column(x - 1, y),
+                solid & !column(x, y - 1),
+                solid & !(column(x, y) << 1),
+                solid & !column(x + 1, y),
+                solid & !column(x, y + 1),
+                solid & !(column(x, y) >> 1),
             ];
             for (face, bits) in [(0, neg_x), (3, pos_x)] {
                 face_rows[face][x * size_y + y] = bits;
@@ -171,21 +395,27 @@ pub(crate) fn binary_chunk_mesh<I: PartialEq + Copy>(
     let row_length = MAX_BINARY_MESH_EXTENT as usize;
     // What decides how the face at u and v of a layer looks, stored at
     // u + v * row_length: which voxels around the one in front of it are
-    // opaque, and its voxel.
+    // solid, and its voxel.
     let mut looks = vec![(0, WorldVoxel::Unset); row_length * row_length];
     let mut quads = Vec::new();
-    for (face, [normal_axis, u_axis, v_axis]) in FACE_AXES.into_iter().enumerate() {
-        let normal_sign = faces[face].signed_normal()[normal_axis] as isize;
+    for (face, direction) in FACE_DIRECTIONS.iter().enumerate() {
+        let [normal_axis, u_axis, v_axis] = direction.axes;
         let layers = face_rows[face].chunks_exact_mut(row_counts[face]);
         for ((layer, rows), &row_mask) in layers.enumerate().zip(&row_masks[face]) {
-            let front_layer = layer.wrapping_add_signed(normal_sign);
+            // The padding layers have no faces, so the front layer of the
+            // first one is never read, and may wrap.
+            let front_layer = if direction.positive {
+                layer + 1
+            } else {
+                layer.wrapping_sub(1)
+            };
             for v in set_bits(row_mask) {
                 for u in set_bits(rows[v]) {
                     let voxel_index = layer * strides[normal_axis]
                         + u * strides[u_axis]
                         + v * strides[v_axis];
                     looks[u + v * row_length] = (
-                        opaque_around(normal_axis, front_layer, u, v),
+                        solid_around(normal_axis, front_layer, u, v),
                         voxels[voxel_index],
                     );
                 }
@@ -199,7 +429,7 @@ pub(crate) fn binary_chunk_mesh<I: PartialEq + Copy>(
                     minimum[normal_axis] = layer as u32;
                     minimum[u_axis] = u as u32;
                     minimum[v_axis] = v as u32;
-                    let quad = UnorientedQuad {
+                    let quad = Quad {
                         minimum,
                         width,
                         height,
@@ -210,23 +440,25 @@ pub(crate) fn binary_chunk_mesh<I: PartialEq + Copy>(
         }
     }
 
-    let mut buffers = MeshBuffers::with_capacity(quads.len(), shape);
-    for (face, quad, (opaque_around, voxel)) in quads {
+    let faces = FaceNumbers::of_chunk(voxel_size_from_shape(shape));
+    let mut buffers = MeshBuffers::new(quads.len(), shape, texture_scale);
+    for (face, quad, (solid_around, voxel)) in quads {
         let material_type = match voxel {
             WorldVoxel::Solid(mt) => texture_index_mapper(mt),
             _ => [0, 0, 0],
         };
-        let opaque = |bit: u16| opaque_around >> bit & 1 == 1;
-        // In the order face_aos takes the voxels around the one in front.
+        let solid = |bit: u16| solid_around >> bit & 1 == 1;
+        // Around the voxel in front, starting at the one before it along u and
+        // going round towards the one before it along v.
         let ao = side_aos([
-            opaque(3),
-            opaque(0),
-            opaque(1),
-            opaque(2),
-            opaque(5),
-            opaque(8),
-            opaque(7),
-            opaque(6),
+            solid(3),
+            solid(0),
+            solid(1),
+            solid(2),
+            solid(5),
+            solid(8),
+            solid(7),
+            solid(6),
         ]);
         buffers.push_quad(&faces[face], &quad, ao, material_type);
     }
@@ -249,8 +481,8 @@ fn set_bits(mut bits: u64) -> impl Iterator<Item = usize> {
 ///
 /// Bit u of `rows[v]` is set for the face at u and v, and bit v of `row_mask`
 /// is set where `rows[v]` has any face. `looks` returns what decides how a face
-/// looks. Calls `merged` for each rectangle with its first face's u and v, its
-/// width along u, its height along v, and what `looks` returned for it.
+/// looks. Calls `merged` for each rectangle with the u and v of its first face,
+/// its width along u, its height along v, and what `looks` returned for it.
 fn merge_faces<L: PartialEq>(
     rows: &mut [u64],
     row_mask: u64,
@@ -282,69 +514,10 @@ fn merge_faces<L: PartialEq>(
     }
 }
 
-/// Meshes `voxels` with block-mesh, one quad per visible face.
-pub(crate) fn block_mesh_chunk_mesh<I: PartialEq + Copy>(
-    voxels: &[WorldVoxel<I>],
-    shape: &RuntimeShape<u32, 3>,
-    texture_index_mapper: TextureIndexMapperFn<I>,
-) -> Mesh {
-    let faces = RIGHT_HANDED_Y_UP_CONFIG.faces;
-    let mut buffer = UnitQuadBuffer::new();
-    let max = shape.as_array().map(|extent| extent.saturating_sub(1));
-
-    visible_block_faces(voxels, shape, [0; 3], max, &faces, &mut buffer);
-
-    mesh_from_quads_for_shape(buffer, faces, voxels, texture_index_mapper, shape)
-}
-
-/// Create a Bevy Mesh from a block_mesh::UnitQuadBuffer
-pub fn mesh_from_quads<I: PartialEq + Copy>(
-    quads: UnitQuadBuffer,
-    faces: [OrientedBlockFace; 6],
-    voxels: VoxelArray<I>,
-    texture_index_mapper: Arc<dyn Fn(I) -> [u32; 3] + Send + Sync>,
-) -> Mesh {
-    let shape = RuntimeShape::<u32, 3>::new([PADDED_CHUNK_SIZE; 3]);
-    mesh_from_quads_for_shape(quads, faces, voxels.as_ref(), texture_index_mapper, &shape)
-}
-
-fn mesh_from_quads_for_shape<I: PartialEq + Copy>(
-    quads: UnitQuadBuffer,
-    faces: [OrientedBlockFace; 6],
-    voxels: &[WorldVoxel<I>],
-    texture_index_mapper: Arc<dyn Fn(I) -> [u32; 3] + Send + Sync>,
-    shape: &RuntimeShape<u32, 3>,
-) -> Mesh {
-    let mut buffers = MeshBuffers::with_capacity(quads.num_quads(), shape);
-    let opaque = |position: [u32; 3]| {
-        voxels[shape.linearize(position) as usize].get_visibility()
-            == VoxelVisibility::Opaque
-    };
-
-    for (group, face) in quads.groups.into_iter().zip(faces) {
-        let normal = IVec3::from(face.signed_normal().to_array());
-        for quad in group.into_iter() {
-            let quad = Into::<UnorientedQuad>::into(quad);
-            let voxel_index = shape.linearize(quad.minimum) as usize;
-            let material_type = match voxels[voxel_index] {
-                WorldVoxel::Solid(mt) => texture_index_mapper(mt),
-                _ => [0, 0, 0],
-            };
-            buffers.push_quad(
-                &face,
-                &quad,
-                face_aos(&quad.minimum, &normal, opaque),
-                material_type,
-            );
-        }
-    }
-
-    buffers.into_mesh()
-}
-
 /// The vertex attributes and indices of a chunk mesh, added a quad at a time.
 struct MeshBuffers {
-    voxel_size: BMVec3,
+    voxel_size: [f32; 3],
+    texture_scale: f32,
     indices: Vec<u32>,
     positions: Vec<[f32; 3]>,
     normals: Vec<[f32; 3]>,
@@ -354,11 +527,13 @@ struct MeshBuffers {
 }
 
 impl MeshBuffers {
-    /// Buffers with room for `quad_count` quads of a chunk with the padded `shape`.
-    fn with_capacity(quad_count: usize, shape: &RuntimeShape<u32, 3>) -> Self {
+    /// Buffers with room for `quad_count` quads of a chunk with the padded
+    /// `shape`, whose texture coordinates advance by `texture_scale` per voxel.
+    fn new(quad_count: usize, shape: &RuntimeShape<u32, 3>, texture_scale: f32) -> Self {
         let vertex_count = quad_count * 4;
         Self {
             voxel_size: voxel_size_from_shape(shape),
+            texture_scale,
             indices: Vec::with_capacity(quad_count * 6),
             positions: Vec::with_capacity(vertex_count),
             normals: Vec::with_capacity(vertex_count),
@@ -368,40 +543,65 @@ impl MeshBuffers {
         }
     }
 
-    /// Adds `quad`, facing `face`, with the ambient occlusion `ao` at its corners
-    /// and the texture indices `material_type`.
+    /// Adds `quad`, facing the direction of `face`, with the ambient occlusion
+    /// `ao` at its corners and the texture indices `material_type`.
     fn push_quad(
         &mut self,
-        face: &OrientedBlockFace,
-        quad: &UnorientedQuad,
+        face: &FaceNumbers,
+        quad: &Quad,
         ao: [u32; 4],
         material_type: [u32; 3],
     ) {
-        // TODO: Fix AO anisotropy
+        let direction = face.direction;
+        let [normal_axis, u_axis, v_axis] = direction.axes;
+        let start = self.positions.len() as u32;
         self.indices
-            .extend_from_slice(&face.quad_mesh_indices(self.positions.len() as u32));
+            .extend_from_slice(&if direction.counter_clockwise {
+                [start, start + 1, start + 2, start + 1, start + 3, start + 2]
+            } else {
+                [start, start + 2, start + 1, start + 1, start + 2, start + 3]
+            });
 
-        let corners = face.quad_corners(quad);
-        let voxel_size = self.voxel_size;
+        // A face of the positive direction lies on the far side of its voxel.
+        let mut first = quad.minimum;
+        first[normal_axis] += direction.positive as u32;
+        let corner_offsets = [(0, 0), (1, 0), (0, 1), (1, 1)];
+        self.positions
+            .extend(corner_offsets.map(|(along_u, along_v)| {
+                let mut corner = first;
+                corner[u_axis] += along_u * quad.width;
+                corner[v_axis] += along_v * quad.height;
+                // The first voxel inside the padding starts at 1.
+                std::array::from_fn(|axis| {
+                    self.voxel_size[axis] * (corner[axis] as f32 - 1.0) + 1.0
+                })
+            }));
 
-        self.positions.extend_from_slice(&corners.map(|c| {
-            let corner = c.as_vec3();
-            let adjusted =
-                voxel_size * (corner - BMVec3::splat(1.0)) + BMVec3::splat(1.0);
-            adjusted.to_array()
-        }));
+        self.normals.extend([face.normal; 4]);
 
-        self.normals.extend_from_slice(&face.quad_mesh_normals());
-
-        let u_direction = corners[1].as_vec3() - corners[0].as_vec3();
-        let v_direction = corners[2].as_vec3() - corners[0].as_vec3();
-        let u_scale = voxel_size.dot(u_direction) / quad.width.max(1) as f32;
-        let v_scale = voxel_size.dot(v_direction) / quad.height.max(1) as f32;
-
-        let scaled_tex_coords = face
-            .tex_coords(RIGHT_HANDED_Y_UP_CONFIG.u_flip_face, true, quad)
-            .map(|[u, v]| [u * u_scale, v * v_scale]);
-        self.tex_coords.extend_from_slice(&scaled_tex_coords);
+        let (width, height) = (quad.width as f32, quad.height as f32);
+        let [voxel_u, voxel_v] = face.voxel_size_uv;
+        // Rounds as the length of the quad divided by its faces does, so that
+        // the meshes keep every bit.
+        let u_scale = voxel_u * width / quad.width.max(1) as f32;
+        let v_scale = voxel_v * height / quad.height.max(1) as f32;
+        let (u_low, u_high) = if direction.texture_against_u {
+            (width, 0.0)
+        } else {
+            (0.0, width)
+        };
+        let scale = |u: f32, v: f32| {
+            [
+                u * u_scale * self.texture_scale,
+                v * v_scale * self.texture_scale,
+            ]
+        };
+        self.tex_coords.extend([
+            scale(u_low, height),
+            scale(u_high, height),
+            scale(u_low, 0.0),
+            scale(u_high, 0.0),
+        ]);
 
         self.material_types
             .extend(std::iter::repeat_n(material_type, 4));
@@ -438,8 +638,8 @@ impl MeshBuffers {
     }
 }
 
-/// Multiplies the mesh's texture coordinates by `factor`. Does nothing to a
-/// mesh without any, or when the factor is one.
+/// Multiplies the texture coordinates of the mesh by `factor`. Does nothing to
+/// a mesh without any, or when the factor is one.
 pub fn scale_texture_coordinates(mesh: &mut Mesh, factor: f32) {
     if factor == 1.0 {
         return;
@@ -516,17 +716,18 @@ where
     out
 }
 
-fn voxel_size_from_shape(shape: &RuntimeShape<u32, 3>) -> BMVec3 {
+/// The size of a voxel of the padded `shape` along each axis, in the mesh.
+fn voxel_size_from_shape(shape: &RuntimeShape<u32, 3>) -> [f32; 3] {
     let [ex, ey, ez] = shape.as_array();
     let ix = (ex.saturating_sub(2)).max(1);
     let iy = (ey.saturating_sub(2)).max(1);
     let iz = (ez.saturating_sub(2)).max(1);
 
-    BMVec3::new(
+    [
         CHUNK_SIZE_F / ix as f32,
         CHUNK_SIZE_F / iy as f32,
         CHUNK_SIZE_F / iz as f32,
-    )
+    ]
 }
 
 fn ao_value(side1: bool, corner: bool, side2: bool) -> u32 {
@@ -545,90 +746,4 @@ fn side_aos(ns: [bool; 8]) -> [u32; 4] {
         ao_value(ns[6], ns[7], ns[0]),
         ao_value(ns[4], ns[5], ns[6]),
     ]
-}
-
-/// The ambient occlusion at the corners of the face of the voxel at `voxel_pos`
-/// facing `face_normal`, where `opaque` says whether the voxel at a position is
-/// opaque.
-fn face_aos(
-    voxel_pos: &[u32; 3],
-    face_normal: &IVec3,
-    opaque: impl Fn([u32; 3]) -> bool,
-) -> [u32; 4] {
-    let [x, y, z] = *voxel_pos;
-
-    let neighbours = match *face_normal {
-        IVec3::NEG_X => [
-            [x - 1, y, z - 1],
-            [x - 1, y - 1, z - 1],
-            [x - 1, y - 1, z],
-            [x - 1, y - 1, z + 1],
-            [x - 1, y, z + 1],
-            [x - 1, y + 1, z + 1],
-            [x - 1, y + 1, z],
-            [x - 1, y + 1, z - 1],
-        ],
-        IVec3::X => [
-            [x + 1, y, z - 1],
-            [x + 1, y - 1, z - 1],
-            [x + 1, y - 1, z],
-            [x + 1, y - 1, z + 1],
-            [x + 1, y, z + 1],
-            [x + 1, y + 1, z + 1],
-            [x + 1, y + 1, z],
-            [x + 1, y + 1, z - 1],
-        ],
-        IVec3::NEG_Y => [
-            [x, y - 1, z - 1],
-            [x - 1, y - 1, z - 1],
-            [x - 1, y - 1, z],
-            [x - 1, y - 1, z + 1],
-            [x, y - 1, z + 1],
-            [x + 1, y - 1, z + 1],
-            [x + 1, y - 1, z],
-            [x + 1, y - 1, z - 1],
-        ],
-        IVec3::Y => [
-            [x, y + 1, z - 1],
-            [x - 1, y + 1, z - 1],
-            [x - 1, y + 1, z],
-            [x - 1, y + 1, z + 1],
-            [x, y + 1, z + 1],
-            [x + 1, y + 1, z + 1],
-            [x + 1, y + 1, z],
-            [x + 1, y + 1, z - 1],
-        ],
-        IVec3::NEG_Z => [
-            [x - 1, y, z - 1],
-            [x - 1, y - 1, z - 1],
-            [x, y - 1, z - 1],
-            [x + 1, y - 1, z - 1],
-            [x + 1, y, z - 1],
-            [x + 1, y + 1, z - 1],
-            [x, y + 1, z - 1],
-            [x - 1, y + 1, z - 1],
-        ],
-        IVec3::Z => [
-            [x - 1, y, z + 1],
-            [x - 1, y - 1, z + 1],
-            [x, y - 1, z + 1],
-            [x + 1, y - 1, z + 1],
-            [x + 1, y, z + 1],
-            [x + 1, y + 1, z + 1],
-            [x, y + 1, z + 1],
-            [x - 1, y + 1, z + 1],
-        ],
-        _ => unreachable!(),
-    };
-
-    side_aos([
-        opaque(neighbours[0]),
-        opaque(neighbours[1]),
-        opaque(neighbours[2]),
-        opaque(neighbours[3]),
-        opaque(neighbours[4]),
-        opaque(neighbours[5]),
-        opaque(neighbours[6]),
-        opaque(neighbours[7]),
-    ])
 }

@@ -26,6 +26,7 @@ use crate::{
     configuration::{FillHint, LodLevel, VoxelLookupFn, VoxelWorldConfig},
     grid::{GridId, GridKey, GridTable, PerGrid},
     mesh_cache::{MeshCache, MeshCacheInsertBuffer, MeshRef},
+    meshing::{MeshingMaterials, MAX_BINARY_MESH_EXTENT},
     pool_budget::{JobKind, PendingChunks, PoolBudget},
     prelude::default_chunk_meshing_delegate,
     streaming_policy::{CameraPosition, StartOrder},
@@ -297,6 +298,9 @@ pub struct ChunkIndex<C> {
     /// How many generated chunks disagreed with their fill hint. Counted in
     /// debug builds; the first one is reported.
     pub(crate) hint_mismatches: usize,
+    /// Whether the world warned that the built-in mesher resamples a mesh
+    /// shape over its limit down. The world warns once.
+    warned_of_capped_mesh_shape: bool,
     _marker: PhantomData<C>,
 }
 
@@ -315,6 +319,7 @@ impl<C> Default for ChunkIndex<C> {
             generating: HashSet::new(),
             retiring: HashSet::new(),
             hint_mismatches: 0,
+            warned_of_capped_mesh_shape: false,
             _marker: PhantomData,
         }
     }
@@ -1459,9 +1464,23 @@ impl<C: VoxelWorldConfig> TaskStarter<'_, C> {
         };
         let data_shape = chunk.data_shape;
         let mesh_shape = chunk.mesh_shape;
-        let chunk_meshing_fn = (self
-            .configuration
-            .chunk_meshing_delegate()
+        let chunk_meshing_delegate = self.configuration.chunk_meshing_delegate();
+        if chunk_meshing_delegate.is_none()
+            && mesh_shape.max_element() > MAX_BINARY_MESH_EXTENT
+            && !index.warned_of_capped_mesh_shape
+        {
+            index.warned_of_capped_mesh_shape = true;
+            warn!(
+                "The chunk meshing shape {mesh_shape} of LOD level {} is over \
+                 {MAX_BINARY_MESH_EXTENT} voxels along an axis, the most the \
+                 built-in mesher meshes, so it is resampled down to \
+                 {MAX_BINARY_MESH_EXTENT}. A larger shape needs a \
+                 `chunk_meshing_delegate` of its own. Further levels over the \
+                 limit in this world are not reported.",
+                key.lod_level
+            );
+        }
+        let chunk_meshing_fn = (chunk_meshing_delegate
             .unwrap_or(Box::new(default_chunk_meshing_delegate)))(
             key.position,
             key.lod_level,
@@ -1513,7 +1532,11 @@ impl<C: VoxelWorldConfig> TaskStarter<'_, C> {
                 return chunk_task;
             }
             if !chunk_task.is_mesh_cached(&mesh_map) {
-                chunk_task.mesh(chunk_meshing_fn, texture_index_mapper);
+                chunk_task.mesh(
+                    chunk_meshing_fn,
+                    texture_index_mapper,
+                    MeshingMaterials::all_opaque(),
+                );
             }
 
             chunk_task

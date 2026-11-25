@@ -1,0 +1,694 @@
+//! Tests of the mesher function, called with plain voxels.
+
+use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
+
+use bevy::mesh::{Indices, VertexAttributeValues};
+use bevy::prelude::*;
+use ndshape::{RuntimeShape, Shape};
+use rand::{rngs::StdRng, RngExt, SeedableRng};
+
+use crate::chunk::{VoxelArray, CHUNK_SIZE_F, PADDED_CHUNK_SIZE};
+use crate::meshing::{generate_chunk_mesh, FaceGroup, MeshingInput};
+use crate::prelude::*;
+use crate::test::{meshing_input, opaque_mesh};
+use crate::voxel_material::ATTRIBUTE_TEX_INDEX;
+
+#[test]
+fn generate_chunk_mesh_has_constant_size_for_random_shapes() {
+    type Mat = <DefaultWorld as VoxelWorldConfig>::MaterialIndex;
+    let mut rng = StdRng::seed_from_u64(0xDEADBEEF);
+
+    for _ in 0..8 {
+        let data_shape = {
+            let dim = |rng: &mut StdRng| rng.random_range(3..=66);
+            UVec3::new(dim(&mut rng), dim(&mut rng), dim(&mut rng))
+        };
+        let mesh_shape = UVec3::new(
+            rng.random_range(3..=data_shape.x),
+            rng.random_range(3..=data_shape.y),
+            rng.random_range(3..=data_shape.z),
+        );
+        let data_runtime_shape = RuntimeShape::<u32, 3>::new(data_shape.to_array());
+        let mut voxels =
+            vec![WorldVoxel::<Mat>::Unset; data_runtime_shape.size() as usize];
+
+        for x in 1..data_shape.x - 1 {
+            for y in 1..data_shape.y - 1 {
+                for z in 1..data_shape.z - 1 {
+                    let idx = data_runtime_shape.linearize([x, y, z]) as usize;
+                    voxels[idx] = WorldVoxel::Solid(1);
+                }
+            }
+        }
+
+        let texture_index_mapper: TextureIndexMapperFn<Mat> = Arc::new(|_| [0, 0, 0]);
+        let meshes = generate_chunk_mesh(&meshing_input(
+            Arc::from(voxels),
+            data_shape,
+            mesh_shape,
+            0,
+            texture_index_mapper,
+        ));
+        let mesh = opaque_mesh(&meshes);
+
+        let positions = match mesh.attribute(Mesh::ATTRIBUTE_POSITION) {
+            Some(VertexAttributeValues::Float32x3(values)) => values,
+            other => panic!("unexpected position attribute layout: {:?}", other),
+        };
+        assert!(
+            !positions.is_empty(),
+            "expected generated mesh to contain vertices"
+        );
+
+        let mut min = Vec3::splat(f32::INFINITY);
+        let mut max = Vec3::splat(f32::NEG_INFINITY);
+        for p in positions {
+            let p = Vec3::from_array(*p);
+            min = min.min(p);
+            max = max.max(p);
+        }
+
+        let extent = max - min;
+        for (axis, len) in ["x", "y", "z"].into_iter().zip(extent.to_array()) {
+            assert!(
+                (len - CHUNK_SIZE_F).abs() < 0.001,
+                "mesh extent along {} axis should be {} but was {} (data_shape={:?}, mesh_shape={:?})",
+                axis,
+                CHUNK_SIZE_F,
+                len,
+                data_shape,
+                mesh_shape
+            );
+        }
+    }
+}
+
+/// A quad of a chunk mesh.
+///
+/// Corners are snapped to the voxel grid. The other float attributes, except
+/// texture coordinates, are stored as their bits so they compare exactly.
+#[derive(Clone, Copy, Debug)]
+struct MeshQuad {
+    /// Its indices, counted from its first vertex.
+    indices: [u32; 6],
+    corners: [IVec3; 4],
+    normals: [[u32; 3]; 4],
+    tex_coords: [Vec2; 4],
+    materials: [[u32; 3]; 4],
+    colors: [[u32; 4]; 4],
+}
+
+impl MeshQuad {
+    /// A key that is different for every face of a chunk.
+    fn face_key(&self) -> ([u32; 3], [[i32; 3]; 4]) {
+        (
+            self.normals[0],
+            self.corners.map(|corner| corner.to_array()),
+        )
+    }
+
+    /// Splits the quad into one quad per voxel face it covers, each with the
+    /// attributes the quad has there.
+    ///
+    /// The quad's ambient occlusion must not change along an axis on which it
+    /// covers more than one face.
+    fn faces(&self) -> Vec<MeshQuad> {
+        let [c0, c1, c2, c3] = self.corners;
+        let [uv0, uv1, uv2, uv3] = self.tex_coords;
+        assert!(
+            c3 == c1 + c2 - c0 && (uv3 - (uv1 + uv2 - uv0)).abs().max_element() < 1e-3,
+            "not a rectangle: {self:?}"
+        );
+        let (width, height) =
+            ((c1 - c0).abs().element_sum(), (c2 - c0).abs().element_sum());
+        let (u, v) = ((c1 - c0) / width, (c2 - c0) / height);
+        let [ao0, ao1, ao2, ao3] = self.colors;
+        assert!(
+            width == 1 || (ao0 == ao1 && ao2 == ao3),
+            "ambient occlusion changes along a merged axis: {self:?}"
+        );
+        assert!(
+            height == 1 || (ao0 == ao2 && ao1 == ao3),
+            "ambient occlusion changes along a merged axis: {self:?}"
+        );
+        let tex_coord = |a: i32, b: i32| {
+            uv0 + (uv1 - uv0) * a as f32 / width as f32
+                + (uv2 - uv0) * b as f32 / height as f32
+        };
+        let corner_offsets = [(0, 0), (1, 0), (0, 1), (1, 1)];
+        let mut faces = Vec::new();
+        for b in 0..height {
+            for a in 0..width {
+                faces.push(MeshQuad {
+                    corners: corner_offsets.map(|(i, j)| c0 + u * (a + i) + v * (b + j)),
+                    tex_coords: corner_offsets.map(|(i, j)| tex_coord(a + i, b + j)),
+                    ..*self
+                });
+            }
+        }
+        faces
+    }
+}
+
+/// The quads of `mesh`, a chunk mesh of the padded `shape`.
+fn mesh_quads(mesh: &Mesh, shape: UVec3) -> Vec<MeshQuad> {
+    let (
+        Some(VertexAttributeValues::Float32x3(positions)),
+        Some(VertexAttributeValues::Float32x3(normals)),
+        Some(VertexAttributeValues::Float32x2(tex_coords)),
+        Some(VertexAttributeValues::Uint32x3(materials)),
+        Some(VertexAttributeValues::Float32x4(colors)),
+        Some(Indices::U32(indices)),
+    ) = (
+        mesh.attribute(Mesh::ATTRIBUTE_POSITION),
+        mesh.attribute(Mesh::ATTRIBUTE_NORMAL),
+        mesh.attribute(Mesh::ATTRIBUTE_UV_0),
+        mesh.attribute(ATTRIBUTE_TEX_INDEX),
+        mesh.attribute(Mesh::ATTRIBUTE_COLOR),
+        mesh.indices(),
+    )
+    else {
+        panic!("unexpected chunk mesh layout");
+    };
+    assert_eq!(positions.len() * 6, indices.len() * 4);
+    let voxel_size = CHUNK_SIZE_F / (shape - 2).max(UVec3::ONE).as_vec3();
+
+    indices
+        .as_chunks::<6>()
+        .0
+        .iter()
+        .map(|quad_indices| {
+            let first = *quad_indices.iter().min().unwrap();
+            let vertex = |corner: usize| first as usize + corner;
+            MeshQuad {
+                indices: quad_indices.map(|index| index - first),
+                corners: std::array::from_fn(|corner| {
+                    let position = Vec3::from(positions[vertex(corner)]);
+                    ((position - 1.0) / voxel_size + 1.0).round().as_ivec3()
+                }),
+                normals: std::array::from_fn(|corner| {
+                    normals[vertex(corner)].map(f32::to_bits)
+                }),
+                tex_coords: std::array::from_fn(|corner| {
+                    Vec2::from(tex_coords[vertex(corner)])
+                }),
+                materials: std::array::from_fn(|corner| materials[vertex(corner)]),
+                colors: std::array::from_fn(|corner| {
+                    colors[vertex(corner)].map(f32::to_bits)
+                }),
+            }
+        })
+        .collect()
+}
+
+/// Voxels of a few solid boxes of random materials on solid ground, with a
+/// sprinkling of single voxels.
+fn blocky_voxels(rng: &mut StdRng, shape: UVec3) -> Vec<WorldVoxel<u8>> {
+    let runtime_shape = RuntimeShape::<u32, 3>::new(shape.to_array());
+    let ground = rng.random_range(0..shape.y);
+    let boxes: Vec<_> = (0..rng.random_range(1..8))
+        .map(|_| {
+            let mut corner = || {
+                UVec3::new(
+                    rng.random_range(0..shape.x),
+                    rng.random_range(0..shape.y),
+                    rng.random_range(0..shape.z),
+                )
+            };
+            let (a, b) = (corner(), corner());
+            (
+                a.min(b),
+                a.max(b),
+                WorldVoxel::Solid(rng.random_range(1..4)),
+            )
+        })
+        .collect();
+
+    (0..runtime_shape.size())
+        .map(|index| {
+            let position = UVec3::from(runtime_shape.delinearize(index));
+            let in_box = boxes.iter().rev().find(|(min, max, _)| {
+                position.cmpge(*min).all() && position.cmple(*max).all()
+            });
+            if rng.random_bool(0.01) {
+                WorldVoxel::Solid(rng.random_range(1..4))
+            } else if let Some((_, _, voxel)) = in_box {
+                *voxel
+            } else if position.y < ground {
+                WorldVoxel::Solid(1)
+            } else {
+                WorldVoxel::Air
+            }
+        })
+        .collect()
+}
+
+/// Voxels each solid with the chance `solid_chance`, of a random material, and
+/// otherwise air or unset.
+fn noisy_voxels(
+    rng: &mut StdRng,
+    shape: UVec3,
+    solid_chance: f64,
+) -> Vec<WorldVoxel<u8>> {
+    (0..shape.element_product())
+        .map(|_| {
+            if rng.random_bool(solid_chance) {
+                WorldVoxel::Solid(rng.random_range(1..4))
+            } else if rng.random_bool(0.5) {
+                WorldVoxel::Air
+            } else {
+                WorldVoxel::Unset
+            }
+        })
+        .collect()
+}
+
+/// One of the six directions a face can face, for [`reference_faces`]: its
+/// normal, the axes u and v along which its corners go, and the directions in
+/// which its texture coordinates grow.
+struct ReferenceDirection {
+    normal: IVec3,
+    u: IVec3,
+    v: IVec3,
+    texture_u: Vec3,
+    texture_v: Vec3,
+}
+
+/// The six directions. Side faces show their texture upright and unmirrored,
+/// seen from in front, and the texture of top and bottom faces runs along z.
+const REFERENCE_DIRECTIONS: [ReferenceDirection; 6] = [
+    ReferenceDirection {
+        normal: IVec3::NEG_X,
+        u: IVec3::Z,
+        v: IVec3::Y,
+        texture_u: Vec3::Z,
+        texture_v: Vec3::NEG_Y,
+    },
+    ReferenceDirection {
+        normal: IVec3::X,
+        u: IVec3::Z,
+        v: IVec3::Y,
+        texture_u: Vec3::NEG_Z,
+        texture_v: Vec3::NEG_Y,
+    },
+    ReferenceDirection {
+        normal: IVec3::NEG_Y,
+        u: IVec3::Z,
+        v: IVec3::X,
+        texture_u: Vec3::NEG_Z,
+        texture_v: Vec3::NEG_X,
+    },
+    ReferenceDirection {
+        normal: IVec3::Y,
+        u: IVec3::Z,
+        v: IVec3::X,
+        texture_u: Vec3::Z,
+        texture_v: Vec3::NEG_X,
+    },
+    ReferenceDirection {
+        normal: IVec3::NEG_Z,
+        u: IVec3::X,
+        v: IVec3::Y,
+        texture_u: Vec3::NEG_X,
+        texture_v: Vec3::NEG_Y,
+    },
+    ReferenceDirection {
+        normal: IVec3::Z,
+        u: IVec3::X,
+        v: IVec3::Y,
+        texture_u: Vec3::X,
+        texture_v: Vec3::NEG_Y,
+    },
+];
+
+/// Meshes the voxels of `input` the plainest way, as a reference for the
+/// built-in mesher: one quad for each face that `face_shows` shows, in the
+/// group that `face_group` names. It shares no code with the built-in mesher.
+///
+/// The data shape of `input` must be its mesh shape. Texture coordinates are
+/// only right up to an offset, since a texture repeats.
+fn reference_faces(input: &MeshingInput<u8>) -> HashMap<FaceGroup, Vec<MeshQuad>> {
+    let shape = input.mesh_shape.as_ivec3();
+    let at = |position: IVec3| {
+        let index = position.x + shape.x * (position.y + shape.y * position.z);
+        input.voxels[index as usize]
+    };
+    let voxel_size = CHUNK_SIZE_F / (input.mesh_shape - 2).max(UVec3::ONE).as_vec3();
+    let texture_scale = (1u32 << input.lod_level) as f32;
+    let materials = &input.materials;
+
+    let mut faces: HashMap<FaceGroup, Vec<MeshQuad>> = HashMap::new();
+    for z in 1..shape.z - 1 {
+        for y in 1..shape.y - 1 {
+            for x in 1..shape.x - 1 {
+                let position = IVec3::new(x, y, z);
+                let WorldVoxel::Solid(material) = at(position) else {
+                    continue;
+                };
+                for direction in &REFERENCE_DIRECTIONS {
+                    let ReferenceDirection { normal, u, v, .. } = *direction;
+                    let front = position + normal;
+                    if !materials.face_shows(at(position), at(front)) {
+                        continue;
+                    }
+                    let base = position + normal.max(IVec3::ZERO);
+                    let corner_offsets = [(0, 0), (1, 0), (0, 1), (1, 1)];
+                    let corners = corner_offsets.map(|(a, b)| base + u * a + v * b);
+                    let ao = corner_offsets.map(|(a, b)| {
+                        if !materials.takes_ao(material) {
+                            return 3;
+                        }
+                        let (along_u, along_v) = (u * (2 * a - 1), v * (2 * b - 1));
+                        let casts =
+                            |offset: IVec3| materials.casts_ao(at(front + offset));
+                        let (side_u, side_v) = (casts(along_u), casts(along_v));
+                        if side_u && side_v {
+                            0
+                        } else {
+                            3 - side_u as u32
+                                - side_v as u32
+                                - casts(along_u + along_v) as u32
+                        }
+                    });
+                    let counter_clockwise = u.cross(v).dot(normal) > 0;
+                    faces
+                        .entry(materials.face_group(material))
+                        .or_default()
+                        .push(MeshQuad {
+                            indices: if counter_clockwise {
+                                [0, 1, 2, 1, 3, 2]
+                            } else {
+                                [0, 2, 1, 1, 2, 3]
+                            },
+                            corners,
+                            normals: [normal.as_vec3().to_array().map(f32::to_bits); 4],
+                            tex_coords: corners.map(|corner| {
+                                let at = corner.as_vec3() * voxel_size * texture_scale;
+                                Vec2::new(
+                                    at.dot(direction.texture_u),
+                                    at.dot(direction.texture_v),
+                                )
+                            }),
+                            materials: [(input.texture_index_mapper)(material); 4],
+                            colors: ao.map(|ao| {
+                                let shade = [0.1, 0.3, 0.5, 1.0][ao as usize];
+                                [shade, shade, shade, 1.0_f32].map(f32::to_bits)
+                            }),
+                        });
+                }
+            }
+        }
+    }
+    faces
+}
+
+/// The built-in mesher covers every face of the reference mesher with quads
+/// that look the same, in the same face group: the same texture, ambient
+/// occlusion and winding, at every mesh shape up to a padded 64.
+#[test]
+fn the_mesher_covers_the_reference_faces_with_quads_that_look_the_same() {
+    let mut rng = StdRng::seed_from_u64(0x5EED);
+    let texture_index_mapper: TextureIndexMapperFn<u8> =
+        Arc::new(|material| [material as u32, material as u32 + 4, material as u32 + 8]);
+    let (mut quad_count, mut face_count) = (0, 0);
+
+    for round in 0..60 {
+        let shape = match round {
+            0 | 1 => UVec3::splat(34),
+            2 | 3 => UVec3::splat(18),
+            4 | 5 => UVec3::splat(64),
+            _ => {
+                let dim = |rng: &mut StdRng| rng.random_range(3..=64);
+                UVec3::new(dim(&mut rng), dim(&mut rng), dim(&mut rng))
+            }
+        };
+        let voxels = round_voxels(&mut rng, round, shape);
+        let lod_level = rng.random_range(0..=3);
+        let input = meshing_input(
+            Arc::from(voxels),
+            shape,
+            shape,
+            lod_level,
+            texture_index_mapper.clone(),
+        );
+        let meshes = generate_chunk_mesh(&input);
+        let reference = reference_faces(&input);
+        for group in meshes.iter().map(|(group, _)| group) {
+            assert!(
+                meshes.get(group).unwrap().count_vertices() == 0
+                    || reference.contains_key(&group),
+                "shape {shape}: the reference has no faces in {group:?}"
+            );
+        }
+
+        for (&group, faces) in &reference {
+            let mesh = meshes
+                .get(group)
+                .unwrap_or_else(|| panic!("shape {shape}: no mesh for {group:?}"));
+            let quads = mesh_quads(mesh, shape);
+            quad_count += quads.len();
+            face_count += faces.len();
+
+            let mut covered = BTreeMap::new();
+            for face in quads.iter().flat_map(MeshQuad::faces) {
+                assert!(
+                    covered.insert(face.face_key(), face).is_none(),
+                    "shape {shape}: two quads cover {face:?}"
+                );
+            }
+            assert_eq!(covered.len(), faces.len(), "shape {shape}");
+            let whole_voxels =
+                (CHUNK_SIZE_F / (shape - 2).as_vec3()).fract() == Vec3::ZERO;
+            for face in faces {
+                let Some(covering) = covered.get(&face.face_key()) else {
+                    panic!("shape {shape}: no quad covers {face:?}");
+                };
+                assert_eq!(
+                    (covering.indices, covering.normals),
+                    (face.indices, face.normals),
+                    "shape {shape}"
+                );
+                assert_eq!(
+                    (covering.materials, covering.colors),
+                    (face.materials, face.colors),
+                    "shape {shape}"
+                );
+                // The texture repeats, so it looks the same moved by whole tiles.
+                let offset = covering.tex_coords[0] - face.tex_coords[0];
+                for (covering, face) in covering.tex_coords.iter().zip(face.tex_coords) {
+                    assert!(
+                        (covering - face - offset).abs().max_element() < 1e-3,
+                        "shape {shape}, level {lod_level}: {covering} against {face}"
+                    );
+                }
+                assert!(
+                    !whole_voxels || (offset - offset.round()).abs().max_element() < 1e-3
+                );
+            }
+        }
+    }
+    assert!(
+        quad_count < face_count,
+        "the voxels should have faces to merge"
+    );
+}
+
+#[test]
+fn flat_ground_meshes_as_one_quad() {
+    let runtime_shape = RuntimeShape::<u32, 3>::new([PADDED_CHUNK_SIZE; 3]);
+    let voxels: Vec<WorldVoxel<u8>> = (0..runtime_shape.size())
+        .map(|index| match runtime_shape.delinearize(index) {
+            [_, y, _] if y <= 4 => WorldVoxel::Solid(1),
+            _ => WorldVoxel::Air,
+        })
+        .collect();
+
+    let shape = UVec3::splat(PADDED_CHUNK_SIZE);
+    let meshes = generate_chunk_mesh(&meshing_input(
+        Arc::from(voxels),
+        shape,
+        shape,
+        0,
+        Arc::new(|_| [0; 3]),
+    ));
+
+    assert_eq!(opaque_mesh(&meshes).count_vertices(), 4);
+}
+
+/// A hash of every byte of the attributes and indices of `mesh`, which stays
+/// the same across Rust releases and platforms.
+fn mesh_bytes_hash(mesh: &Mesh) -> u64 {
+    // FNV-1a.
+    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+    let mut add = |bytes: &[u8]| {
+        for byte in bytes {
+            hash = (hash ^ *byte as u64).wrapping_mul(0x100_0000_01b3);
+        }
+    };
+    for attribute in [
+        Mesh::ATTRIBUTE_POSITION,
+        Mesh::ATTRIBUTE_NORMAL,
+        Mesh::ATTRIBUTE_UV_0,
+        ATTRIBUTE_TEX_INDEX,
+        Mesh::ATTRIBUTE_COLOR,
+    ] {
+        let values = mesh
+            .attribute(attribute)
+            .unwrap_or_else(|| panic!("{attribute:?} missing"));
+        add(&(values.len() as u64).to_le_bytes());
+        add(values.get_bytes());
+    }
+    let Some(Indices::U32(indices)) = mesh.indices() else {
+        panic!("the indices aren't U32");
+    };
+    for index in indices {
+        add(&index.to_le_bytes());
+    }
+    hash
+}
+
+/// Meshes `voxels` of the padded `data_shape` at the padded `mesh_shape`, for
+/// a chunk at `lod_level`, as the default delegate does.
+fn default_mesh(
+    voxels: Vec<WorldVoxel<u8>>,
+    data_shape: UVec3,
+    mesh_shape: UVec3,
+    lod_level: LodLevel,
+) -> Mesh {
+    let texture_index_mapper: TextureIndexMapperFn<u8> =
+        Arc::new(|material| [material as u32, material as u32 + 4, material as u32 + 8]);
+    let input = meshing_input(
+        Arc::from(voxels),
+        data_shape,
+        mesh_shape,
+        lod_level,
+        texture_index_mapper,
+    );
+    let mut meshes = (default_chunk_meshing_delegate::<u8, ()>(
+        IVec3::ZERO,
+        lod_level,
+        data_shape,
+        mesh_shape,
+        None,
+    ))(input)
+    .0;
+    meshes.take(FaceGroup::OPAQUE).unwrap()
+}
+
+/// Random voxels for the round `round` of a test.
+fn round_voxels(rng: &mut StdRng, round: usize, shape: UVec3) -> Vec<WorldVoxel<u8>> {
+    if round.is_multiple_of(2) {
+        blocky_voxels(rng, shape)
+    } else {
+        noisy_voxels(rng, shape, [0.1, 0.5, 0.9][round % 3])
+    }
+}
+
+/// The meshes of a world whose materials are all opaque keep every byte.
+///
+/// The hashes pin the meshes the default delegate makes for random voxels at
+/// every mesh shape up to a padded 64, resampled or not, and at every LOD
+/// level. A change to them changes the mesh of every such world.
+#[test]
+fn opaque_meshes_keep_every_byte() {
+    let mut rng = StdRng::seed_from_u64(0xB17E5);
+    let mut hashes = Vec::new();
+    let combine = |hash: &mut u64, mesh: &Mesh| {
+        *hash = hash.rotate_left(5) ^ mesh_bytes_hash(mesh);
+    };
+
+    let mut cubes = 0;
+    for (round, extent) in (3..=64).enumerate() {
+        let shape = UVec3::splat(extent);
+        let voxels = round_voxels(&mut rng, round, shape);
+        combine(&mut cubes, &default_mesh(voxels, shape, shape, 0));
+    }
+    hashes.push(cubes);
+
+    let mut boxes = 0;
+    for round in 0..40 {
+        let dim = |rng: &mut StdRng| rng.random_range(3..=64);
+        let shape = UVec3::new(dim(&mut rng), dim(&mut rng), dim(&mut rng));
+        let voxels = round_voxels(&mut rng, round, shape);
+        combine(&mut boxes, &default_mesh(voxels, shape, shape, 0));
+    }
+    hashes.push(boxes);
+
+    let mut resampled = 0;
+    for round in 0..16 {
+        let dim = |rng: &mut StdRng| rng.random_range(3..=66);
+        let data_shape = UVec3::new(dim(&mut rng), dim(&mut rng), dim(&mut rng));
+        let mesh_shape = UVec3::new(
+            rng.random_range(3..=data_shape.x.min(64)),
+            rng.random_range(3..=data_shape.y.min(64)),
+            rng.random_range(3..=data_shape.z.min(64)),
+        );
+        let voxels = round_voxels(&mut rng, round, data_shape);
+        combine(
+            &mut resampled,
+            &default_mesh(voxels, data_shape, mesh_shape, 0),
+        );
+    }
+    hashes.push(resampled);
+
+    let mut levels = 0;
+    for lod_level in 0..=MAX_LOD_LEVEL {
+        let shape = UVec3::splat(PADDED_CHUNK_SIZE);
+        let voxels = round_voxels(&mut rng, lod_level as usize, shape);
+        combine(&mut levels, &default_mesh(voxels, shape, shape, lod_level));
+    }
+    hashes.push(levels);
+
+    assert_eq!(
+        hashes,
+        [
+            0x6d5e_6497_8012_b378,
+            0xe21c_cc55_2aae_61ca,
+            0xb63f_1e00_8c03_c2bb,
+            0xbb12_c484_5eba_cef5,
+        ],
+        "{hashes:x?}"
+    );
+}
+
+#[test]
+fn a_mesh_shape_over_a_padded_64_meshes_as_one_of_64() {
+    let mut rng = StdRng::seed_from_u64(0xCA9);
+    let data_shape = UVec3::new(80, 70, 66);
+    let voxels: VoxelArray<u8> = Arc::from(blocky_voxels(&mut rng, data_shape));
+    let mesh = |mesh_shape| {
+        let input = meshing_input(
+            voxels.clone(),
+            data_shape,
+            mesh_shape,
+            0,
+            Arc::new(|_| [0; 3]),
+        );
+        mesh_bytes_hash(opaque_mesh(&generate_chunk_mesh(&input)))
+    };
+
+    assert_eq!(mesh(data_shape), mesh(UVec3::new(64, 64, 64)));
+    assert_eq!(mesh(UVec3::new(100, 20, 65)), mesh(UVec3::new(64, 20, 64)));
+}
+
+#[test]
+fn a_mesh_turned_into_chunk_meshes_is_the_opaque_mesh() {
+    let shape = UVec3::splat(PADDED_CHUNK_SIZE);
+    let mut rng = StdRng::seed_from_u64(0x0BA);
+    let input: MeshingInput<u8> = meshing_input(
+        Arc::from(noisy_voxels(&mut rng, shape, 0.5)),
+        shape,
+        shape,
+        0,
+        Arc::new(|_| [0; 3]),
+    );
+    let mesh = opaque_mesh(&generate_chunk_mesh(&input)).clone();
+    let hash = mesh_bytes_hash(&mesh);
+
+    let meshes = ChunkMeshes::from(mesh);
+
+    let groups: Vec<_> = meshes.iter().map(|(group, _)| group).collect();
+    assert_eq!(groups, [input.materials.face_group(1)]);
+    assert_eq!(mesh_bytes_hash(opaque_mesh(&meshes)), hash);
+}

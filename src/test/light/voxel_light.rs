@@ -167,11 +167,11 @@ impl VoxelWorldConfig for LampWorld {
                     position, lod, data_shape, mesh_shape, previous,
                 );
                 let hold = Some(hold.clone()).filter(|hold| hold.chunk == position);
-                Box::new(move |voxels, data_shape, mesh_shape, mapper| {
+                Box::new(move |input| {
                     if let Some(hold) = &hold {
                         hold.wait();
                     }
-                    mesh(voxels, data_shape, mesh_shape, mapper)
+                    mesh(input)
                 })
             },
         ))

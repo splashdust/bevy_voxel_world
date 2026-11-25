@@ -1,5 +1,4 @@
 use bevy::math::Vec3;
-use block_mesh::{MergeVoxel, Voxel, VoxelVisibility};
 
 pub const VOXEL_SIZE: f32 = 1.;
 
@@ -27,27 +26,6 @@ impl<I: PartialEq> WorldVoxel<I> {
 
     pub fn is_solid(&self) -> bool {
         matches!(self, WorldVoxel::Solid(_))
-    }
-}
-
-impl<I: PartialEq> Voxel for WorldVoxel<I> {
-    fn get_visibility(&self) -> VoxelVisibility {
-        if *self == WorldVoxel::Air || *self == WorldVoxel::Unset {
-            VoxelVisibility::Empty
-        } else {
-            VoxelVisibility::Opaque
-        }
-    }
-}
-
-impl<I: PartialEq + Eq + Default + Copy> MergeVoxel for WorldVoxel<I> {
-    type MergeValue = I;
-
-    fn merge_value(&self) -> Self::MergeValue {
-        match self {
-            WorldVoxel::Solid(v) => *v,
-            _ => I::default(),
-        }
     }
 }
 

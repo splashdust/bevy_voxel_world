@@ -1,4 +1,7 @@
-use bevy::{mesh::VertexAttributeValues, platform::hash::FixedHasher, prelude::*};
+use bevy::{
+    asset::RenderAssetUsages, mesh::VertexAttributeValues, platform::hash::FixedHasher,
+    prelude::*, render::render_resource::PrimitiveTopology,
+};
 use ndshape::{ConstShape3u32, RuntimeShape, Shape};
 use std::{
     fmt,
@@ -10,6 +13,7 @@ use std::{
 use crate::{
     grid::{GridId, GridKey},
     mesh_cache::WeakMeshMap,
+    meshing::{FaceGroup, MeshingInput, MeshingMaterials},
     prelude::{
         ChunkMeshingFn, FillHint, LodLevel, TextureIndexMapperFn, VoxelWorldConfig,
     },
@@ -870,24 +874,33 @@ impl<C: VoxelWorldConfig + Send + Sync + 'static, I: Hash + Copy + Eq> ChunkTask
         .contains_key(&self.voxels_hash())
     }
 
-    /// Generate a mesh for the chunk based on the currect voxel data
+    /// Meshes the chunk from its voxels with `chunk_meshing_fn`, unless it has a
+    /// mesh already or no voxels. Keeps the mesh of the opaque group, or an
+    /// empty mesh when the mesher made none.
     pub fn mesh(
         &mut self,
         mut chunk_meshing_fn: ChunkMeshingFn<I, C::ChunkUserBundle>,
         texture_index_mapper: TextureIndexMapperFn<I>,
+        materials: MeshingMaterials<I>,
     ) {
         #[cfg(feature = "trace")]
         let _span = bevy::log::info_span!("mesh_chunk").entered();
         if self.mesh.is_none() {
             if let Some(voxels) = self.chunk_data.voxels.as_ref() {
-                let data_shape = self.chunk_data.data_shape;
-                let mesh_shape = self.chunk_data.mesh_shape;
-                let (mut mesh, user_bundle) = chunk_meshing_fn(
-                    Arc::clone(voxels),
-                    data_shape,
-                    mesh_shape,
+                let (mut meshes, user_bundle) = chunk_meshing_fn(MeshingInput {
+                    voxels: Arc::clone(voxels),
+                    data_shape: self.chunk_data.data_shape,
+                    mesh_shape: self.chunk_data.mesh_shape,
+                    lod_level: self.key.lod_level,
                     texture_index_mapper,
-                );
+                    materials,
+                });
+                let mut mesh = meshes.take(FaceGroup::OPAQUE).unwrap_or_else(|| {
+                    Mesh::new(
+                        PrimitiveTopology::TriangleList,
+                        RenderAssetUsages::default(),
+                    )
+                });
                 scale_mesh_to_level(&mut mesh, self.key.lod_level);
                 self.mesh = Some(mesh);
                 self.user_bundle = user_bundle;
