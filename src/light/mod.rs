@@ -987,7 +987,7 @@ pub(crate) fn follow_config<C: VoxelWorldConfig>(
     match filter_change {
         filter::FilterChange::None => {}
         filter::FilterChange::Filters => {
-            refilter(settings, &old.filters, (&chunk_map, &update_buffer), &edits);
+            refilter(settings, &old.filters, &chunk_map, &update_buffer, &edits);
             #[cfg(feature = "sub_grids")]
             sub_grid::enclosure::follow_filters::<C>(
                 &settings.view,
@@ -1203,10 +1203,8 @@ pub(crate) fn follow_config<C: VoxelWorldConfig>(
 fn refilter<C: VoxelWorldConfig>(
     settings: &LightSettings<C>,
     old: &filter::FilterTable<C::MaterialIndex>,
-    (chunk_map, update_buffer): (
-        &ChunkMap<C, C::MaterialIndex>,
-        &ChunkMapUpdateBuffer<C, C::MaterialIndex>,
-    ),
+    chunk_map: &ChunkMap<C, C::MaterialIndex>,
+    update_buffer: &ChunkMapUpdateBuffer<C, C::MaterialIndex>,
     edits: &VoxelEdits<C, C::MaterialIndex>,
 ) {
     let new = &settings.task.filters;
