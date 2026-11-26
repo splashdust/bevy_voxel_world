@@ -3357,6 +3357,10 @@ fn flat_tag(sees: &FacesSee, light: &ChunkLight) -> (u8, u8) {
 /// field's cell holding it in `fill`, where the cell's is larger. The same
 /// light, shared, when no cell's is.
 ///
+/// Sky fill passes no light filter, so a raised voxel takes white sky light.
+/// In a chunk whose sky light has a colour, its other voxels keep that
+/// colour.
+///
 /// Its cost grows with the chunk's voxels.
 fn with_fill_cells(light: &Arc<ChunkLight>, fill: &CellFill) -> Arc<ChunkLight> {
     let precision = light.precision;
@@ -3387,12 +3391,30 @@ fn with_fill_cells(light: &Arc<ChunkLight>, fill: &CellFill) -> Arc<ChunkLight> 
     if !raised {
         return light.clone();
     }
+    let sky_color = match light.sky_color {
+        ChunkColor::White => ChunkColor::White,
+        _ => {
+            let mut colors = vec![WHITE; side * side * side];
+            for z in 0..side {
+                for y in 0..side {
+                    for x in 0..side {
+                        let cell = cells[x / CELL + y / CELL * 4 + z / CELL * 16];
+                        if cell <= light.sky.at(x, y, z) {
+                            colors[x + y * side + z * side * side] =
+                                light.sky_color.packed_at(x, y, z);
+                        }
+                    }
+                }
+            }
+            ChunkColor::Mixed(colors.into())
+        }
+    };
     Arc::new(ChunkLight {
         inputs: light.inputs.clone(),
         sky: ChunkLevels::Planes(planes.into_boxed_slice()),
         voxel: light.voxel.clone(),
         color: light.color.clone(),
-        sky_color: light.sky_color.clone(),
+        sky_color,
         borders: light.borders.clone(),
         precision,
     })
@@ -5006,5 +5028,39 @@ mod tests {
             entry_texel(UVec3::new(16, 8, 8), ColorKind::Sky.entry(17)),
             UVec3::new(1, 1, 8)
         );
+    }
+
+    #[test]
+    fn sky_fill_that_raises_the_sky_of_a_red_chunk_reads_white_where_it_raises_it() {
+        let precision = LightPrecision::Steps16;
+        let red = pack(LinearRgba::RED);
+        let light = Arc::new(ChunkLight {
+            inputs: Arc::new(LightInputs {
+                filters: None,
+                occupancy: Occupancy::Open,
+                emissive: Default::default(),
+                columns: ColumnAnswer::none(),
+                ring: false,
+            }),
+            sky: ChunkLevels::Uniform(4),
+            voxel: ChunkLevels::Uniform(0),
+            color: ChunkColor::White,
+            sky_color: ChunkColor::One(red),
+            borders: Default::default(),
+            precision,
+        });
+        // The first cell of the chunk holds level 10 of sky fill.
+        let mut levels = [0; 64];
+        levels[0] = 160;
+        let fill = CellFill {
+            open: 1,
+            direct: 0,
+            sunlit: 0,
+            levels,
+        };
+        let filled = with_fill_cells(&light, &fill);
+        assert_eq!(filled.sky.at(0, 0, 0), 10);
+        assert_eq!(filled.sky_color.packed_at(0, 0, 0), WHITE);
+        assert_eq!(filled.sky_color.packed_at(31, 31, 31), red);
     }
 }
