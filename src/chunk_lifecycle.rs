@@ -683,7 +683,7 @@ pub struct ChunkRequests<C: VoxelWorldConfig> {
     /// Boxes of voxels whose chunks must regenerate: see
     /// [`regenerate`](Self::regenerate).
     regenerate: Mutex<Vec<EditedBox>>,
-    /// The kind of task every chunk of the world holding a solid voxel needs
+    /// The kind of task every chunk of every grid holding a solid voxel needs
     /// after a change of the declaration of materials: see
     /// [`redo_every_chunk`](Self::redo_every_chunk).
     redo: Option<TaskKind>,
@@ -781,12 +781,10 @@ impl<C: VoxelWorldConfig> ChunkRequests<C> {
         self.regenerate.lock().unwrap().extend(boxes);
     }
 
-    /// Asks every spawned chunk of the world whose published voxels the
+    /// Asks every spawned chunk of every grid whose published voxels the
     /// change of declaration reaches to run a task of `kind`, a remesh or a
     /// regenerate. Two requests before the next `apply_requests` ask for the
     /// larger of their kinds.
-    ///
-    /// Sub-grid chunks are left alone.
     pub(crate) fn redo_every_chunk(&mut self, kind: TaskKind) {
         self.redo = Some(self.redo.map_or(kind, |redo| redo.and(kind)));
     }
@@ -1379,12 +1377,14 @@ fn regenerate_requested<C: VoxelWorldConfig>(
     }
 }
 
-/// Asks every chunk of the world whose meshes or opacity counts a change of
+/// Asks every chunk of every grid whose meshes or opacity counts a change of
 /// the declaration of materials can change to run a task of `kind`, and
 /// announces the updates of the chunks that regenerate and aren't in
 /// `stale`.
 ///
-/// Those are the chunks whose published voxels hold a solid voxel. A remesh
+/// Those are the chunks whose published voxels hold a solid voxel. A sub-grid
+/// chunk that regenerates runs its task from the edits of its sub-grid, as
+/// every task of a sub-grid chunk does. A remesh
 /// leaves out the chunks that are opaque throughout too, whose faces are all
 /// hidden whatever the declaration. A running task meshes under the old
 /// declaration, and its chunk may publish solid voxels it hasn't published
@@ -1401,7 +1401,7 @@ fn redo_requested<C: VoxelWorldConfig>(
     stale: &HashSet<GridKey>,
     ev_update: &mut MessageWriter<ChunkWillUpdate<C>>,
 ) {
-    let keys: Vec<GridKey> = index.entities.grid_keys(GridId::WORLD).collect();
+    let keys: Vec<GridKey> = index.entities.keys().collect();
     for key in keys {
         let Some(entity) = index.get_in(key) else {
             continue;

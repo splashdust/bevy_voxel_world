@@ -365,3 +365,49 @@ pub(crate) fn resort_blended_faces<C: VoxelWorldConfig>(
             Some(pool.spawn(async move { (voxel, triangles.sorted_for(camera)) }));
     }
 }
+
+/// Marks `Mesh3d` changed on every blended child of the chunks of each
+/// sub-grid of world `C` whose pose changed this frame, while blended faces
+/// sort.
+///
+/// Bevy sorts blended entities by the centre each had when it was last
+/// queued, and queues an entity again only when it becomes visible or its
+/// mesh or material changes, never when it only moves. Without the mark, the
+/// glass of a moving sub-grid would keep drawing in the order of the place it
+/// left. The mark queues the child again, and leaves the mesh asset alone, so
+/// nothing is uploaded again. Cutout and multiplied faces give the same
+/// result in any order, so their children aren't marked.
+///
+/// It runs after transforms propagate, so a sub-grid inside a moving
+/// sub-grid counts as moving too. Its cost grows with the chunks of the
+/// sub-grids that moved.
+#[cfg(feature = "sub_grids")]
+#[allow(clippy::type_complexity)]
+pub(crate) fn requeue_moved_blended_faces<C: VoxelWorldConfig>(
+    world_materials: Res<crate::material_table::WorldMaterials<C>>,
+    moved: Query<
+        &Children,
+        (With<crate::sub_grid::SubGrid<C>>, Changed<GlobalTransform>),
+    >,
+    chunks: Query<
+        &crate::voxel_world_internal::GroupChildren,
+        With<crate::chunk::Chunk<C>>,
+    >,
+    mut meshes: Query<&mut Mesh3d>,
+) {
+    use crate::{meshing::FaceGroup, translucency::BlendedOrder};
+    if world_materials.look.blended_order != BlendedOrder::Sorted {
+        return;
+    }
+    for children in &moved {
+        let blended = children
+            .iter()
+            .filter_map(|chunk| chunks.get(chunk).ok())
+            .filter_map(|groups| groups.of(FaceGroup::BLENDED));
+        for child in blended {
+            if let Ok(mut mesh) = meshes.get_mut(child) {
+                mesh.set_changed();
+            }
+        }
+    }
+}

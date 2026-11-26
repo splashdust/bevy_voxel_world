@@ -63,12 +63,21 @@
 //!
 //! Each chunk is a child of the sub-grid entity, placed by its chunk key as
 //! the chunks of the world are placed under the root of the world, so it
-//! moves with the sub-grid. The crate copies no component from the sub-grid
-//! to its chunks. `Visibility` inherits through the hierarchy. A game gives
-//! the chunks `RenderLayers` or `NotShadowCaster` by putting a Bevy
-//! `Propagate` of the component on the sub-grid. A sub-grid spawned under the
-//! root of the world picks up a layer the root propagates, until the game
-//! gives the sub-grid another parent.
+//! moves with the sub-grid. The translucent faces of a chunk draw from
+//! children of the chunk, as in the world, so they sit two levels below the
+//! sub-grid. The crate copies no component from the sub-grid to its chunks.
+//! `Visibility` inherits through the hierarchy.
+//!
+//! A game gives the chunks and their children `RenderLayers` or
+//! `NotShadowCaster` by putting a Bevy `Propagate` of the component on the
+//! sub-grid. The `Propagate` does nothing until the game adds a
+//! `HierarchyPropagatePlugin` for the component, such as
+//! `HierarchyPropagatePlugin::<NotShadowCaster>`, since Bevy adds none
+//! itself. The children that draw blended and multiplied faces keep the
+//! `NotShadowCaster` the crate gives them when the `Propagate` is removed.
+//!
+//! A sub-grid spawned under the root of the world picks up a layer the root
+//! propagates, until the game gives the sub-grid another parent.
 //!
 //! The meshing delegate and the texture index mapper get the position of a
 //! sub-grid chunk on the grid of the sub-grid, and aren't told which grid it

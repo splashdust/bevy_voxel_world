@@ -435,6 +435,19 @@ impl<K: KeyInGrid, V, S: BuildHasher> GridTable<K, V, S> {
         self.table(grid).keys().map(move |key| key.on(grid))
     }
 
+    /// The key of every entry of every grid, the world first, in no
+    /// particular order within a grid.
+    pub fn keys(&self) -> impl Iterator<Item = GridKey> + '_ {
+        let keys = self.grid_keys(GridId::WORLD);
+        #[cfg(feature = "sub_grids")]
+        let keys = keys.chain(
+            self.sub_grids
+                .iter()
+                .flat_map(|(grid, table)| table.keys().map(|key| key.on(*grid))),
+        );
+        keys
+    }
+
     /// Removes every entry of `grid`.
     pub fn clear_grid(&mut self, grid: GridId) {
         #[cfg(feature = "sub_grids")]

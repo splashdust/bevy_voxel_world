@@ -791,6 +791,15 @@ where
                 PostUpdate,
                 resort_blended_faces::<C>.after(TransformSystems::Propagate),
             );
+            #[cfg(feature = "sub_grids")]
+            app.add_systems(
+                PostUpdate,
+                crate::blended_order::requeue_moved_blended_faces::<C>
+                    .run_if(|sub_grids: Res<crate::sub_grid::SubGrids<C>>| {
+                        sub_grids.in_use()
+                    })
+                    .after(TransformSystems::Propagate),
+            );
             load_internal_asset!(
                 app,
                 VOXEL_TEXTURE_SHADER_HANDLE,
