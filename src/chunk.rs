@@ -687,9 +687,6 @@ struct Sampled<I> {
     filled_count: usize,
     /// How many voxels are opaque.
     opaque_count: usize,
-    /// The first solid voxel, and whether every solid voxel is the same as it.
-    first_solid: Option<WorldVoxel<I>>,
-    one_material: bool,
 }
 
 /// Tells the sampling loop which materials are opaque.
@@ -729,6 +726,11 @@ impl<I: Copy + Eq + Hash> Opacity<I> for MaterialLookup<'_, I> {
 /// The loop counts the opaque voxels beside the solid ones. A world with no
 /// translucent material passes [`EveryMaterialOpaque`], and its loop counts
 /// only the solid voxels.
+///
+/// The loop runs for every data voxel of every chunk generated, and it calls
+/// the voxel lookup of the world each time. So it keeps nothing else: whether
+/// a full chunk is one material throughout is worked out afterwards, by
+/// [`one_voxel_throughout`], and only for full chunks.
 #[inline]
 fn sample<I: Copy + PartialEq, O: Opacity<I>>(
     world_coordinates: &[Vec<i32>; 3],
@@ -739,8 +741,6 @@ fn sample<I: Copy + PartialEq, O: Opacity<I>>(
     let mut voxels = Vec::with_capacity(xs.len() * ys.len() * zs.len());
     let mut filled_count = 0;
     let mut opaque_count = 0;
-    let mut first_solid = None;
-    let mut one_material = true;
     for (z_index, &z) in zs.iter().enumerate() {
         for (y_index, &y) in ys.iter().enumerate() {
             for (x_index, &x) in xs.iter().enumerate() {
@@ -750,10 +750,6 @@ fn sample<I: Copy + PartialEq, O: Opacity<I>>(
                     filled_count += 1;
                     if !O::EVERY_MATERIAL && opacity.is_opaque(material) {
                         opaque_count += 1;
-                    }
-                    match first_solid {
-                        None => first_solid = Some(voxel),
-                        Some(first) => one_material &= voxel == first,
                     }
                 }
             }
@@ -766,9 +762,16 @@ fn sample<I: Copy + PartialEq, O: Opacity<I>>(
         voxels,
         filled_count,
         opaque_count,
-        first_solid,
-        one_material,
     }
+}
+
+/// Returns the voxel that fills all of `voxels`, or `None` when they hold
+/// more than one voxel or none.
+fn one_voxel_throughout<I: Copy + PartialEq>(
+    voxels: &[WorldVoxel<I>],
+) -> Option<WorldVoxel<I>> {
+    let (&first, rest) = voxels.split_first()?;
+    rest.iter().all(|voxel| *voxel == first).then_some(first)
 }
 
 /// Samples a chunk as [`sample`] does, with `edits` over the voxels that
@@ -951,8 +954,6 @@ impl<C: VoxelWorldConfig + Send + Sync + 'static, I: Hash + Copy + Eq> ChunkTask
             voxels,
             filled_count,
             opaque_count,
-            first_solid,
-            one_material,
         } = sampled;
 
         self.chunk_data.is_empty = filled_count == 0;
@@ -960,12 +961,17 @@ impl<C: VoxelWorldConfig + Send + Sync + 'static, I: Hash + Copy + Eq> ChunkTask
         self.chunk_data.no_opaque = opaque_count == 0;
         self.chunk_data.all_opaque = opaque_count == voxels.len();
 
-        match first_solid {
-            Some(voxel) if self.chunk_data.is_full && one_material => {
+        let uniform = self
+            .chunk_data
+            .is_full
+            .then(|| one_voxel_throughout(&voxels))
+            .flatten();
+        match uniform {
+            Some(voxel) => {
                 self.chunk_data.fill_type = FillType::Uniform(voxel);
                 self.chunk_data.voxels = None;
             }
-            Some(_) => {
+            None if filled_count > 0 => {
                 self.chunk_data.fill_type = FillType::Mixed;
                 self.chunk_data.voxels = Some(Arc::from(voxels));
             }
