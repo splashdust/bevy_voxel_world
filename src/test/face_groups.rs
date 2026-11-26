@@ -375,10 +375,20 @@ fn chunks_of_one_cutout_material_throughout_share_one_mesh_handle() {
         ..FaceWorld::of(canopy)
     });
 
-    let deep: Vec<Entity> = chunk_keys::<FaceWorld>(&mut app)
+    let positions: Vec<IVec3> = chunk_keys::<FaceWorld>(&mut app)
         .into_iter()
         .filter(|key| key.position.y == -2)
-        .map(|key| chunk_entity(&mut app, key.position))
+        .map(|key| key.position)
+        .collect();
+    // Such a chunk keeps no voxels, so its published data has no hash of
+    // them, as without translucent materials.
+    for position in &positions {
+        let data = super::chunk_data::<FaceWorld>(&mut app, *position).unwrap();
+        assert_eq!(data.voxels_hash(), 0, "at {position}");
+    }
+    let deep: Vec<Entity> = positions
+        .iter()
+        .map(|position| chunk_entity(&mut app, *position))
         .collect();
     assert!(deep.len() > 1, "too few chunks of leaves throughout");
     let mut meshes = HashSet::new();

@@ -826,6 +826,12 @@ where
     /// The version of the material table the task meshes under, which keys
     /// the mesh cache with the voxels.
     materials_version: u32,
+    /// The hash that keys the meshes of the chunk in the mesh cache, with
+    /// `materials_version`: the hash of its voxels, or for a chunk of one
+    /// translucent material throughout that is meshed, the hash of that
+    /// voxel. The published data of such a chunk keeps no voxels, so its own
+    /// hash stays 0.
+    mesh_hash: u64,
     /// The triangles of the blended mesh the task made, when that mesh
     /// resorts.
     pub blended_triangles: Option<Arc<BlendedTriangles>>,
@@ -868,6 +874,7 @@ impl<C: VoxelWorldConfig + Send + Sync + 'static, I: Hash + Copy + Eq> ChunkTask
             meshes_uniform: false,
             remeshes: false,
             materials_version: 0,
+            mesh_hash: 0,
             blended_triangles: None,
             first_sort: None,
             user_bundle: None,
@@ -1009,9 +1016,10 @@ impl<C: VoxelWorldConfig + Send + Sync + 'static, I: Hash + Copy + Eq> ChunkTask
             _ => false,
         };
         self.chunk_data.generate_hash();
-        if self.meshes_uniform {
-            self.chunk_data.voxels_hash = self.chunk_data.uniform_hash();
-        }
+        self.mesh_hash = match self.meshes_uniform {
+            true => self.chunk_data.uniform_hash(),
+            false => self.chunk_data.voxels_hash,
+        };
     }
 
     /// Works out what the chunk needs from its finished voxels. Runs for every
@@ -1162,7 +1170,7 @@ impl<C: VoxelWorldConfig + Send + Sync + 'static, I: Hash + Copy + Eq> ChunkTask
     /// the same voxels made before it.
     pub fn mesh_key(&self) -> u64 {
         let mut hasher = FixedHasher.build_hasher();
-        self.chunk_data.voxels_hash.hash(&mut hasher);
+        self.mesh_hash.hash(&mut hasher);
         self.materials_version.hash(&mut hasher);
         hasher.finish()
     }
