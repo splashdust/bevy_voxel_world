@@ -190,7 +190,7 @@ fn a_negative_component_reads_as_0_with_one_warning() {
         emission,
         Emission::level(15.0).with_color(LinearRgba::GREEN)
     );
-    assert_eq!(warned("negative component"), 1);
+    assert_eq!(warned("an emission colour has a negative component"), 1);
 }
 
 #[test]
