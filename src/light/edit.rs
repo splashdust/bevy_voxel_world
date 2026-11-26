@@ -119,13 +119,15 @@ use super::filter::{FilterPlanes, FilterTable};
 use super::hinted::air_inputs;
 use super::inputs::{is_opaque, uniform_emission, EmissiveVoxel, LightInputs};
 use super::probe::SkyProbes;
+use super::record::ColumnFilters;
 use super::relight::LightWork;
-use super::sky::{walkable, Columns, SkyRule};
+use super::sky::{padding_row, walkable, Columns, SkyRule};
 use super::solver::{ChunkLight, LightTaskSettings};
 use super::view::{in_world, ViewMaps, ENTRY};
 use super::LightSettings;
 use crate::chunk::{chunk_containing, ChunkKey, CHUNK_SIZE_I, CHUNK_SIZE_U};
 use crate::chunk_lifecycle::ChunkRequests;
+use crate::chunk_map::ChunkMap;
 use crate::configuration::VoxelWorldConfig;
 use crate::grid::GridId;
 use crate::level_0_reader::{edit_step, ChunkLookups, Hinted};
@@ -172,6 +174,7 @@ pub(crate) fn relight_edits<C: VoxelWorldConfig>(
     edits: Res<VoxelEdits<C, C::MaterialIndex>>,
     mut probes: Option<ResMut<SkyProbes<C>>>,
     configuration: Res<C>,
+    chunk_map: Res<ChunkMap<C, C::MaterialIndex>>,
 ) {
     // The world's light holds only the world's voxels. A sub-grid's edits
     // change only its own light, which the sub-grid module works out.
@@ -501,15 +504,38 @@ pub(crate) fn relight_edits<C: VoxelWorldConfig>(
         }
         let mut record = settings.record.lock().unwrap();
         let mut masks: HashMap<IVec3, Option<Columns>> = HashMap::new();
+        // In a world with translucent materials, the light filters of the
+        // old entry of each position light holds no voxels for, kept where
+        // no edit there can have changed them: no edited voxel lies in a
+        // column holding a filter, and none is translucent now. Only the
+        // opaque voxels of such a position change, which its lookups tell
+        // column by column, so its entry stays exact.
+        let mut kept_filters: HashMap<IVec3, ColumnFilters> = HashMap::new();
         let mut flips = Vec::new();
         for (position, x, z) in &columns {
             let mask = masks.entry(*position).or_insert_with(|| {
                 if let Some(old) = old_blocked.get(position) {
                     return Some(*old);
                 }
-                sequence_before(*position)
-                    .and_then(|before| record.get(*position, before))
-                    .map(|recorded| recorded.opaque)
+                let recorded = sequence_before(*position)
+                    .and_then(|before| record.get(*position, before))?;
+                if !filters.is_empty() && !current.contains(position) {
+                    let filtered = recorded.filters.columns();
+                    let untouched = by_chunk[position].iter().all(|p| {
+                        let local = local(*p);
+                        let translucent = match voxel(*p) {
+                            WorldVoxel::Solid(material) => {
+                                filters.get(material).is_some()
+                            }
+                            _ => false,
+                        };
+                        filtered[local.x] >> local.z & 1 == 0 && !translucent
+                    });
+                    if untouched {
+                        kept_filters.insert(*position, recorded.filters);
+                    }
+                }
+                Some(recorded.opaque)
             });
             let placed = placed_columns[position][*x] >> *z & 1 == 1;
             // Whether the column holds an opaque voxel now, or `None` if
@@ -523,7 +549,9 @@ pub(crate) fn relight_edits<C: VoxelWorldConfig>(
                 ))
             } else if placed {
                 Some(true)
-            } else if mask.is_some() && filters.is_empty() {
+            } else if mask.is_some()
+                && (filters.is_empty() || kept_filters.contains_key(position))
+            {
                 Some(column_looked_up(
                     made(&mut lookups, configuration.as_ref()),
                     &reader,
@@ -553,7 +581,7 @@ pub(crate) fn relight_edits<C: VoxelWorldConfig>(
                 let open = record.keeps_cells().then(|| open_cells(inputs.solid()));
                 let opaque = inputs.opaque().columns_along_y();
                 record.insert(*position, &opaque, inputs.column_filters(), open, count);
-            } else if !filters.is_empty() {
+            } else if !filters.is_empty() && !kept_filters.contains_key(position) {
                 // The light filters of a position light holds no voxels for
                 // are known only by reading it whole. Its old entry reads as
                 // missing from now on, and a sky probe reads it again.
@@ -576,7 +604,8 @@ pub(crate) fn relight_edits<C: VoxelWorldConfig>(
                         })
                     })
                 });
-                record.insert(*position, mask, Default::default(), open, count);
+                let filters = kept_filters.remove(position).unwrap_or_default();
+                record.insert(*position, mask, filters, open, count);
             }
         }
         drop(record);
@@ -610,7 +639,7 @@ pub(crate) fn relight_edits<C: VoxelWorldConfig>(
                 &mut view,
                 probes,
                 &mut settings.record.lock().unwrap(),
-                (edits.as_ref(), configuration.as_ref()),
+                (edits.as_ref(), configuration.as_ref(), &chunk_map),
             );
             for (below, x, z) in below {
                 work.fill_touch(in_world(below));
@@ -904,13 +933,21 @@ fn filter_at(inputs: &LightInputs, local: UVec3Usize) -> Option<LightFilter> {
 /// the record doesn't hold leave columns provisional until sky probes read
 /// them. The cost grows with the chunks within the sky rule below the
 /// flipped columns.
+///
+/// A loaded chunk reads its padding row from its voxels in `chunk_map`, as a
+/// chunk does when it lands, so columns its own padding closes stay closed
+/// while the record lacks a position above.
 fn answer_below_again<C: VoxelWorldConfig>(
     flipped: impl Iterator<Item = (IVec3, usize, usize)>,
     rule: SkyRule,
     view: &mut View,
     probes: &mut SkyProbes<C>,
     record: &mut super::record::SkyRecord,
-    (edits, world): (&VoxelEdits<C, C::MaterialIndex>, &C),
+    (edits, world, chunk_map): (
+        &VoxelEdits<C, C::MaterialIndex>,
+        &C,
+        &ChunkMap<C, C::MaterialIndex>,
+    ),
 ) -> Vec<(IVec3, usize, usize)> {
     let mut columns: HashMap<IVec3, Vec<(usize, usize)>> = HashMap::new();
     for (position, x, z) in flipped {
@@ -927,12 +964,17 @@ fn answer_below_again<C: VoxelWorldConfig>(
         }
     }
     let mut changed = Vec::new();
+    let chunk_map = chunk_map.get_read_lock();
     for (below, flipped) in columns {
         let (entity, inputs) = match view.get(&below) {
             Some(chunk) => (chunk.entity, chunk.light.inputs.clone()),
             None => (ENTRY, view.air[&in_world(below)].inputs.clone()),
         };
-        let new = probes.answer_again(below, entity, [!0; CHUNK], record, edits, world);
+        let padding = match chunk_map.get(&ChunkKey::new(below, 0)) {
+            Some(data) if entity != ENTRY => padding_row(data, &probes.filters),
+            _ => [!0; CHUNK],
+        };
+        let new = probes.answer_again(below, entity, padding, record, edits, world);
         if new == inputs.columns {
             continue;
         }

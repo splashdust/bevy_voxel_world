@@ -613,3 +613,36 @@ fn a_probe_reads_voxel_edits_at_unloaded_positions() {
     assert_column(&mut app, IVec3::new(48, 0, 20), true);
     assert!(light_at(&mut app, UNDER_ROOF).is_some_and(|levels| !levels.direct_sky()));
 }
+
+#[test]
+fn swapping_one_opaque_voxel_for_another_at_an_unloaded_position_opens_no_column_in_a_world_with_translucent_materials(
+) {
+    let _holding = Hold::exclusive();
+    let mut app = settled(LampWorld {
+        translucent: super::filters::translucent(),
+        ..world(roof_with_hole)
+    });
+    assert_column(&mut app, UNDER_ROOF, false);
+    // Sky probes of the roof wait from now on, so only what the sky record
+    // knows answers the columns under the edit.
+    let hold = Hold::inside(ROOF);
+    app.world_mut().resource_mut::<LampWorld>().hold = Some(hold.clone());
+    let other_stone = 20;
+    set_voxel(
+        &mut app,
+        IVec3::new(40, 101, 16),
+        WorldVoxel::Solid(other_stone),
+    );
+    for frame in 0..20 {
+        app.update();
+        assert!(
+            light_at(&mut app, UNDER_ROOF).is_some_and(|levels| !levels.direct_sky()),
+            "direct sky under the roof in frame {frame}"
+        );
+    }
+    hold.release();
+    update_until(&mut app, "the world to settle", |app| {
+        settled_but(app, None)
+    });
+    assert_column(&mut app, UNDER_ROOF, false);
+}
