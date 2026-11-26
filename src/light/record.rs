@@ -532,6 +532,27 @@ impl SkyRecord {
         self.bytes = 0;
     }
 
+    /// Forgets every position that holds a light filter, and makes the masks
+    /// of work that read the record before stale, as after a change of the
+    /// light filters of the world.
+    ///
+    /// The positions holding no filter stay, since such a change leaves
+    /// their entries as they are. Its cost grows with the positions of the
+    /// record.
+    pub fn forget_filtered(&mut self) {
+        let filtered: Vec<IVec3> = self
+            .entries
+            .iter()
+            .filter(|(_, entry)| !matches!(entry.filters, ColumnFilters::None))
+            .map(|(position, _)| *position)
+            .collect();
+        for position in filtered {
+            self.remove(position);
+        }
+        self.compact();
+        self.generation += 1;
+    }
+
     /// Forgets every position, and makes the masks of work that read the
     /// record before stale, as after the world's lookups change.
     pub fn clear(&mut self) {
@@ -539,6 +560,16 @@ impl SkyRecord {
         self.order.clear();
         self.bytes = 0;
         self.generation += 1;
+    }
+
+    /// The positions whose entries hold a light filter.
+    #[cfg(test)]
+    pub fn positions_with_filters(&self) -> Vec<IVec3> {
+        self.entries
+            .iter()
+            .filter(|(_, entry)| !matches!(entry.filters, ColumnFilters::None))
+            .map(|(position, _)| *position)
+            .collect()
     }
 
     pub fn len(&self) -> usize {

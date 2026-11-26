@@ -277,6 +277,9 @@ pub(crate) struct LightTaskSettings<I> {
     /// The `generation` of the last change to the emissive list. A chunk's
     /// emissive voxels found before it are stale.
     pub emission_generation: u64,
+    /// The `generation` of the last change to the light filters of the
+    /// world. The light filters a chunk task found before it are stale.
+    pub filter_generation: u64,
     /// Counts the changes to the emissive list of the world that changed only
     /// light colours and left every level alone.
     pub color_generation: u64,
@@ -2081,6 +2084,7 @@ mod tests {
             generation: 0,
             sky_generation: 0,
             emission_generation: 0,
+            filter_generation: 0,
             color_generation: 0,
             recolored: Arc::from([]),
             fill: Some(fill),

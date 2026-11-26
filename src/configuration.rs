@@ -444,7 +444,9 @@ pub trait VoxelWorldConfig: Resource + Default + Clone {
     /// redoes only what it needs:
     ///
     /// - A change of light filter alone relights every chunk that holds a solid
-    ///   voxel, as a change of sky reach does.
+    ///   voxel, as a change of sky reach does. Sky light also forgets the light
+    ///   filters it remembers of chunk positions that aren't loaded, and reads
+    ///   those positions again as it needs them.
     /// - A change of how a material draws, such as cutout to blended, its inner
     ///   faces or its ambient occlusion, meshes the chunks again from the voxels
     ///   and light they already have.

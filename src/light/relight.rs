@@ -164,7 +164,7 @@ use super::view::{
     ENTRY,
 };
 use super::{LightSettings, SolvedLight, TaskLight};
-use crate::chunk::{ChunkKey, CHUNK_SIZE_U};
+use crate::chunk::{ChunkData, ChunkKey, CHUNK_SIZE_U};
 use crate::chunk_lifecycle::{ChunkState, ChunkStateOf};
 use crate::chunk_map::ChunkMap;
 use crate::configuration::VoxelWorldConfig;
@@ -342,6 +342,10 @@ pub(crate) struct LightWork<C: VoxelWorldConfig> {
     pub tracks_fill: bool,
     running: Vec<Running>,
     landing: VecDeque<Landing>,
+    /// The voxels each world chunk task in `landing` published, by entity,
+    /// for a landing to read its inputs again from if the light filters of
+    /// the world changed since its task started: see [`refilter_landing`].
+    published: HashMap<Entity, ChunkData<C::MaterialIndex>>,
     /// Relit light of chunks being re-meshed, held until their new mesh
     /// lands, by grid key.
     held: HashMap<GridKey, Landing>,
@@ -406,6 +410,7 @@ impl<C: VoxelWorldConfig> Default for LightWork<C> {
             fill_touched: Vec::new(),
             tracks_fill: false,
             running: Vec::new(),
+            published: HashMap::new(),
             landing: VecDeque::new(),
             held: HashMap::new(),
             kept_landing: Vec::new(),
@@ -461,15 +466,24 @@ impl<C: VoxelWorldConfig> LightWork<C> {
     /// Queues the light a chunk task solved for the chunk `entity` with
     /// `key`, to land with the chunk's voxels. It replaces any light a chunk
     /// task solved for the chunk that hasn't landed yet.
+    ///
+    /// A world chunk keeps `data`, the voxels its task published, until its
+    /// light lands. The chunk map makes those voxels readable only later in
+    /// the frame, and a change of the light filters before the light lands
+    /// reads the inputs of the chunk again from them.
     pub fn arrive(
         &mut self,
         key: GridKey,
         entity: Entity,
         solved: SolvedLight<C::MaterialIndex>,
+        data: &ChunkData<C::MaterialIndex>,
     ) {
         match solved {
             SolvedLight::Level0(solved) => {
                 self.meshed.insert(entity, solved.edit_frame);
+                if key.is_world() {
+                    self.published.insert(entity, data.clone());
+                }
                 self.arrive_level_0(key, entity, solved)
             }
             SolvedLight::Kept(kept) => {
@@ -1448,6 +1462,7 @@ impl<C: VoxelWorldConfig> LightWork<C> {
         hinted_air: impl Fn(IVec3) -> bool,
     ) -> Option<(GridKey, Left)> {
         self.landing.retain(|landing| landing.entity != entity);
+        self.published.remove(&entity);
         self.held.retain(|_, landing| landing.entity != entity);
         self.kept_landing.retain(|(_, held, _)| *held != entity);
         self.meshed.remove(&entity);
@@ -1957,6 +1972,11 @@ impl<C: VoxelWorldConfig> Relights<C> {
         let mut record = probes.is_some().then(|| settings.record.lock().unwrap());
         while let Some(mut landing) = work.landing.pop_front() {
             let (key, entity, source) = (landing.key, landing.entity, landing.source);
+            let published = if source == Source::ChunkTask {
+                work.published.remove(&entity)
+            } else {
+                None
+            };
             if work.is_stale_task(&landing, &settings.view) {
                 continue;
             }
@@ -1977,11 +1997,19 @@ impl<C: VoxelWorldConfig> Relights<C> {
             if alive {
                 // Only the world's chunks have sky probes and a sky record.
                 let world = world_position(&key);
+                let old_filters = source == Source::ChunkTask
+                    && world.is_some()
+                    && landing.solved.generation < settings.task.filter_generation;
+                if let (true, Some(data)) = (old_filters, &published) {
+                    refilter_landing(&mut landing.solved, data, &settings.task);
+                }
                 if source == Source::ChunkTask
-                    && landing.solved.generation < settings.task.sky_generation
+                    && (landing.solved.generation < settings.task.sky_generation
+                        || old_filters)
                 {
                     // The task worked out its direct sky under the old sky
-                    // rule, so it is worked out again under the new one.
+                    // rule or the old light filters, so it is worked out
+                    // again under the new ones.
                     let padding = chunk_map
                         .get_read_lock()
                         .get_in(&key)
@@ -2288,6 +2316,38 @@ enum Queue {
     Fill,
     /// Chunks a settings change marked.
     Settings,
+}
+
+/// Gives the light `solved` of a chunk task for a world chunk the inputs of its published voxels under `settings`, for a task that
+/// started before the light filters of the world changed.
+///
+/// The inputs are read again from `data`, the voxels the task published, at
+/// a cost that grows with the voxels of the chunk. Such tasks are only those
+/// running at the change, so the cost stays within the tasks the pool runs
+/// at once. The light itself stays as the task solved it. It was solved
+/// under older settings, so the chunk relights as it lands.
+fn refilter_landing<I: Copy + PartialEq>(
+    solved: &mut Solved,
+    data: &ChunkData<I>,
+    settings: &super::solver::LightTaskSettings<I>,
+) {
+    let light = &solved.light;
+    let (inputs, _) = super::inputs::LightInputs::of(
+        data,
+        &settings.emission,
+        &settings.filters,
+        light.inputs.columns.clone(),
+    );
+    // Light on other inputs than its seeds were found for.
+    solved.fill_seeds = None;
+    solved.light = Arc::new(ChunkLight {
+        inputs: Arc::new(inputs),
+        sky: light.sky.clone(),
+        voxel: light.voxel.clone(),
+        color: light.color.clone(),
+        borders: light.borders.clone(),
+        precision: light.precision,
+    });
 }
 
 /// Where relights find a chunk's voxels to look for its emissive voxels

@@ -30,12 +30,17 @@
 //! since that level is what a chunk stores. Where an edit touches no light,
 //! nothing relights:
 //!
-//! - A placed solid relights only if its voxel held light.
-//! - A dug solid relights only if a voxel beside it held light.
-//! - Placing, removing or swapping a translucent voxel relights if that
-//!   voxel or a voxel beside it held light, since light passes it late. So a
-//!   swap of stone for glass in a lit wall relights, where a swap of stone
-//!   for brick doesn't.
+//! - Placing an opaque voxel, or a translucent voxel in air, relights only if
+//!   that voxel held light.
+//! - Digging an opaque voxel, or swapping it for a translucent one, relights
+//!   only if a voxel beside it held light. So a swap of stone for glass in a
+//!   lit wall relights.
+//! - Removing a translucent voxel, or swapping it for a voxel of another
+//!   light filter, relights if that voxel or a voxel beside it held light.
+//!   Light passed it late or dimmed, so light on either side can change.
+//! - A swap between two materials that light passes alike relights nothing,
+//!   sky fill included: two opaque materials, such as stone and brick, or two
+//!   materials of one light filter, such as glass of two textures.
 //! - Placing or removing an emissive voxel always relights.
 //! - In a world with light colours, swapping one emissive material for
 //!   another always relights. The ripple goes on past the chunk because face
@@ -110,7 +115,7 @@ use bevy::platform::time::Instant;
 use bevy::prelude::*;
 
 use super::fill::{cell_bit, open_cells, CELL};
-use super::filter::FilterPlanes;
+use super::filter::{FilterPlanes, FilterTable};
 use super::hinted::air_inputs;
 use super::inputs::{is_opaque, uniform_emission, EmissiveVoxel, LightInputs};
 use super::probe::SkyProbes;
@@ -275,16 +280,39 @@ pub(crate) fn relight_edits<C: VoxelWorldConfig>(
             }
             continue;
         }
+        // What light held the chunk as before the commit, if the world view
+        // holds its inputs as of then.
+        let held = view
+            .get(position)
+            .filter(|chunk| Some(chunk.edits) == sequence_before(*position))
+            .map(|chunk| chunk.light.inputs.clone());
         for p in voxels {
+            let new = Passage::of(&voxel(*p), filters);
+            let old = held
+                .as_deref()
+                .map(|inputs| Passage::in_inputs(inputs, local(*p)));
+            // A voxel that light passes as before, and that emits no light
+            // before or after, changes no light at all, so it relights
+            // nothing, sky fill included.
+            if old == Some(new) && emitter_of(voxel(*p)).is_none() && !emits(&view, *p) {
+                continue;
+            }
             if quiet {
-                let translucent = match voxel(*p) {
-                    WorldVoxel::Solid(material) => filters.get(material).is_some(),
-                    _ => false,
-                } || was_translucent(&view, *p);
-                let touches = if translucent {
-                    translucent_touches_light(&view, *p)
-                } else {
-                    touches_light(&view, *p, voxel(*p).is_solid())
+                let touches = match (old, new) {
+                    (Some(Passage::Opaque), _) => beside_light(&view, *p),
+                    (Some(_), Passage::Opaque) | (Some(Passage::Open), _) => {
+                        holds_light(&view, *p)
+                    }
+                    (Some(Passage::Filtered(_)), _) => {
+                        translucent_touches_light(&view, *p)
+                    }
+                    (None, _)
+                        if matches!(new, Passage::Filtered(_))
+                            || was_translucent(&view, *p) =>
+                    {
+                        translucent_touches_light(&view, *p)
+                    }
+                    (None, _) => touches_light(&view, *p, voxel(*p).is_solid()),
                 };
                 if touches {
                     relight.insert(*position);
@@ -708,6 +736,50 @@ struct UVec3Usize {
     x: usize,
     y: usize,
     z: usize,
+}
+
+/// How light passes a voxel.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Passage {
+    /// Light passes it as air.
+    Open,
+    /// It blocks light.
+    Opaque,
+    /// Light passes it late, or dimmed, through this light filter.
+    Filtered(LightFilter),
+}
+
+impl Passage {
+    /// Returns how light passes `voxel` in a world of the light filters
+    /// `filters`.
+    fn of<I: Copy + PartialEq>(voxel: &WorldVoxel<I>, filters: &FilterTable<I>) -> Self {
+        match filters.filter_of(voxel) {
+            Some(filter) => Passage::Filtered(filter),
+            None if voxel.is_solid() => Passage::Opaque,
+            None => Passage::Open,
+        }
+    }
+
+    /// Returns how light passes the voxel at `local` of the chunk with
+    /// `inputs`.
+    fn in_inputs(inputs: &LightInputs, local: UVec3Usize) -> Self {
+        if inputs.opaque().holds(local.x, local.y, local.z) {
+            return Passage::Opaque;
+        }
+        match filter_at(inputs, local) {
+            Some(filter) => Passage::Filtered(filter),
+            None => Passage::Open,
+        }
+    }
+}
+
+/// Whether a voxel beside `p` holds light or emits it, so that opening the
+/// voxel at `p` could change light. Reads the light the world view holds.
+fn beside_light(view: &View, p: IVec3) -> bool {
+    STEPS.iter().any(|step| {
+        let beside = p + *step;
+        holds_light(view, beside) || emits(view, beside)
+    })
 }
 
 /// Whether making the voxel at `p` solid, or open, as `solid` says, could

@@ -84,12 +84,60 @@ impl<I: Copy + PartialEq> FilterTable<I> {
         }
     }
 
+    /// Returns what changed from this table to `new`.
+    pub fn change_to(&self, new: &Self) -> FilterChange {
+        let same_materials = self.filters.len() == new.filters.len()
+            && self
+                .filters
+                .iter()
+                .all(|(material, _)| new.get(*material).is_some());
+        if !same_materials {
+            FilterChange::Materials
+        } else if self
+            .filters
+            .iter()
+            .any(|(material, filter)| new.get(*material) != Some(*filter))
+        {
+            FilterChange::Filters
+        } else {
+            FilterChange::None
+        }
+    }
+
+    /// Returns the filter of this table that the filter `old` of the table
+    /// `old_table` becomes, for a change that keeps the translucent
+    /// materials. Returns `None` where materials of one filter in
+    /// `old_table` take different filters here, so only the voxels tell
+    /// which filter each voxel takes.
+    pub fn successor(&self, old_table: &Self, old: LightFilter) -> Option<LightFilter> {
+        let mut successors = old_table
+            .filters
+            .iter()
+            .filter(|(_, filter)| *filter == old)
+            .map(|(material, _)| self.get(*material));
+        let first = successors.next()??;
+        successors.all(|next| next == Some(first)).then_some(first)
+    }
+
     /// Returns whether `voxel` blocks light: whether it is solid and holds no
     /// light filter.
     #[inline]
     pub fn is_opaque(&self, voxel: &WorldVoxel<I>) -> bool {
         voxel.is_solid() && self.filter_of(voxel).is_none()
     }
+}
+
+/// What a change of the translucent materials of a world changes for light.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum FilterChange {
+    /// Every material keeps its light filter.
+    None,
+    /// The same materials are translucent, and some take another light
+    /// filter.
+    Filters,
+    /// A material became translucent or opaque, so the opaque voxels of
+    /// chunks change too.
+    Materials,
 }
 
 /// Returns how many rounds of a kind of light of `reach` a drop of `levels`
@@ -232,6 +280,24 @@ impl LightFilters {
         &self.solid
     }
 
+    /// Returns these filters with each filter replaced by the one `to`
+    /// gives for it, for a chunk whose opaque voxels are `opaque`. Returns
+    /// `None` where `to` gives no filter for one of them.
+    ///
+    /// Two filters that `to` makes one share their voxels from then on. Its
+    /// cost grows with the filters of the chunk, not with its voxels.
+    pub fn mapped(
+        &self,
+        to: impl Fn(LightFilter) -> Option<LightFilter>,
+        opaque: &Occupancy,
+    ) -> Option<Option<LightFilters>> {
+        let mut planes = FilterPlanes::default();
+        for (filter, voxels) in &self.filters {
+            planes.add_voxels(to(*filter)?, voxels);
+        }
+        Some(planes.finish(opaque))
+    }
+
     /// Returns whether any filter of the chunk has a colour.
     pub fn any_colored(&self) -> bool {
         self.filters.iter().any(|(filter, _)| filter.is_colored())
@@ -301,6 +367,20 @@ impl FilterPlanes {
             };
         }
         self.planes[self.last].1[x + y * CHUNK] |= 1 << z;
+    }
+
+    /// Makes the voxels `voxels`, which hold no filter, hold `filter`.
+    pub fn add_voxels(&mut self, filter: LightFilter, voxels: &Occupancy) {
+        let index = match self.planes.iter().position(|(held, _)| *held == filter) {
+            Some(index) => index,
+            None => {
+                self.planes.push((filter, Box::new([0; CHUNK * CHUNK])));
+                self.planes.len() - 1
+            }
+        };
+        for (column, plane) in self.planes[index].1.iter_mut().enumerate() {
+            *plane |= voxels.column(column % CHUNK, column / CHUNK);
+        }
     }
 
     /// Returns the light filters these planes hold, for a chunk whose

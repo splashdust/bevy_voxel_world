@@ -17,23 +17,25 @@ use crate::light::LightSettings;
 use crate::prelude::*;
 use crate::test::update_until;
 
-const LEAVES: u8 = 4;
+pub(super) const LEAVES: u8 = 4;
 /// Glass that drops no light.
-const GLASS: u8 = 5;
+pub(super) const GLASS: u8 = 5;
 /// Glass that drops light by 2 levels for each voxel crossed.
-const DIM_GLASS: u8 = 6;
+pub(super) const DIM_GLASS: u8 = 6;
 /// Glass coloured red that drops light by 1 level, which acts by its dim
 /// alone.
-const RED_GLASS: u8 = 7;
+pub(super) const RED_GLASS: u8 = 7;
 /// Water that drops light by 0.2 levels for each voxel crossed.
-const WATER: u8 = 8;
+pub(super) const WATER: u8 = 8;
+/// Glass of another texture that drops no light, as [`GLASS`] does.
+pub(super) const OTHER_GLASS: u8 = 9;
 
 /// The levels by which each translucent material of these scenes drops light
 /// for each voxel crossed.
-fn drop_of(material: u8) -> Option<f32> {
+pub(super) fn drop_of(material: u8) -> Option<f32> {
     match material {
         LEAVES => Some(1.0),
-        GLASS => Some(0.0),
+        GLASS | OTHER_GLASS => Some(0.0),
         DIM_GLASS => Some(2.0),
         RED_GLASS => Some(1.0),
         WATER => Some(0.2),
@@ -43,13 +45,14 @@ fn drop_of(material: u8) -> Option<f32> {
 
 /// The translucent materials of these scenes, declared as a world declares
 /// them.
-fn translucent() -> Vec<(u8, Translucency)> {
+pub(super) fn translucent() -> Vec<(u8, Translucency)> {
     vec![
         (
             LEAVES,
             Translucency::cutout().with_light_filter(LightFilter::dim(1.0)),
         ),
         (GLASS, Translucency::blended()),
+        (OTHER_GLASS, Translucency::cutout()),
         (
             DIM_GLASS,
             Translucency::blended().with_light_filter(LightFilter::dim(2.0)),
@@ -67,7 +70,7 @@ fn translucent() -> Vec<(u8, Translucency)> {
     ]
 }
 
-type SceneFn = fn(IVec3) -> WorldVoxel;
+pub(super) type SceneFn = fn(IVec3) -> WorldVoxel;
 
 /// Stone ground below y = 4, a stone overhang from y = 20 to 24 over part of
 /// it, a canopy of leaves from y = 28 to 31 on stone trunks, and a floating
@@ -94,7 +97,7 @@ fn canopy(p: IVec3) -> WorldVoxel {
 /// A hall of air inside stone up to y = 40, from x = 0 to 24, with a window
 /// in its wall at x = 24 to 26 onto open ground beyond: a pane of dimming
 /// glass behind a pane of clear glass.
-fn hall(p: IVec3) -> WorldVoxel {
+pub(super) fn hall(p: IVec3) -> WorldVoxel {
     let inside =
         (0..24).contains(&p.x) && (4..16).contains(&p.y) && (0..24).contains(&p.z);
     let window = (6..12).contains(&p.y) && (8..16).contains(&p.z);
@@ -117,7 +120,7 @@ fn hall(p: IVec3) -> WorldVoxel {
 /// Two stone boxes in air, each holding a lamp, with a wall facing +x of
 /// glass: clear glass for the box at z = 0 to 12, and dimming glass for the
 /// one at z = 18 to 30.
-fn lamps_behind_glass(p: IVec3) -> WorldVoxel {
+pub(super) fn lamps_behind_glass(p: IVec3) -> WorldVoxel {
     let in_box = |z0: i32| {
         (0..12).contains(&p.x) && (8..20).contains(&p.y) && (z0..z0 + 12).contains(&p.z)
     };
@@ -157,7 +160,7 @@ fn walled_hall(p: IVec3) -> WorldVoxel {
 }
 
 /// The top step of `precision`: 15 at 16 levels, 255 at 256.
-fn top_of(precision: LightPrecision) -> u32 {
+pub(super) fn top_of(precision: LightPrecision) -> u32 {
     match precision {
         LightPrecision::Steps16 => 15,
         LightPrecision::Steps256 => 255,
@@ -166,13 +169,17 @@ fn top_of(precision: LightPrecision) -> u32 {
 
 /// What a scene lights: sky light, or voxel light from its lamps.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-enum Kind {
+pub(super) enum Kind {
     Sky,
     Voxel,
 }
 
 /// The light config of a world lit by `kind` at `reach` and `precision`.
-fn light_of(kind: Kind, reach: u8, precision: LightPrecision) -> LightPropagation {
+pub(super) fn light_of(
+    kind: Kind,
+    reach: u8,
+    precision: LightPrecision,
+) -> LightPropagation {
     match kind {
         Kind::Sky => LightPropagation {
             precision,
@@ -189,7 +196,7 @@ fn light_of(kind: Kind, reach: u8, precision: LightPrecision) -> LightPropagatio
 /// The reference light of `scene` lit by `kind` at `reach` and `precision`,
 /// through the filters of [`drop_of`] if `filtered`, over the chunks around
 /// the origin, worked out once per case.
-fn reference(
+pub(super) fn reference(
     name: &'static str,
     scene: SceneFn,
     kind: Kind,
@@ -197,17 +204,33 @@ fn reference(
     precision: LightPrecision,
     filtered: bool,
 ) -> Arc<Reference> {
+    let drops = if filtered { drop_of } else { |_| None };
+    reference_with(name, scene, kind, reach, precision, drops)
+}
+
+/// [`reference`] through the filters of `drops`, the levels each
+/// translucent material drops for each voxel crossed. Cases are told apart
+/// by `name` and by whether `drops` gives glass a filter, so each other set
+/// of drops needs a name of its own.
+pub(super) fn reference_with(
+    name: &'static str,
+    scene: SceneFn,
+    kind: Kind,
+    reach: u8,
+    precision: LightPrecision,
+    drops: fn(u8) -> Option<f32>,
+) -> Arc<Reference> {
     type Key = (&'static str, Kind, u8, u32, bool);
     static REFERENCES: OnceLock<Mutex<HashMap<Key, Arc<Reference>>>> = OnceLock::new();
     let top = top_of(precision);
-    let key = (name, kind, reach, top, filtered);
+    let key = (name, kind, reach, top, drops(GLASS).is_some());
     let references = REFERENCES.get_or_init(Default::default);
     if let Some(reference) = references.lock().unwrap().get(&key) {
         return reference.clone();
     }
     let margin = IVec3::splat(reach as i32 + 1);
     let (min, max) = (IVec3::splat(-32) - margin, IVec3::splat(64) + margin);
-    let filter = |material| drop_of(material).filter(|_| filtered);
+    let filter = drops;
     let reference = Arc::new(match kind {
         Kind::Sky => Reference::sky_light_through(
             top,
@@ -235,7 +258,7 @@ fn reference(
 }
 
 /// The chunks around the origin whose whole 3×3×3 box is spawned in `app`.
-fn fully_loaded(app: &mut App) -> Vec<IVec3> {
+pub(super) fn fully_loaded(app: &mut App) -> Vec<IVec3> {
     let spawned = spawned(app);
     let loaded: Vec<IVec3> = around_origin()
         .into_iter()
@@ -253,7 +276,7 @@ fn fully_loaded(app: &mut App) -> Vec<IVec3> {
 }
 
 /// The level `levels` read for `kind`, in steps of `precision`.
-fn steps(levels: LightLevels, kind: Kind, precision: LightPrecision) -> u32 {
+pub(super) fn steps(levels: LightLevels, kind: Kind, precision: LightPrecision) -> u32 {
     let level = match kind {
         Kind::Sky => levels.sky,
         Kind::Voxel => levels.voxel,
@@ -263,7 +286,7 @@ fn steps(levels: LightLevels, kind: Kind, precision: LightPrecision) -> u32 {
 
 /// Fails unless every voxel of the fully loaded chunks around the origin in
 /// `app` holds the light of `reference`.
-fn assert_matches(
+pub(super) fn assert_matches(
     app: &mut App,
     reference: &Reference,
     kind: Kind,
@@ -570,7 +593,7 @@ fn light_at_reads_the_light_a_translucent_voxel_holds() {
 
 /// Every voxel where `from` and `to` differ, with the voxel of `to`, around
 /// the origin.
-fn edits_between(from: SceneFn, to: SceneFn) -> Vec<(IVec3, WorldVoxel)> {
+pub(super) fn edits_between(from: SceneFn, to: SceneFn) -> Vec<(IVec3, WorldVoxel)> {
     let mut edits = Vec::new();
     for z in -32..64 {
         for y in -32..64 {
@@ -696,7 +719,7 @@ fn deep_lake(p: IVec3) -> WorldVoxel {
 
 /// Stone ground below y = 4, under a layer of water filling the chunk
 /// positions at y = 3, from y = 96 to 128.
-fn water_layer(p: IVec3) -> WorldVoxel {
+pub(super) fn water_layer(p: IVec3) -> WorldVoxel {
     if p.y < 4 {
         WorldVoxel::Solid(STONE)
     } else if (96..128).contains(&p.y) {
@@ -708,7 +731,7 @@ fn water_layer(p: IVec3) -> WorldVoxel {
 
 /// Settles `scene` lit by sky light at `reach`, with the translucent
 /// materials of [`translucent`] declared.
-fn settled_sky(scene: SceneFn, reach: u8) -> App {
+pub(super) fn settled_sky(scene: SceneFn, reach: u8) -> App {
     settled(LampWorld {
         scene: Arc::new(scene),
         light: Some(light_of(Kind::Sky, reach, LightPrecision::Steps16)),

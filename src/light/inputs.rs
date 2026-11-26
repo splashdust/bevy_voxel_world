@@ -496,6 +496,43 @@ impl LightInputs {
         }
     }
 
+    /// These inputs with the light filters of `rescan` under the light
+    /// filters `filters`, keeping the occupancy, the emissive voxels and the
+    /// column answer. A change of light filters that keeps every material
+    /// translucent or opaque as it was changes none of those.
+    ///
+    /// Its cost grows with the voxels of the chunk. The chunk at `position`
+    /// must be a level-0 chunk with the default data shape.
+    pub fn refiltered<I: Copy + PartialEq>(
+        &self,
+        position: IVec3,
+        rescan: &Rescan<I>,
+        filters: &FilterTable<I>,
+    ) -> Self {
+        let (scanned, _) = Self::of(
+            &rescan.data,
+            &EmissionTable::<I>::new(&[]),
+            filters,
+            ColumnAnswer::none(),
+        );
+        let mut planes = FilterPlanes::of(scanned.filters.as_deref());
+        if let Some(edits) = &rescan.edits {
+            let min = position * CHUNK_SIZE_I;
+            for (at, voxel) in edits.iter() {
+                let local = (at - min).as_uvec3();
+                let (x, y, z) = (local.x as usize, local.y as usize, local.z as usize);
+                planes.set(x, y, z, filters.filter_of(&voxel));
+            }
+        }
+        Self {
+            occupancy: self.occupancy.clone(),
+            filters: planes.finish(&self.occupancy).map(Arc::new),
+            emissive: self.emissive.clone(),
+            columns: self.columns.clone(),
+            ring: self.ring,
+        }
+    }
+
     /// These inputs with the column answer `columns`.
     pub fn with_columns(&self, columns: ColumnAnswer) -> Self {
         Self {

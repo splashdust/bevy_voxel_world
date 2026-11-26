@@ -1381,7 +1381,7 @@ pub(crate) fn publish<C: VoxelWorldConfig>(
     // holds for its mesh lands with it.
     #[cfg(feature = "light_propagation")]
     if let (Some(work), Some(solved)) = (light_work, solved_light) {
-        work.arrive(key, entity, solved);
+        work.arrive(key, entity, solved, &chunk_data);
     }
     chunk_map_update_buffer.push((key, chunk_data, entity));
 }

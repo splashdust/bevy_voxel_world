@@ -564,7 +564,8 @@ pub(crate) fn build<C: VoxelWorldConfig>(app: &mut App, world: &C) {
     let routed = app.world().contains_resource::<route::LightRoute<C>>();
     let fill_cells = FillCells::default();
     let field = fill::driver::field_of(&config);
-    // Light keeps the light filters the world declares at plugin build.
+    // Light starts from the light filters the world declares at plugin
+    // build, and `follow_config` follows later changes.
     let filters = app
         .world()
         .resource::<crate::material_table::WorldMaterials<C>>()
@@ -689,9 +690,9 @@ fn edit_systems<C: VoxelWorldConfig>() -> ScheduleConfigs<ScheduleSystem> {
         .after(crate::sub_grid::SubGrids::<C>::plan_chunks)
 }
 
-/// Compares the light config and emissive list of world `C` with what it
-/// last applied, on frames where the config resource of the world changed,
-/// and does the least the difference needs.
+/// Compares the light config, the emissive list and the light filters of
+/// world `C` with what it last applied, on frames where the config resource
+/// of the world changed, and does the least the difference needs.
 ///
 /// What each change does:
 ///
@@ -704,6 +705,16 @@ fn edit_systems<C: VoxelWorldConfig>() -> ScheduleConfigs<ScheduleSystem> {
 ///   recolour relight instead, which relights only the chunks whose light box
 ///   holds a recoloured material: see [`recolor`]. Either change to the
 ///   emissive list solves again the coarse chunks holding a changed material.
+/// - A change of the light filters of the translucent materials runs the
+///   settings relight too. Before it, the world chunks of the world view take
+///   their new light filters (see [`refilter`]), the sky record forgets every
+///   position holding a light filter, and the column answers of the loaded
+///   chunks are worked out again. The forgotten positions refill as sky
+///   probes read them again. A first light filter with a colour, or the last
+///   one losing it, switches the world between white and coloured light.
+/// - Making a material translucent or opaque changes which voxels block
+///   light, which only the voxels tell. The chunks holding a solid voxel
+///   generate again, and light starts over as after `reset_light`.
 /// - A change of precision or slot capacity also replaces the light texture
 ///   of the world: see
 ///   [`LightRoute::replace_texture`](route::LightRoute::replace_texture).
@@ -731,6 +742,7 @@ pub(crate) fn follow_config<C: VoxelWorldConfig>(
     mut budget: ResMut<PoolBudget<C>>,
     chunk_map: Res<ChunkMap<C, C::MaterialIndex>>,
     edits: Res<VoxelEdits<C, C::MaterialIndex>>,
+    materials: Res<crate::material_table::WorldMaterials<C>>,
     #[cfg(feature = "sub_grids")] sub_grids: Option<Res<crate::sub_grid::SubGrids<C>>>,
     mut commands: Commands,
 ) {
@@ -771,7 +783,11 @@ pub(crate) fn follow_config<C: VoxelWorldConfig>(
     let precision_changed = config.precision != applied.precision;
     let texture_changed =
         precision_changed || config.slot_capacity != applied.slot_capacity;
+    let filters = filter::FilterTable::new(materials.table.light_filters());
+    let filter_change = settings.task.filters.change_to(&filters);
+    let filters_changed = filter_change != filter::FilterChange::None;
     let relights = texture_changed
+        || filters_changed
         || sky_changed
         || fill_changed && config.sky != Sky::Off
         || emission_changed
@@ -860,6 +876,11 @@ pub(crate) fn follow_config<C: VoxelWorldConfig>(
         } else {
             old.emission_generation
         },
+        filter_generation: if filters_changed {
+            generation
+        } else {
+            old.filter_generation
+        },
         color_generation: old.color_generation,
         recolored: if emission_changed {
             vec![0; settings.emissive_materials.len()].into()
@@ -869,16 +890,56 @@ pub(crate) fn follow_config<C: VoxelWorldConfig>(
         ..task_settings::<C>(
             &settings.config,
             &settings.emissive_materials,
-            old.filters.clone(),
+            if filters_changed {
+                filters
+            } else {
+                old.filters.clone()
+            },
             old.routed,
             field.as_ref().map(|_| settings.fill_cells.clone()),
         )
     });
 
     // A recolour that comes with a change that relights reaches the route
-    // here.
-    if let (true, Some(route)) = (emission_differs, route.as_mut()) {
+    // here, as does a first light filter with a colour, or the last one
+    // losing it.
+    let colored_changed =
+        old.emission.is_colored() != settings.task.emission.is_colored();
+    if let (true, Some(route)) = (emission_differs || colored_changed, route.as_mut()) {
         route.set_light_colors(light_colors(&settings.task.emission));
+    }
+
+    let mut sky_changed_at = HashSet::new();
+    match filter_change {
+        filter::FilterChange::None => {}
+        filter::FilterChange::Filters => {
+            refilter(settings, &old.filters, &chunk_map, &edits);
+            let mut record = settings.record.lock().unwrap();
+            record.forget_filtered();
+            if let Some(probes) = probes.as_mut() {
+                probes.filters = settings.task.filters.clone();
+                if !sky_changed {
+                    sky_changed_at.extend(probe::answer_loaded_again(
+                        probes,
+                        &settings.view,
+                        &mut record,
+                        &chunk_map,
+                        &edits,
+                        world.as_ref(),
+                    ));
+                }
+            }
+        }
+        // The chunks holding the material generate again, which works out
+        // their inputs, so light starts over as after `reset_light`.
+        filter::FilterChange::Materials => {
+            if let Some(probes) = probes.as_mut() {
+                probes.filters = settings.task.filters.clone();
+            }
+            settings
+                .reset
+                .store(true, std::sync::atomic::Ordering::Release);
+        }
     }
     if let (true, Some(route)) = (texture_changed, route.as_mut()) {
         route.replace_texture(config.precision, config.slot_capacity);
@@ -887,7 +948,6 @@ pub(crate) fn follow_config<C: VoxelWorldConfig>(
         }
     }
 
-    let mut sky_changed_at = HashSet::new();
     let mut new_probes: Option<SkyProbes<C>> = None;
     if sky_changed {
         settings.sky_rule = SkyRule::of(&settings.config.sky);
@@ -1023,6 +1083,68 @@ pub(crate) fn follow_config<C: VoxelWorldConfig>(
     }
 }
 
+/// Gives each world chunk of the world view the light filters of its voxels
+/// under the light filters of `settings`, for a change from the table `old`
+/// that keeps every material translucent or opaque as it was.
+///
+/// A chunk keeps its voxels by filter, not by material. So where every
+/// material of an old filter takes one new filter, the voxels of the old
+/// filter take the new one, at a cost that grows with the filters of the
+/// chunk. Where materials of one old filter take different filters, only the
+/// voxels tell them apart, and the chunk reads its published voxels and its
+/// edits again, at a cost that grows with its voxels. A chunk that holds no
+/// light filter keeps its inputs, so the cost grows with the chunks holding
+/// one.
+fn refilter<C: VoxelWorldConfig>(
+    settings: &LightSettings<C>,
+    old: &filter::FilterTable<C::MaterialIndex>,
+    chunk_map: &ChunkMap<C, C::MaterialIndex>,
+    edits: &VoxelEdits<C, C::MaterialIndex>,
+) {
+    let new = &settings.task.filters;
+    let chunk_map = chunk_map.get_read_lock();
+    let mut view = settings.view.write();
+    for (key, chunk) in view.chunks.iter_mut() {
+        let inputs = &chunk.light.inputs;
+        let Some(held) = inputs.filters.as_ref() else {
+            continue;
+        };
+        if !key.is_world() || chunk.is_entry() {
+            continue;
+        }
+        let mapped = held
+            .mapped(|filter| new.successor(old, filter), &inputs.occupancy)
+            .map(|filters| inputs::LightInputs {
+                filters: filters.map(Arc::new),
+                ..inputs.with_columns(inputs.columns.clone())
+            });
+        let refiltered = mapped.or_else(|| {
+            let data = chunk_map.get_in(key)?.clone();
+            let bucket = edits
+                .buckets_in(key.grid(), std::iter::once(key.position()))
+                .pop()
+                .flatten();
+            let rescan = inputs::Rescan {
+                data,
+                edits: bucket,
+            };
+            Some(inputs.refiltered(key.position(), &rescan, new))
+        });
+        let Some(refiltered) = refiltered else {
+            continue;
+        };
+        let light = &chunk.light;
+        chunk.light = Arc::new(solver::ChunkLight {
+            inputs: Arc::new(refiltered),
+            sky: light.sky.clone(),
+            voxel: light.voxel.clone(),
+            color: light.color.clone(),
+            borders: light.borders.clone(),
+            precision: light.precision,
+        });
+    }
+}
+
 /// Runs the recolour relight, for a change to the emissive list that changed
 /// the light colours of the material indices `changed` and nothing else.
 ///
@@ -1066,6 +1188,7 @@ fn recolor<C: VoxelWorldConfig>(
         generation: old.generation,
         sky_generation: old.sky_generation,
         emission_generation: old.emission_generation,
+        filter_generation: old.filter_generation,
         color_generation,
         recolored: recolored.into(),
         fill: old.fill.clone(),
@@ -1270,6 +1393,7 @@ fn task_settings<C: VoxelWorldConfig>(
         generation: 0,
         sky_generation: 0,
         emission_generation: 0,
+        filter_generation: 0,
         color_generation: 0,
         recolored: vec![0; emissive_materials.len()].into(),
         fill,
