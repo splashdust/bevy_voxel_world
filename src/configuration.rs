@@ -125,9 +125,16 @@ pub trait VoxelWorldConfig: Resource + Default + Clone {
     /// so it's a good idea to keep it small.
     type MaterialIndex: Copy + Hash + PartialEq + Eq + Default + Send + Sync;
 
-    /// This type is used to insert a custom component bundle in generated chunks during meshing.
-    /// It is part of the return type of the chunk_meshing_delegate function.
-    /// If you are not using this feature, you can set this to `()`.
+    /// A bundle of components that the meshing delegate gives a chunk as it
+    /// meshes it, from the return value of `chunk_meshing_delegate`. Set it
+    /// to `()` if you don't use it.
+    ///
+    /// The bundle goes on the chunk entity alone. The faces of translucent
+    /// materials draw from child entities of the chunk, which don't carry
+    /// it. A component that the drawing of those faces must see too, such as
+    /// `RenderLayers`, reaches the children when the bundle holds it as
+    /// `Propagate(RenderLayers::layer(1))` and the app adds
+    /// `HierarchyPropagatePlugin::<RenderLayers>`.
     type ChunkUserBundle: Bundle + Clone;
 
     /// Maximum distance in chunks to spawn chunks, depending on the [`ChunkSpawnStrategy`]
