@@ -639,7 +639,8 @@ pub(crate) fn relight_edits<C: VoxelWorldConfig>(
                 &mut view,
                 probes,
                 &mut settings.record.lock().unwrap(),
-                (edits.as_ref(), configuration.as_ref(), &chunk_map),
+                (edits.as_ref(), configuration.as_ref()),
+                &chunk_map,
             );
             for (below, x, z) in below {
                 work.fill_touch(in_world(below));
@@ -943,11 +944,8 @@ fn answer_below_again<C: VoxelWorldConfig>(
     view: &mut View,
     probes: &mut SkyProbes<C>,
     record: &mut super::record::SkyRecord,
-    (edits, world, chunk_map): (
-        &VoxelEdits<C, C::MaterialIndex>,
-        &C,
-        &ChunkMap<C, C::MaterialIndex>,
-    ),
+    (edits, world): (&VoxelEdits<C, C::MaterialIndex>, &C),
+    chunk_map: &ChunkMap<C, C::MaterialIndex>,
 ) -> Vec<(IVec3, usize, usize)> {
     let mut columns: HashMap<IVec3, Vec<(usize, usize)>> = HashMap::new();
     for (position, x, z) in flipped {
