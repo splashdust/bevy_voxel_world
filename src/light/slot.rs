@@ -532,10 +532,7 @@ pub(crate) fn own_colors_seen(
         return Seen::Nothing;
     };
     let seen = colors_seen(light, &touching);
-    match light.inputs.opaque() {
-        Occupancy::Mixed(opaque) => lamps_seen(light, opaque, seen, lamp_color),
-        _ => seen,
-    }
+    lamps_seen(light, seen, lamp_color)
 }
 
 /// Returns the packed light colours of the voxel light of every open voxel
@@ -551,26 +548,29 @@ pub(crate) fn open_colors_seen(
         return Seen::Nothing;
     };
     let seen = colors_seen(light, &open);
-    match light.inputs.opaque() {
-        Occupancy::Mixed(opaque) => lamps_seen(light, opaque, seen, lamp_color),
-        _ => seen,
-    }
+    lamps_seen(light, seen, lamp_color)
 }
 
 /// Returns `seen` joined with the packed light colour of each emissive voxel
-/// touching an open voxel, in the chunk lit by `light` whose opaque voxels
-/// are `opaque`.
+/// touching an open voxel, in the chunk lit by `light`.
+///
+/// In a chunk with no opaque voxel, every emissive voxel is translucent and
+/// open itself, so each one counts.
 fn lamps_seen(
     light: &ChunkLight,
-    opaque: &Plane,
     mut seen: Seen<u16>,
     lamp_color: impl Fn(u16) -> u16,
 ) -> Seen<u16> {
+    let opaque = match light.inputs.opaque() {
+        Occupancy::Mixed(opaque) => Some(opaque),
+        Occupancy::Open => None,
+        Occupancy::Full => return seen,
+    };
     for lamp in light.inputs.emissive.iter() {
         if seen == Seen::Mixed {
             break;
         }
-        if touches_open(opaque, lamp) {
+        if opaque.is_none_or(|opaque| touches_open(opaque, lamp)) {
             seen = seen.join(Seen::One(lamp_color(lamp.material())));
         }
     }
@@ -1319,8 +1319,9 @@ pub(crate) fn across(
 /// Returns the voxels that the faces of a chunk whose voxels are `own` read
 /// from the neighbour across `face`, whose voxels are `neighbour`.
 ///
-/// Those are the open border voxels of the neighbour that touch one of the
-/// solid voxels of the chunk. They come as columns along z like a [`Plane`],
+/// Those are the border voxels of the neighbour outside its opaque voxels,
+/// translucent voxels included, that touch one of the solid voxels of the
+/// chunk, as within a chunk. They come as columns along z like a [`Plane`],
 /// in the coordinates of the neighbour.
 pub(crate) fn across_voxels(
     own: &LightInputs,
@@ -1343,7 +1344,7 @@ pub(crate) fn across_voxels(
             let u = cells.trailing_zeros() as usize;
             cells &= cells - 1;
             let (x, y, z) = back.voxel(u, v);
-            if !neighbour.solid().holds(x, y, z) {
+            if !neighbour.opaque().holds(x, y, z) {
                 voxels[x + y * CHUNK] |= 1 << z;
             }
         }
@@ -1393,7 +1394,7 @@ fn across_levels(
     }
     let open = rows(|u, v| {
         let (x, y, z) = back.voxel(u, v);
-        !neighbour.inputs.solid().holds(x, y, z)
+        !neighbour.inputs.opaque().holds(x, y, z)
     });
     let near = spread(solid);
     let mut lamps = [0u32; CHUNK];
@@ -1945,5 +1946,93 @@ mod tests {
         assert_eq!(Seen::One(3).join(Seen::One(3)), Seen::One(3));
         assert_eq!(Seen::One(3).join(Seen::One(4)), Seen::Mixed);
         assert_eq!(Seen::<u8>::Mixed.join(Seen::Nothing), Seen::Mixed);
+    }
+
+    /// Returns the light inputs of a level-0 chunk whose padded cells, one
+    /// voxel each, hold what `cell` gives. `WATER` and `CORAL` are
+    /// translucent, and `CORAL` emits light at level 6.
+    fn inputs_of(cell: impl Fn(UVec3) -> crate::voxel::WorldVoxel<u8>) -> LightInputs {
+        use crate::chunk::{ChunkData, FillType, PADDED_CHUNK_SIZE};
+        let side = PADDED_CHUNK_SIZE;
+        let mut voxels = Vec::new();
+        for z in 0..side {
+            for y in 0..side {
+                for x in 0..side {
+                    voxels.push(cell(UVec3::new(x, y, z)));
+                }
+            }
+        }
+        let chunk = ChunkData {
+            voxels: Some(Arc::from(voxels)),
+            fill_type: FillType::Mixed,
+            ..ChunkData::new()
+        };
+        let filters = crate::light::filter::FilterTable::new(vec![
+            (WATER, crate::translucency::LightFilter::dim(0.2)),
+            (CORAL, crate::translucency::LightFilter::dim(0.2)),
+        ]);
+        let emission = crate::light::color::EmissionTable::white(&[(CORAL, 6)]);
+        LightInputs::of(&chunk, &emission, &filters, ColumnAnswer::none()).0
+    }
+
+    const STONE: u8 = 1;
+    const WATER: u8 = 2;
+    const CORAL: u8 = 3;
+
+    #[test]
+    fn faces_read_the_light_colour_of_an_emissive_translucent_voxel_in_a_chunk_with_no_opaque_voxel(
+    ) {
+        use crate::voxel::WorldVoxel;
+        // White light lights the chunk, and its only solid voxel is a coral
+        // glowing red.
+        let inputs = inputs_of(|cell| {
+            if cell == UVec3::splat(16) {
+                WorldVoxel::Solid(CORAL)
+            } else {
+                WorldVoxel::Air
+            }
+        });
+        assert_eq!(inputs.emissive.len(), 1);
+        let light = ChunkLight {
+            inputs: Arc::new(inputs),
+            ..light(Occupancy::Open, ChunkLevels::Uniform(0), 12)
+        };
+        let red = 0x1234;
+        assert_eq!(own_colors_seen(&light, |_| red), Seen::Mixed);
+        assert_eq!(open_colors_seen(&light, |_| red), Seen::Mixed);
+    }
+
+    #[test]
+    fn faces_on_a_chunk_border_read_the_light_of_a_translucent_voxel_across_it() {
+        use crate::voxel::WorldVoxel;
+        // A floor of stone along the top of the chunk, under water that
+        // fills the bottom of the chunk above it.
+        let own = inputs_of(|cell| match cell.y {
+            32 => WorldVoxel::Solid(STONE),
+            33 => WorldVoxel::Solid(WATER),
+            _ => WorldVoxel::Air,
+        });
+        let above = ChunkLight {
+            inputs: Arc::new(inputs_of(|cell| match cell.y {
+                0 => WorldVoxel::Solid(STONE),
+                1..=8 => WorldVoxel::Solid(WATER),
+                _ => WorldVoxel::Air,
+            })),
+            ..light(Occupancy::Open, ChunkLevels::Uniform(12), 0)
+        };
+        let seen = across(
+            &own,
+            Face::PosY,
+            &above,
+            LightPrecision::Steps16,
+            false,
+            false,
+        );
+        assert_eq!(seen.sky, Seen::One(12));
+        let voxels = across_voxels(&own, Face::PosY, &above.inputs);
+        assert_eq!(
+            voxels.iter().map(|column| column.count_ones()).sum::<u32>(),
+            32 * 32
+        );
     }
 }
