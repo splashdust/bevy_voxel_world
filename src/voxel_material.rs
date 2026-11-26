@@ -14,8 +14,9 @@ use bevy::{
     prelude::*,
     reflect::TypePath,
     render::render_resource::{
-        AsBindGroup, RenderPipelineDescriptor, SpecializedMeshPipelineError,
-        TextureViewDescriptor, TextureViewDimension, VertexFormat,
+        AsBindGroup, FragmentState, RenderPipelineDescriptor,
+        SpecializedMeshPipelineError, TextureViewDescriptor, TextureViewDimension,
+        VertexFormat,
     },
     shader::{Shader, ShaderDefVal, ShaderRef},
 };
@@ -269,9 +270,15 @@ impl MaterialExtension for StandardVoxelMaterial {
     ///
     /// The prepass of opaque, blended and multiplied faces keeps the shader of
     /// `StandardMaterial`, so a blended face that casts a shadow casts a full
-    /// one. Only a prepass that may discard has a fragment shader to replace.
-    /// The deferred prepass keeps the shader of `StandardMaterial` too, since
-    /// the default material draws forward.
+    /// one. The deferred prepass keeps the shader of `StandardMaterial` too,
+    /// since the default material draws forward.
+    ///
+    /// Cutout faces under alpha to coverage with MSAA reach the prepass with
+    /// `BLEND_ALPHA_TO_COVERAGE` instead of `MAY_DISCARD`. The prepass of Bevy
+    /// then never discards, and has no fragment stage at all where it writes
+    /// only depth. Those faces take the masking shader too, with a fragment
+    /// stage of its own where Bevy gives none, so a depth prepass shows what
+    /// lies behind their holes.
     fn specialize(
         _pipeline: &MaterialExtensionPipeline,
         descriptor: &mut RenderPipelineDescriptor,
@@ -286,12 +293,20 @@ impl MaterialExtension for StandardVoxelMaterial {
             descriptor.vertex.buffers = vec![layout.0.get_layout(&vertex_layout())?];
             return Ok(());
         }
+        let may_discard = key.mesh_key.intersects(
+            MeshPipelineKey::MAY_DISCARD | MeshPipelineKey::BLEND_ALPHA_TO_COVERAGE,
+        );
         let masks = key.bind_group_data.cutout
-            && key.mesh_key.contains(MeshPipelineKey::MAY_DISCARD)
+            && may_discard
             && !key.mesh_key.contains(MeshPipelineKey::DEFERRED_PREPASS);
-        let Some(fragment) = descriptor.fragment.as_mut().filter(|_| masks) else {
+        if !masks {
             return Ok(());
-        };
+        }
+        let shader_defs = descriptor.vertex.shader_defs.clone();
+        let fragment = descriptor.fragment.get_or_insert_with(|| FragmentState {
+            shader_defs,
+            ..default()
+        });
         fragment.shader = MASKED_PREPASS_SHADER_HANDLE;
         descriptor.vertex.shader = MASKED_PREPASS_SHADER_HANDLE;
         descriptor.vertex.buffers = vec![layout.0.get_layout(&masked_prepass_layout())?];
