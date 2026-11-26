@@ -96,6 +96,13 @@ required-features = ["light_propagation", "sub_grids"]
 test = true
 
 [[example]]
+name = "translucency"
+path = "examples/translucency/main.rs"
+# It runs with and without `light_propagation`. Its tests check its world
+# and its settings.
+test = true
+
+[[example]]
 name = "sub_grids"
 path = "examples/sub_grids.rs"
 required-features = ["sub_grids", "dislodged_fragments", "light_propagation"]

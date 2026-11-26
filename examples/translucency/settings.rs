@@ -1,0 +1,610 @@
+//! Every setting the panel offers: the values it tunes, what each does,
+//! where to see it, and how its control reads and writes the values.
+//!
+//! The settings of the Faces tab come in two scopes. The settings of a
+//! material apply to the material picked at the top of the tab, and the
+//! settings of the world apply to every translucent face.
+
+use bevy::prelude::*;
+use bevy_voxel_world::prelude::*;
+
+use crate::scene::{
+    Place, AMBER_GLASS, BLUE_GLASS, CLEAR_GLASS, GREEN_GLASS, LANTERN_ROOF, LEAVES,
+    PALE_GLASS, RED_GLASS, WATER,
+};
+
+/// The materials the panel tunes, each one or more materials of the world.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Glass {
+    Leaves,
+    Water,
+    Clear,
+    Stained,
+    Lantern,
+}
+
+impl Glass {
+    pub const ALL: [Glass; 5] = [
+        Glass::Leaves,
+        Glass::Water,
+        Glass::Clear,
+        Glass::Stained,
+        Glass::Lantern,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Glass::Leaves => "Leaves",
+            Glass::Water => "Water",
+            Glass::Clear => "Clear glass",
+            Glass::Stained => "Stained glass",
+            Glass::Lantern => "Lantern roof",
+        }
+    }
+
+    /// The materials of the world it stands for, each with its light filter.
+    ///
+    /// Each colour of stained glass takes the pale filter of its hue. The
+    /// tile sets how a pane looks, and the filter sets the light.
+    pub fn materials(self) -> Vec<(u8, LightFilter)> {
+        let tinted = |r, g, b| LightFilter::dim(0.0).with_color(Color::srgb(r, g, b));
+        match self {
+            Glass::Leaves => vec![(LEAVES, LightFilter::dim(1.0))],
+            Glass::Water => vec![(
+                WATER,
+                LightFilter::dim(0.2).with_color(Color::srgb(0.75, 0.88, 1.0)),
+            )],
+            Glass::Clear => vec![(CLEAR_GLASS, LightFilter::default())],
+            Glass::Stained => vec![
+                (RED_GLASS, tinted(1.0, 0.5, 0.5)),
+                (BLUE_GLASS, tinted(0.5, 0.5, 1.0)),
+                (GREEN_GLASS, tinted(0.5, 1.0, 0.5)),
+                (AMBER_GLASS, tinted(1.0, 0.75, 0.5)),
+                (PALE_GLASS, LightFilter::default()),
+            ],
+            Glass::Lantern => vec![(
+                LANTERN_ROOF,
+                LightFilter::dim(0.5).with_color(Color::srgb(1.0, 0.8, 0.5)),
+            )],
+        }
+    }
+
+    /// How it draws at first.
+    fn default_faces(self) -> MaterialFaces {
+        match self {
+            Glass::Leaves => MaterialFaces::of(Kind::Cutout, false),
+            Glass::Water | Glass::Clear => MaterialFaces::of(Kind::Blended, false),
+            Glass::Stained | Glass::Lantern => MaterialFaces::of(Kind::Blended, true),
+        }
+    }
+
+    /// Where its faces show best.
+    pub fn place(self) -> Place {
+        match self {
+            Glass::Leaves | Glass::Water => Place::Tree,
+            Glass::Clear => Place::RiverAisle,
+            Glass::Stained => Place::Nave,
+            Glass::Lantern => Place::Crossing,
+        }
+    }
+}
+
+/// How the faces of a material draw, as the panel shows it: opaque, or one
+/// of the kinds of [`Translucency`].
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Kind {
+    Opaque,
+    Cutout,
+    Blended,
+}
+
+/// How the faces of one of the [`Glass`] materials draw.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct MaterialFaces {
+    pub kind: Kind,
+    /// Whether a blended material draws multiplied.
+    pub multiplied: bool,
+    pub inner_faces: InnerFaces,
+    pub casts_ao: bool,
+    pub takes_ao: bool,
+}
+
+impl MaterialFaces {
+    /// The defaults of `kind`, as the constructors of [`Translucency`] give
+    /// them.
+    pub fn of(kind: Kind, multiplied: bool) -> Self {
+        let cutout = kind == Kind::Cutout;
+        Self {
+            kind,
+            multiplied: multiplied && kind == Kind::Blended,
+            inner_faces: if cutout {
+                InnerFaces::Shown
+            } else {
+                InnerFaces::Hidden
+            },
+            casts_ao: cutout,
+            takes_ao: true,
+        }
+    }
+
+    /// The translucency of the material, or `None` for an opaque one.
+    pub fn translucency(&self, filter: LightFilter) -> Option<Translucency> {
+        let translucency = match (self.kind, self.multiplied) {
+            (Kind::Opaque, _) => return None,
+            (Kind::Cutout, _) => Translucency::cutout(),
+            (Kind::Blended, false) => Translucency::blended(),
+            (Kind::Blended, true) => Translucency::multiplied(),
+        };
+        Some(
+            translucency
+                .with_light_filter(filter)
+                .with_inner_faces(self.inner_faces)
+                .with_casts_ao(self.casts_ao)
+                .with_takes_ao(self.takes_ao),
+        )
+    }
+}
+
+/// The settings of the Faces tab.
+#[derive(Clone, PartialEq, Debug)]
+pub struct Faces {
+    /// How each of [`Glass::ALL`] draws, in that order.
+    pub materials: [MaterialFaces; 5],
+    pub mips: Option<Mips>,
+    pub alpha_to_coverage: bool,
+    pub blended_order: BlendedOrder,
+}
+
+impl Default for Faces {
+    fn default() -> Self {
+        Self {
+            materials: Glass::ALL.map(Glass::default_faces),
+            mips: None,
+            alpha_to_coverage: false,
+            blended_order: BlendedOrder::Sorted,
+        }
+    }
+}
+
+impl Faces {
+    pub fn of(&self, glass: Glass) -> &MaterialFaces {
+        &self.materials[glass_index(glass)]
+    }
+
+    /// The translucent materials of the world.
+    pub fn translucent_materials(&self) -> Vec<(u8, Translucency)> {
+        Glass::ALL
+            .into_iter()
+            .flat_map(|glass| {
+                let faces = *self.of(glass);
+                glass
+                    .materials()
+                    .into_iter()
+                    .filter_map(move |(material, filter)| {
+                        faces
+                            .translucency(filter)
+                            .map(|translucency| (material, translucency))
+                    })
+            })
+            .collect()
+    }
+
+    pub fn translucent_look(&self) -> TranslucentLook {
+        TranslucentLook {
+            mips: self.mips,
+            alpha_to_coverage: self.alpha_to_coverage,
+            blended_order: self.blended_order,
+            ..default()
+        }
+    }
+}
+
+fn glass_index(glass: Glass) -> usize {
+    Glass::ALL.iter().position(|of| *of == glass).unwrap_or(0)
+}
+
+/// Every value the panel tunes. Each tab keeps its values in a field of its
+/// own.
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct Settings {
+    pub faces: Faces,
+}
+
+/// The tabs of the panel, each a group of settings about one thing.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum Tab {
+    #[default]
+    Faces,
+}
+
+impl Tab {
+    pub const ALL: [Tab; 1] = [Tab::Faces];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Tab::Faces => "Faces",
+        }
+    }
+
+    /// One line under the tabs saying what the settings of the tab are
+    /// about.
+    pub fn subtitle(self) -> &'static str {
+        match self {
+            Tab::Faces => "How translucent faces draw. Light doesn't change.",
+        }
+    }
+}
+
+/// What a change to a setting redoes, as the docs of each field say.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Applies {
+    /// Chunks mesh again from the voxels and light they have.
+    Remesh,
+    /// Chunks mesh again, or generate again when a material turns opaque or
+    /// translucent.
+    Kind,
+    /// The texture gets new mip levels.
+    NewTexture,
+    /// Cutout faces get a new material, with no remesh.
+    NextFrame,
+}
+
+impl Applies {
+    pub fn label(self) -> &'static str {
+        match self {
+            Applies::Remesh => "Remesh",
+            Applies::Kind => "Remesh or regenerate",
+            Applies::NewTexture => "New texture",
+            Applies::NextFrame => "Next frame",
+        }
+    }
+
+    pub fn colour(self) -> Color {
+        match self {
+            Applies::Remesh => Color::srgb(0.66, 0.45, 0.12),
+            Applies::Kind => Color::srgb(0.70, 0.27, 0.22),
+            Applies::NewTexture => Color::srgb(0.42, 0.36, 0.52),
+            Applies::NextFrame => Color::srgb(0.22, 0.55, 0.32),
+        }
+    }
+}
+
+/// What a setting reads and writes.
+#[derive(Clone, Copy)]
+pub enum Access {
+    /// A setting of the material picked in the panel.
+    Material {
+        get: fn(&MaterialFaces) -> usize,
+        set: fn(&mut MaterialFaces, usize),
+        /// Whether the setting means anything for the material as it is: the
+        /// inner faces of an opaque material don't.
+        shown: fn(&MaterialFaces) -> bool,
+    },
+    /// A setting of the world.
+    World {
+        get: fn(&Faces) -> usize,
+        set: fn(&mut Faces, usize),
+    },
+}
+
+/// One setting in the panel, picked from a few options.
+pub struct Setting {
+    /// The name in the panel.
+    pub label: &'static str,
+    /// The call or field it sets, as written in Rust.
+    pub rust: &'static str,
+    pub tab: Tab,
+    pub applies: Applies,
+    /// What it does, in a sentence or two.
+    pub about: &'static str,
+    /// Where in the world it shows best, for the material picked.
+    pub place: fn(Glass) -> Place,
+    /// Two or three options show as buttons side by side, and more as a
+    /// drop-down list.
+    pub options: &'static [&'static str],
+    pub access: Access,
+}
+
+impl Setting {
+    /// The index of the chosen option, for the material `glass`.
+    pub fn get(&self, settings: &Settings, glass: Glass) -> usize {
+        match self.access {
+            Access::Material { get, .. } => get(settings.faces.of(glass)),
+            Access::World { get, .. } => get(&settings.faces),
+        }
+    }
+
+    /// Chooses `option`, for the material `glass`.
+    pub fn set(&self, settings: &mut Settings, glass: Glass, option: usize) {
+        match self.access {
+            Access::Material { set, .. } => {
+                set(&mut settings.faces.materials[glass_index(glass)], option)
+            }
+            Access::World { set, .. } => set(&mut settings.faces, option),
+        }
+    }
+
+    /// Whether the setting differs from its default, for the material
+    /// `glass`.
+    pub fn changed(&self, settings: &Settings, glass: Glass) -> bool {
+        self.get(settings, glass) != self.get(&Settings::default(), glass)
+    }
+
+    /// Whether the setting means anything for the material `glass` as it is.
+    pub fn shown(&self, settings: &Settings, glass: Glass) -> bool {
+        match self.access {
+            Access::Material { shown, .. } => shown(settings.faces.of(glass)),
+            Access::World { .. } => true,
+        }
+    }
+
+    /// Where the setting shows best, for the material `glass`.
+    pub fn place_for(&self, glass: Glass) -> Place {
+        (self.place)(glass)
+    }
+
+    /// Whether it is a setting of the picked material.
+    pub fn of_material(&self) -> bool {
+        matches!(self.access, Access::Material { .. })
+    }
+}
+
+const ON_OFF: &[&str] = &["Off", "On"];
+
+fn not_opaque(faces: &MaterialFaces) -> bool {
+    faces.kind != Kind::Opaque
+}
+
+/// Every setting the panel offers, in the order it lists them.
+pub const SETTINGS: [Setting; 8] = [
+    Setting {
+        label: "Kind",
+        rust: "Translucency::cutout(), ::blended() or none",
+        tab: Tab::Faces,
+        applies: Applies::Kind,
+        about: "Opaque faces hide what is behind them. Cutout faces cover or leave \
+                holes, texel by texel, at alpha 0.5. Blended faces let what is \
+                behind show through by their alpha. Picking a kind resets the \
+                settings below to its defaults.",
+        place: Glass::place,
+        options: &["Opaque", "Cutout", "Blended"],
+        access: Access::Material {
+            get: |faces| faces.kind as usize,
+            set: |faces, option| {
+                let kind = [Kind::Opaque, Kind::Cutout, Kind::Blended][option];
+                if kind != faces.kind {
+                    *faces = MaterialFaces::of(kind, faces.multiplied);
+                }
+            },
+            shown: |_| true,
+        },
+    },
+    Setting {
+        label: "Multiplied",
+        rust: "Translucency::multiplied()",
+        tab: Tab::Faces,
+        applies: Applies::Remesh,
+        about: "A multiplied face is unlit and multiplies what is behind it by its \
+                colour, as stained glass does. By day the windows glow in their \
+                colours from inside and look dark from the square. Blended, they \
+                are lit as stone is, and glow from outside too.",
+        // Stained glass shows it from the square, where it looks dark by
+        // day; any other material shows it where it is.
+        place: |glass| match glass {
+            Glass::Stained => Place::WestFront,
+            glass => glass.place(),
+        },
+        options: ON_OFF,
+        access: Access::Material {
+            get: |faces| faces.multiplied as usize,
+            set: |faces, option| faces.multiplied = option == 1,
+            shown: |faces| faces.kind == Kind::Blended,
+        },
+    },
+    Setting {
+        label: "Inner faces",
+        rust: ".with_inner_faces(InnerFaces::Shown)",
+        tab: Tab::Faces,
+        applies: Applies::Remesh,
+        about: "The faces where two voxels of the material meet. Shown, the leaves \
+                inside a canopy show through the holes of the outer ones, and a \
+                wall of glass turns milky with a grid inside. Hidden, a canopy is \
+                a hollow shell.",
+        place: Glass::place,
+        options: &["Shown", "Hidden"],
+        access: Access::Material {
+            get: |faces| (faces.inner_faces == InnerFaces::Hidden) as usize,
+            set: |faces, option| {
+                faces.inner_faces = [InnerFaces::Shown, InnerFaces::Hidden][option]
+            },
+            shown: not_opaque,
+        },
+    },
+    Setting {
+        label: "Casts AO",
+        rust: ".with_casts_ao(true)",
+        tab: Tab::Faces,
+        applies: Applies::Remesh,
+        about: "Whether the voxels darken the corners of the faces around them, as \
+                opaque voxels do. Leaves casting it give a canopy depth. Water \
+                casting it darkens the bed under it.",
+        place: Glass::place,
+        options: ON_OFF,
+        access: Access::Material {
+            get: |faces| faces.casts_ao as usize,
+            set: |faces, option| faces.casts_ao = option == 1,
+            shown: not_opaque,
+        },
+    },
+    Setting {
+        label: "Takes AO",
+        rust: ".with_takes_ao(true)",
+        tab: Tab::Faces,
+        applies: Applies::Remesh,
+        about: "Whether the faces of the material darken where they meet other \
+                voxels. A stained pane holds it in its colour, so it darkens along \
+                its edges with the stone.",
+        place: Glass::place,
+        options: ON_OFF,
+        access: Access::Material {
+            get: |faces| faces.takes_ao as usize,
+            set: |faces, option| faces.takes_ao = option == 1,
+            shown: not_opaque,
+        },
+    },
+    Setting {
+        label: "Mips",
+        rust: "TranslucentLook::mips",
+        tab: Tab::Faces,
+        applies: Applies::NewTexture,
+        about: "Smaller copies of the texture for far faces. Without them far \
+                leaves shimmer as the camera moves. Box averages texels, so small \
+                holes fill in. Keep coverage keeps as many holes far off. Dark \
+                turns a far canopy into one dark mass.",
+        place: |_| Place::FromAfar,
+        options: &["Off", "Box", "Keep coverage", "Dark"],
+        access: Access::World {
+            get: |faces| match faces.mips {
+                None => 0,
+                Some(Mips::Box) => 1,
+                Some(Mips::KeepCoverage) => 2,
+                Some(Mips::Dark) => 3,
+            },
+            set: |faces, option| {
+                faces.mips = [
+                    None,
+                    Some(Mips::Box),
+                    Some(Mips::KeepCoverage),
+                    Some(Mips::Dark),
+                ][option]
+            },
+        },
+    },
+    Setting {
+        label: "Alpha to cov.",
+        rust: "TranslucentLook::alpha_to_coverage",
+        tab: Tab::Faces,
+        applies: Applies::NextFrame,
+        about: "Smooths the edges of the holes in cutout faces where the alpha of \
+                the texture lies between 0 and 1, through the MSAA of the camera. \
+                The leaves here are covered or open texel by texel, so it shows \
+                once mips blend them. Under OIT the camera has no MSAA, and cutout \
+                faces keep the cutoff.",
+        place: |_| Place::Tree,
+        options: ON_OFF,
+        access: Access::World {
+            get: |faces| faces.alpha_to_coverage as usize,
+            set: |faces, option| faces.alpha_to_coverage = option == 1,
+        },
+    },
+    Setting {
+        label: "Blended order",
+        rust: "TranslucentLook::blended_order",
+        tab: Tab::Faces,
+        applies: Applies::Remesh,
+        about: "Sorted draws the blended faces of each chunk back to front, right \
+                everywhere: the river and the tree show through the clear glass. \
+                Fixed draws each material on its own, wrong only where one sits \
+                inside another, which nothing here does. OIT orders each pixel on \
+                the GPU; the example gives the camera what it needs.",
+        place: |_| Place::RiverAisle,
+        options: &["Sorted", "Fixed", "OIT"],
+        access: Access::World {
+            get: |faces| match faces.blended_order {
+                BlendedOrder::Sorted => 0,
+                BlendedOrder::Fixed => 1,
+                BlendedOrder::OrderIndependent => 2,
+            },
+            set: |faces, option| {
+                faces.blended_order = [
+                    BlendedOrder::Sorted,
+                    BlendedOrder::Fixed,
+                    BlendedOrder::OrderIndependent,
+                ][option]
+            },
+        },
+    },
+];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_option_of_every_setting_reads_back_as_set() {
+        for setting in &SETTINGS {
+            for glass in Glass::ALL {
+                for option in 0..setting.options.len() {
+                    let mut settings = Settings::default();
+                    // Each setting of a material means something for a
+                    // blended one.
+                    settings.faces.materials[glass_index(glass)] =
+                        MaterialFaces::of(Kind::Blended, false);
+                    setting.set(&mut settings, glass, option);
+                    assert_eq!(
+                        setting.get(&settings, glass),
+                        option,
+                        "{} of {}",
+                        setting.label,
+                        glass.label()
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_defaults_declare_the_materials_of_the_world_as_drawn() {
+        let materials = Settings::default().faces.translucent_materials();
+        let of = |material| {
+            materials
+                .iter()
+                .find(|(of, _)| *of == material)
+                .map(|(_, translucency)| *translucency)
+        };
+        assert_eq!(
+            of(LEAVES),
+            Some(Translucency::cutout().with_light_filter(LightFilter::dim(1.0)))
+        );
+        assert_eq!(
+            of(WATER),
+            Some(Translucency::blended().with_light_filter(
+                LightFilter::dim(0.2).with_color(Color::srgb(0.75, 0.88, 1.0))
+            ))
+        );
+        assert_eq!(
+            of(LANTERN_ROOF),
+            Some(Translucency::multiplied().with_light_filter(
+                LightFilter::dim(0.5).with_color(Color::srgb(1.0, 0.8, 0.5))
+            ))
+        );
+        assert_eq!(
+            of(RED_GLASS),
+            Some(Translucency::multiplied().with_light_filter(
+                LightFilter::dim(0.0).with_color(Color::srgb(1.0, 0.5, 0.5))
+            ))
+        );
+        assert_eq!(of(CLEAR_GLASS), Some(Translucency::blended()));
+        assert_eq!(materials.len(), 9);
+    }
+
+    #[test]
+    fn an_opaque_material_is_left_out_of_the_declaration() {
+        let mut settings = Settings::default();
+        SETTINGS[0].set(&mut settings, Glass::Stained, 0);
+        let materials = settings.faces.translucent_materials();
+        assert!(materials.iter().all(|(material, _)| *material != RED_GLASS));
+        assert_eq!(materials.len(), 4);
+    }
+
+    #[test]
+    fn picking_a_kind_starts_from_its_defaults() {
+        let mut settings = Settings::default();
+        SETTINGS[0].set(&mut settings, Glass::Leaves, 2);
+        let (_, leaves) = settings.faces.translucent_materials()[0];
+        assert_eq!(
+            leaves,
+            Translucency::blended().with_light_filter(LightFilter::dim(1.0))
+        );
+    }
+}
