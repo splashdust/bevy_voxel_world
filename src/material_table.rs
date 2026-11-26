@@ -32,15 +32,18 @@
 
 use std::sync::Arc;
 
+use bevy::core_pipeline::oit::resolve::is_oit_supported;
 use bevy::platform::collections::HashMap;
 use bevy::prelude::*;
+use bevy::render::renderer::{RenderAdapter, RenderDevice};
 
 use crate::chunk_lifecycle::{ChunkRequests, TaskKind};
 use crate::configuration::VoxelWorldConfig;
 #[cfg(feature = "light_propagation")]
 use crate::light::config::Emission;
+use crate::meshing::FaceGroup;
 use crate::translucency::{
-    InnerFaces, LightFilter, Translucency, TranslucentKind, TranslucentLook,
+    BlendedOrder, InnerFaces, LightFilter, Translucency, TranslucentKind, TranslucentLook,
 };
 
 /// What the neighbours of a voxel see of it.
@@ -59,6 +62,9 @@ pub(crate) struct Drawn {
     pub inner_faces: InnerFaces,
     pub casts_ao: bool,
     pub takes_ao: bool,
+    /// The face group its faces go in. Under `BlendedOrder::Fixed` each
+    /// blended material has a group of its own.
+    pub group: FaceGroup,
 }
 
 /// What the table holds for one material. A material that the world
@@ -101,7 +107,7 @@ impl MaterialProperties {
             .is_some_and(|drawn| drawn.inner_faces == InnerFaces::Hidden)
     }
 
-    fn translucent(translucency: Translucency) -> Self {
+    fn translucent(translucency: Translucency, group: FaceGroup) -> Self {
         Self {
             seen: Seen::Through(translucency.light_filter),
             drawn: Some(Drawn {
@@ -109,6 +115,7 @@ impl MaterialProperties {
                 inner_faces: translucency.inner_faces,
                 casts_ao: translucency.casts_ao,
                 takes_ao: translucency.takes_ao,
+                group,
             }),
             #[cfg(feature = "light_propagation")]
             emission: None,
@@ -133,17 +140,34 @@ impl<I: Copy + Eq + std::hash::Hash> MaterialTable<I> {
     /// Returns the table of the declared lists, at `version`.
     ///
     /// A material listed twice in one list takes its first entry. A material
-    /// in both lists is translucent and emissive at once.
+    /// in both lists is translucent and emissive at once. Under `order`
+    /// [`BlendedOrder::Fixed`], each blended material that doesn't multiply
+    /// gets a face group of its own, numbered in the order of the list.
     fn new(
         translucent: Vec<(I, Translucency)>,
         #[cfg(feature = "light_propagation")] emissive: Vec<(I, Emission)>,
+        order: BlendedOrder,
         version: u32,
     ) -> Self {
         let mut materials: HashMap<I, MaterialProperties> = HashMap::default();
+        let mut blended_materials = 0;
         for (material, translucency) in translucent {
-            materials
-                .entry(material)
-                .or_insert(MaterialProperties::translucent(translucency));
+            if materials.contains_key(&material) {
+                continue;
+            }
+            let group = match translucency.kind {
+                TranslucentKind::Cutout => FaceGroup::CUTOUT,
+                TranslucentKind::Multiplied => FaceGroup::MULTIPLIED,
+                TranslucentKind::Blended if order == BlendedOrder::Fixed => {
+                    blended_materials += 1;
+                    FaceGroup::blended_material(blended_materials - 1)
+                }
+                TranslucentKind::Blended => FaceGroup::BLENDED,
+            };
+            materials.insert(
+                material,
+                MaterialProperties::translucent(translucency, group),
+            );
         }
         let any_translucent = !materials.is_empty();
         #[cfg(feature = "light_propagation")]
@@ -170,6 +194,7 @@ impl<I: Copy + Eq + std::hash::Hash> MaterialTable<I> {
             translucent,
             #[cfg(feature = "light_propagation")]
             Vec::new(),
+            BlendedOrder::Sorted,
             0,
         )
     }
@@ -183,6 +208,7 @@ impl<I: Copy + Eq + std::hash::Hash> MaterialTable<I> {
             config.translucent_materials(),
             #[cfg(feature = "light_propagation")]
             config.emissive_materials(),
+            config.translucent_look().blended_order,
             version,
         )
     }
@@ -307,6 +333,9 @@ impl<I: Copy + Eq + std::hash::Hash> MaterialLookup<'_, I> {
 pub(crate) struct WorldMaterials<C: VoxelWorldConfig> {
     pub table: Arc<MaterialTable<C::MaterialIndex>>,
     pub look: TranslucentLook,
+    /// Whether the render device can run order-independent transparency, or
+    /// `None` before [`find_oit_support`](Self::find_oit_support) has looked.
+    oit_runs: Option<bool>,
 }
 
 impl<C: VoxelWorldConfig> WorldMaterials<C> {
@@ -315,7 +344,58 @@ impl<C: VoxelWorldConfig> WorldMaterials<C> {
         Self {
             table: Arc::new(MaterialTable::of_config(config, 0)),
             look: config.translucent_look(),
+            oit_runs: None,
         }
+    }
+
+    /// Returns the order the blended faces of the world draw in.
+    ///
+    /// It is the order of the look, except that order-independent
+    /// transparency on a device that can't run it draws as
+    /// [`BlendedOrder::Sorted`]. Until the device is known, it also counts as
+    /// one that can't.
+    pub fn blended_order(&self) -> BlendedOrder {
+        match self.look.blended_order {
+            BlendedOrder::OrderIndependent if self.oit_runs != Some(true) => {
+                BlendedOrder::Sorted
+            }
+            order => order,
+        }
+    }
+
+    /// Returns whether the world asks for order-independent transparency on
+    /// a device known to lack it.
+    pub fn lacks_oit(&self) -> bool {
+        self.look.blended_order == BlendedOrder::OrderIndependent
+            && self.oit_runs == Some(false)
+    }
+
+    /// Notes whether the render device can run order-independent
+    /// transparency, by the check Bevy makes before it loads it. An app with
+    /// no render device, such as a headless one, can't.
+    ///
+    /// It runs before the first chunk task starts, so the first chunks
+    /// already sort or not as the device allows.
+    pub fn find_oit_support(
+        mut materials: ResMut<Self>,
+        adapter: Option<Res<RenderAdapter>>,
+        device: Option<Res<RenderDevice>>,
+    ) {
+        if materials.oit_runs.is_some() {
+            return;
+        }
+        let runs = match (adapter, device) {
+            (Some(adapter), Some(device)) => is_oit_supported(&adapter, &device, false),
+            _ => false,
+        };
+        materials.oit_runs = Some(runs);
+    }
+
+    /// Lets the world draw as if its device could run order-independent
+    /// transparency, as a headless test app has no device.
+    #[cfg(test)]
+    pub fn assume_oit_runs(&mut self) {
+        self.oit_runs = Some(true);
     }
 
     /// Reads the lists and the look of the config again, replaces the table

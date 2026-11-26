@@ -440,6 +440,10 @@ impl<M: Material> MaterialExtension for VoxelWorldBindings<M> {
         M::enable_shadows()
     }
 
+    fn enable_oit() -> bool {
+        M::enable_oit()
+    }
+
     fn specialize(
         _pipeline: &MaterialExtensionPipeline,
         descriptor: &mut RenderPipelineDescriptor,
@@ -1233,7 +1237,8 @@ mod tests {
         ));
     }
 
-    /// A material with no prepass and no shadows.
+    /// A material with no prepass, no shadows and no order-independent
+    /// transparency.
     #[derive(Asset, AsBindGroup, TypePath, Debug, Clone)]
     struct Flat {}
 
@@ -1245,14 +1250,20 @@ mod tests {
         fn enable_shadows() -> bool {
             false
         }
+
+        fn enable_oit() -> bool {
+            false
+        }
     }
 
     #[test]
-    fn the_wrap_passes_on_prepass_and_shadows_from_the_wrapped_material() {
+    fn the_wrap_passes_on_prepass_shadows_and_oit_from_the_wrapped_material() {
         assert!(!VoxelWorldMaterial::<Flat>::enable_prepass());
         assert!(!VoxelWorldMaterial::<Flat>::enable_shadows());
+        assert!(!VoxelWorldMaterial::<Flat>::enable_oit());
         assert!(VoxelWorldMaterial::<StandardMaterial>::enable_prepass());
         assert!(VoxelWorldMaterial::<StandardMaterial>::enable_shadows());
+        assert!(VoxelWorldMaterial::<StandardMaterial>::enable_oit());
     }
 
     #[test]

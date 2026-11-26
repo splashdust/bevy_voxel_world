@@ -89,19 +89,23 @@ pub struct CameraInfo<'w, 's, C: VoxelWorldConfig>(
 pub(crate) struct NeedsMaterial<C>(PhantomData<C>);
 
 /// The child entities of a chunk that draw its face groups of translucent
-/// faces, in the order of [`FaceGroup::OF_CHILDREN`].
+/// faces, each with its group, in the order of the groups.
 ///
-/// Only a chunk with translucent faces has it. Each child sits at the origin
-/// of the chunk and inherits its visibility, so it moves and hides with the
-/// chunk. The children despawn with the chunk.
-#[derive(Component, Clone, Copy, PartialEq, Debug)]
-pub(crate) struct GroupChildren([Option<Entity>; 3]);
+/// Only a chunk with translucent faces has it. A chunk has one child for
+/// each of its groups, so under `BlendedOrder::Fixed` one for each blended
+/// material it holds. Each child sits at the origin of the chunk and inherits
+/// its visibility, so it moves and hides with the chunk. The children despawn
+/// with the chunk.
+#[derive(Component, Clone, PartialEq, Debug)]
+pub(crate) struct GroupChildren(Vec<(FaceGroup, Entity)>);
 
 impl GroupChildren {
     /// Returns the child that draws the faces of `group`, if the chunk has
     /// faces in it.
     pub(crate) fn of(&self, group: FaceGroup) -> Option<Entity> {
-        group.child_index().and_then(|at| self.0[at])
+        self.0
+            .iter()
+            .find_map(|&(held, child)| (held == group).then_some(child))
     }
 }
 
@@ -109,8 +113,7 @@ impl GroupChildren {
 /// `look`: blended and multiplied faces cast none unless
 /// [`TranslucentLook::blended_shadows`] lets them.
 fn casts_no_shadow(group: FaceGroup, look: &TranslucentLook) -> bool {
-    !look.blended_shadows
-        && (group == FaceGroup::BLENDED || group == FaceGroup::MULTIPLIED)
+    !look.blended_shadows && (group.is_blended() || group == FaceGroup::MULTIPLIED)
 }
 
 /// What a child that casts no shadow carries.
@@ -365,7 +368,7 @@ where
         world_materials: Res<WorldMaterials<C>>,
     ) {
         for (entity, children) in &hidden {
-            for child in children.0.into_iter().flatten() {
+            for &(_, child) in &children.0 {
                 commands.entity(child).try_despawn();
             }
             commands.entity(entity).remove::<GroupChildren>();
@@ -385,21 +388,15 @@ where
             // The material of each group with faces. A variant of a material
             // added by hand waits until that material has loaded, and the
             // chunk tries again next frame.
-            let mut drawn = [None, None, None];
-            for (at, group) in FaceGroup::OF_CHILDREN.into_iter().enumerate() {
-                if let Some(mesh) = meshes.get(group) {
-                    let material =
-                        world_material.of_group(group, materials.as_deref_mut());
-                    drawn[at] = Some((mesh.clone(), material));
-                }
+            let mut drawn = Vec::new();
+            for (group, mesh) in meshes.translucent() {
+                let material = world_material.of_group(group, materials.as_deref_mut());
+                drawn.push((group, mesh.clone(), material));
             }
-            if drawn
-                .iter()
-                .flatten()
-                .any(|(_, material)| material.is_none())
-            {
+            if drawn.iter().any(|(_, _, material)| material.is_none()) {
                 continue;
             }
+            drawn.sort_by_key(|(group, _, _)| *group);
 
             // `Mesh3d` brings `Visibility`, but a chunk with no opaque faces
             // has no `Mesh3d`. Without `Visibility` the chunk would break the
@@ -407,36 +404,26 @@ where
             // the children spawn, since Bevy checks the parent of a child as
             // the child gets its own.
             commands.entity(entity).insert_if_new(Visibility::default());
-            let had = children.map_or([None; 3], |children| children.0);
-            let mut kept = had;
-            for (at, drawn) in drawn.into_iter().enumerate() {
-                let Some((mesh, Some(material))) = drawn else {
-                    if let Some(child) = kept[at].take() {
-                        commands.entity(child).try_despawn();
-                    }
-                    continue;
-                };
-                let drawn = (Mesh3d(mesh), MeshMaterial3d(material));
-                let child = match kept[at] {
-                    Some(child) => {
+            let had = children.map_or(&[][..], |children| &children.0[..]);
+            let mut kept = Vec::with_capacity(drawn.len());
+            for (group, mesh, material) in drawn {
+                let drawn = (Mesh3d(mesh), MeshMaterial3d(material.unwrap()));
+                let child = match had.iter().find(|(held, _)| *held == group) {
+                    Some(&(_, child)) => {
                         commands.entity(child).insert(drawn);
                         child
                     }
                     None => {
                         let mut child =
                             commands.spawn((drawn, Transform::IDENTITY, ChildOf(entity)));
-                        if casts_no_shadow(
-                            FaceGroup::OF_CHILDREN[at],
-                            &world_materials.look,
-                        ) {
+                        if casts_no_shadow(group, &world_materials.look) {
                             child.insert(no_shadow());
                         }
-                        let child = child.id();
-                        kept[at] = Some(child);
-                        child
+                        child.id()
                     }
                 };
-                let resorts = (FaceGroup::OF_CHILDREN[at] == FaceGroup::BLENDED)
+                kept.push((group, child));
+                let resorts = (group == FaceGroup::BLENDED)
                     .then(|| meshes.blended_triangles())
                     .flatten();
                 match resorts {
@@ -447,6 +434,11 @@ where
                     )),
                     None => commands.entity(child).remove::<Resorts<C>>(),
                 };
+            }
+            for (group, child) in had {
+                if !kept.iter().any(|(held, _)| held == group) {
+                    commands.entity(*child).try_despawn();
+                }
             }
 
             let mut chunk = commands.entity(entity);
@@ -460,10 +452,10 @@ where
                 .insert(*transform)
                 .remove::<NeedsMaterial<C>>();
             if kept != had {
-                if kept.iter().any(Option::is_some) {
-                    chunk.insert(GroupChildren(kept));
-                } else {
+                if kept.is_empty() {
                     chunk.remove::<GroupChildren>();
+                } else {
+                    chunk.insert(GroupChildren(kept));
                 }
             }
             (world_material.insert_chunk_components)(&mut chunk);
@@ -486,10 +478,7 @@ where
         shadowless: Query<(), With<PropagateOver<NotShadowCaster>>>,
     ) {
         for children in &chunks {
-            for (group, child) in FaceGroup::OF_CHILDREN.into_iter().zip(children.0) {
-                let Some(child) = child else {
-                    continue;
-                };
+            for &(group, child) in &children.0 {
                 let wanted = casts_no_shadow(group, &world_materials.look);
                 if wanted == shadowless.contains(child) {
                     continue;
@@ -525,7 +514,7 @@ where
         >,
     ) {
         for (tag, children) in &chunks {
-            for child in children.0.into_iter().flatten() {
+            for &(_, child) in &children.0 {
                 commands.entity(child).try_insert(MeshTag::new(tag.value));
             }
         }

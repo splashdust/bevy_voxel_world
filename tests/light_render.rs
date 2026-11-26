@@ -79,6 +79,9 @@
 //!   glass turns red, it reflects red. With `tinted_reflections` off it
 //!   reflects grey again, and red once the setting is back on. A second world
 //!   beside it, on the default material, draws in each of those steps.
+//! - On native, a tank of glass filled with water draws the same under
+//!   `BlendedOrder::OrderIndependent`, through Bevy's order-independent
+//!   transparency, as under `BlendedOrder::Sorted`.
 //!
 //! The lamp room's checks run with sky light off because the room spans a
 //! chunk boundary with more open columns than a chunk's walk can settle, so
@@ -88,9 +91,9 @@
 //! it also saves each picture there. `check-sky-off`, `check-sky-on`,
 //! `check-sky-openness`, `check-fill-paths`, `check-fill-openness`,
 //! `check-color`, `check-first-flip`, `check-multiplied`, `check-sky-color`,
-//! `check-reflections` and, with `sub_grids`, `check-sub-grid` each run one
-//! part of the checks. The
-//! sub-grid check runs with
+//! `check-reflections`, `check-oit` (on native) and, with `sub_grids`,
+//! `check-sub-grid` each run one part of the checks. The sub-grid check runs
+//! with
 //!
 //! ```text
 //! cargo test --release --features light_propagation,sub_grids --test light_render -- check-sub-grid
@@ -768,6 +771,9 @@ fn add_lights(commands: &mut Commands) {
 // After `report!`, which a module declared earlier can't use.
 #[path = "light_render/multiplied.rs"]
 mod multiplied;
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "light_render/oit.rs"]
+mod oit;
 #[path = "light_render/reflections.rs"]
 mod reflections;
 #[path = "light_render/sky_color.rs"]
@@ -790,6 +796,8 @@ fn main() {
         Some("check-multiplied") => multiplied::check_multiplied_part(),
         Some("check-sky-color") => sky_color::check_sky_color_part(),
         Some("check-reflections") => reflections::check_reflections_part(),
+        #[cfg(not(target_arch = "wasm32"))]
+        Some("check-oit") => oit::check_oit_part(),
         Some("check-sub-grid") => check_sub_grid_part(),
         Some("budget") => budget(),
         Some(other) => {
@@ -797,6 +805,7 @@ fn main() {
                 "unknown argument {other:?}: expected check, check-sky-off, check-sky-on, \
                  check-sky-openness, check-fill-paths, check-fill-openness, check-color, \
                  check-first-flip, check-multiplied, check-sky-color, check-reflections, \
+                 check-oit, \
                  check-sub-grid or budget"
             );
             std::process::exit(2);
@@ -1534,6 +1543,7 @@ fn check() {
         "multiplied",
         "sky-color",
         "reflections",
+        "oit",
     ];
     if cfg!(feature = "sub_grids") {
         parts.push("sub-grid");

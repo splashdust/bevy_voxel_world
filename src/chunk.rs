@@ -1106,6 +1106,17 @@ impl<C: VoxelWorldConfig + Send + Sync + 'static, I: Hash + Copy + Eq> ChunkTask
         }
     }
 
+    /// Orders by plane each blended mesh the task made of one material alone,
+    /// as under `BlendedOrder::Fixed`. Such meshes never sort again, so the
+    /// mesh cache shares them.
+    pub fn order_by_plane(&mut self) {
+        for (group, mesh) in self.meshes.iter_mut().flatten() {
+            if group.is_one_blended_material() {
+                blended_order::order_by_plane(mesh);
+            }
+        }
+    }
+
     /// Sorts the cached blended mesh of the voxels of the chunk for
     /// `camera`, in the frame of the mesh, when that mesh resorts.
     pub fn sort_cached(&mut self, mesh_map: &RwLock<WeakMeshMap>, camera: Vec3) {

@@ -1,7 +1,8 @@
 //! Blended order
 //!
-//! This module keeps the blended faces of each chunk drawing back to front,
-//! under `BlendedOrder::Sorted`. A blended face shows what drew before it
+//! This module orders the blended faces of each chunk in the order of the
+//! world, `BlendedOrder`, and mostly keeps them drawing back to front under
+//! the default `BlendedOrder::Sorted`. A blended face shows what drew before it
 //! through it, so a pane has to draw after every pane behind it. Bevy sorts
 //! blended entities by the centre of their bounds, never the triangles inside
 //! one mesh, so the order inside the blended mesh of a chunk comes from the
@@ -15,8 +16,8 @@
 //!   way, the one whose plane lies farther back draws first. Two faces that
 //!   face opposite ways and are both turned to the camera lie on opposite
 //!   sides of the camera along their normal, so they never cover each other.
-//!   Such a mesh never sorts
-//!   again, and the mesh cache shares it as it shares opaque meshes.
+//!   Such a mesh never sorts again, and the mesh cache shares it as it shares
+//!   opaque meshes.
 //! - Any other mesh keeps its [`BlendedTriangles`], and sorts by the squared
 //!   distance from the camera to the centre of each triangle. Sorting by
 //!   triangle rather than by face or quad works for the meshes of any mesher.
@@ -33,8 +34,25 @@
 //! triangles, so a chunk holding the same voxels skips meshing. Such a chunk
 //! copies the cached mesh at its first sort, and the copy goes with the
 //! child.
+//!
+//! # The other orders
+//!
+//! - Under `BlendedOrder::Fixed`, the material table gives each blended
+//!   material a face group of its own, so each draws from a child of its
+//!   own. The chunk task orders each such mesh with [`order_by_plane`], and
+//!   the mesh never sorts again. Bevy sorts the children by their centres,
+//!   which is wrong only where one material sits inside another.
+//! - Under `BlendedOrder::OrderIndependent`, every blended face of a chunk
+//!   draws from one child, in the order of the mesher. The fragment shaders
+//!   hand each fragment to `oit_draw`, and Bevy sorts the fragments of each
+//!   pixel. On a device that can't run it, the world sorts as under
+//!   `BlendedOrder::Sorted`: `WorldMaterials::blended_order` says which order
+//!   is in use.
+//!
+//! Neither order classifies or sorts blended meshes, so their meshes are
+//! shared through the mesh cache.
 
-use std::{marker::PhantomData, sync::Arc};
+use std::{cmp::Ordering, marker::PhantomData, sync::Arc};
 
 use bevy::{
     math::Affine3A,
@@ -43,11 +61,23 @@ use bevy::{
     tasks::{futures_lite::future, AsyncComputeTaskPool, Task},
 };
 
-use crate::{configuration::VoxelWorldConfig, voxel_world::VoxelWorldCamera};
+use bevy::core_pipeline::{
+    oit::OrderIndependentTransparencySettings, prepass::DepthPrepass,
+};
+
+use crate::{
+    configuration::VoxelWorldConfig, material_table::WorldMaterials,
+    translucency::BlendedOrder, voxel_world::VoxelWorldCamera,
+};
 
 /// How close the unit normals of two triangles must be, as a dot product
 /// from 1, to count as facing the same way.
 const SAME_WAY: f32 = 1e-4;
+
+/// The step to which [`order_by_plane`] rounds each component of a unit
+/// normal, so that triangles of one flat face, whose normals differ only by
+/// rounding, count as facing one way.
+const WAY_STEP: f32 = 1e-3;
 
 /// The triangles of a blended mesh that resorts, read once when the mesh is
 /// made so that each resort reads only these.
@@ -80,6 +110,70 @@ impl BlendedTriangles {
     }
 }
 
+/// The triangles of a mesh, with the centre and unit normal of each.
+struct MeshTriangles {
+    triangles: Vec<[u32; 3]>,
+    centres: Vec<Vec3>,
+    normals: Vec<Vec3>,
+}
+
+impl MeshTriangles {
+    /// Reads the triangles of `mesh`, or returns `None` for a mesh that isn't
+    /// a list of triangles with positions.
+    fn of(mesh: &Mesh) -> Option<Self> {
+        if mesh.primitive_topology() != PrimitiveTopology::TriangleList {
+            return None;
+        }
+        let Some(VertexAttributeValues::Float32x3(positions)) =
+            mesh.attribute(Mesh::ATTRIBUTE_POSITION)
+        else {
+            return None;
+        };
+        let corners: Vec<u32> = match mesh.indices() {
+            Some(indices) => indices.iter().map(|index| index as u32).collect(),
+            None => (0..positions.len() as u32).collect(),
+        };
+        let triangles: Vec<[u32; 3]> = corners.as_chunks::<3>().0.to_vec();
+        let points =
+            |triangle: &[u32; 3]| triangle.map(|at| Vec3::from(positions[at as usize]));
+        let centres = triangles
+            .iter()
+            .map(|triangle| points(triangle).iter().sum::<Vec3>() / 3.0)
+            .collect();
+        let normals = triangles
+            .iter()
+            .map(|triangle| {
+                let [a, b, c] = points(triangle);
+                (b - a).cross(c - a).normalize_or_zero()
+            })
+            .collect();
+        Some(Self {
+            triangles,
+            centres,
+            normals,
+        })
+    }
+
+    /// Returns the plane of each triangle: how far it lies along its normal.
+    fn planes(&self) -> impl Iterator<Item = f32> + '_ {
+        self.normals
+            .iter()
+            .zip(&self.centres)
+            .map(|(normal, centre)| normal.dot(*centre))
+    }
+
+    /// Writes the triangles to `mesh` in the order of ascending `key`.
+    fn write_sorted_by<K: PartialOrd>(&self, mesh: &mut Mesh, key: impl Fn(usize) -> K) {
+        let mut order: Vec<usize> = (0..self.triangles.len()).collect();
+        order.sort_by(|a, b| key(*a).partial_cmp(&key(*b)).unwrap_or(Ordering::Equal));
+        let indices = order
+            .into_iter()
+            .flat_map(|at| self.triangles[at])
+            .collect();
+        mesh.insert_indices(Indices::U32(indices));
+    }
+}
+
 /// Classifies the blended mesh `mesh`, and returns its triangles when the
 /// mesh resorts.
 ///
@@ -88,51 +182,43 @@ impl BlendedTriangles {
 /// order until it is sorted. A mesh that isn't a list of triangles with
 /// positions is left as it is.
 pub(crate) fn order_blended(mesh: &mut Mesh) -> Option<Arc<BlendedTriangles>> {
-    if mesh.primitive_topology() != PrimitiveTopology::TriangleList {
+    let triangles = MeshTriangles::of(mesh)?;
+    if faces_one_way_or_two_opposite(&triangles.normals) {
+        let planes: Vec<f32> = triangles.planes().collect();
+        triangles.write_sorted_by(mesh, |at| planes[at]);
         return None;
     }
-    let Some(VertexAttributeValues::Float32x3(positions)) =
-        mesh.attribute(Mesh::ATTRIBUTE_POSITION)
-    else {
-        return None;
-    };
-    let corners: Vec<u32> = match mesh.indices() {
-        Some(indices) => indices.iter().map(|index| index as u32).collect(),
-        None => (0..positions.len() as u32).collect(),
-    };
-    let triangles: Vec<[u32; 3]> = corners.as_chunks::<3>().0.to_vec();
-    let points =
-        |triangle: &[u32; 3]| triangle.map(|at| Vec3::from(positions[at as usize]));
-    let centres: Vec<Vec3> = triangles
-        .iter()
-        .map(|triangle| points(triangle).iter().sum::<Vec3>() / 3.0)
-        .collect();
-    let normals: Vec<Vec3> = triangles
-        .iter()
-        .map(|triangle| {
-            let [a, b, c] = points(triangle);
-            (b - a).cross(c - a).normalize_or_zero()
-        })
-        .collect();
+    Some(Arc::new(BlendedTriangles {
+        triangles: triangles.triangles,
+        centres: triangles.centres,
+    }))
+}
 
-    if faces_one_way_or_two_opposite(&normals) {
-        let mut order: Vec<(f32, usize)> = normals
-            .iter()
-            .zip(&centres)
-            .map(|(normal, centre)| normal.dot(*centre))
-            .enumerate()
-            .map(|(at, plane)| (plane, at))
-            .collect();
-        order.sort_by(|a, b| a.0.total_cmp(&b.0));
-        let indices = order
-            .into_iter()
-            .flat_map(|(_, at)| triangles[at])
-            .collect();
-        mesh.insert_indices(Indices::U32(indices));
-        return None;
-    }
-
-    Some(Arc::new(BlendedTriangles { triangles, centres }))
+/// Orders the blended mesh `mesh` of one material for `BlendedOrder::Fixed`:
+/// the triangles that face one way draw back to front by plane, one way
+/// after another.
+///
+/// Of two faces that face the same way and are both turned to the camera,
+/// the one whose plane lies farther back draws first, from every camera
+/// position. Faces of different ways keep one order whatever the camera, so
+/// they can draw in the wrong order where they cover each other. Panes of
+/// one material blend alike in either order, so that shows only where the
+/// faces differ in colour or alpha.
+///
+/// Normals count as one way when they round to the same multiple of
+/// [`WAY_STEP`] along each axis. A mesh that isn't a list of triangles with
+/// positions is left as it is.
+pub(crate) fn order_by_plane(mesh: &mut Mesh) {
+    let Some(triangles) = MeshTriangles::of(mesh) else {
+        return;
+    };
+    let ways: Vec<[i32; 3]> = triangles
+        .normals
+        .iter()
+        .map(|normal| (*normal / WAY_STEP).round().as_ivec3().to_array())
+        .collect();
+    let planes: Vec<f32> = triangles.planes().collect();
+    triangles.write_sorted_by(mesh, |at| (ways[at], planes[at]));
 }
 
 /// Whether every one of `normals` faces one way, or the way opposite it. A
@@ -366,9 +452,56 @@ pub(crate) fn resort_blended_faces<C: VoxelWorldConfig>(
     }
 }
 
+/// Warns once when world `C` asks for order-independent transparency that
+/// can't draw as it should:
+///
+/// - on a device that can't run it, where its blended faces sort instead;
+/// - with a camera that has both `OrderIndependentTransparencySettings` and a
+///   `DepthPrepass`. Bevy then tests blended fragments against the depth of
+///   the prepass, and the default material writes none, so blended faces
+///   show through opaque walls.
+///
+/// Finding such a camera costs a query a frame in a world that asks for it.
+pub(crate) fn warn_of_blended_order<C: VoxelWorldConfig>(
+    materials: Res<WorldMaterials<C>>,
+    prepass_cameras: Query<
+        (),
+        (
+            With<OrderIndependentTransparencySettings>,
+            With<DepthPrepass>,
+        ),
+    >,
+    mut warned: Local<(bool, bool)>,
+) {
+    let (of_device, of_prepass) = &mut *warned;
+    if materials.lacks_oit() && !*of_device {
+        *of_device = true;
+        warn!(
+            "The render device can't run order-independent transparency, so world \
+             {} draws its blended faces back to front, as under \
+             `BlendedOrder::Sorted`.",
+            std::any::type_name::<C>(),
+        );
+    }
+    if materials.blended_order() == BlendedOrder::OrderIndependent
+        && !*of_prepass
+        && !prepass_cameras.is_empty()
+    {
+        *of_prepass = true;
+        warn!(
+            "A camera with `OrderIndependentTransparencySettings` has a \
+             `DepthPrepass`, so the blended faces of world {} show through \
+             opaque voxels, since the default material writes no depth in the \
+             prepass. Remove the `DepthPrepass` from the camera.",
+            std::any::type_name::<C>(),
+        );
+    }
+}
+
 /// Marks `Mesh3d` changed on every blended child of the chunks of each
 /// sub-grid of world `C` whose pose changed this frame, while blended faces
-/// sort.
+/// sort: under `BlendedOrder::Sorted`, or order-independent transparency on a
+/// device that can't run it.
 ///
 /// Bevy sorts blended entities by the centre each had when it was last
 /// queued, and queues an entity again only when it becomes visible or its
@@ -396,7 +529,7 @@ pub(crate) fn requeue_moved_blended_faces<C: VoxelWorldConfig>(
     mut meshes: Query<&mut Mesh3d>,
 ) {
     use crate::{meshing::FaceGroup, translucency::BlendedOrder};
-    if world_materials.look.blended_order != BlendedOrder::Sorted {
+    if world_materials.blended_order() != BlendedOrder::Sorted {
         return;
     }
     for children in &moved {

@@ -36,6 +36,14 @@ impl GroupMeshes {
         self.1.as_ref()
     }
 
+    /// Returns each group other than the opaque one with its mesh.
+    pub fn translucent(&self) -> impl Iterator<Item = (FaceGroup, &Handle<Mesh>)> {
+        self.0
+            .iter()
+            .filter(|(group, _)| *group != FaceGroup::OPAQUE)
+            .map(|(group, mesh)| (*group, mesh))
+    }
+
     /// Returns the mesh of `group`, or `None` when the chunk has no faces in
     /// it.
     pub fn get(&self, group: FaceGroup) -> Option<&Handle<Mesh>> {

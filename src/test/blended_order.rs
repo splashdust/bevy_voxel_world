@@ -1,8 +1,12 @@
-//! Tests of the order in which the blended faces of a chunk draw, under the
-//! default `BlendedOrder::Sorted`. A test reads the index buffer of the mesh
-//! of the blended child of a chunk, as the renderer would draw it, and checks
-//! that its triangles go back to front for the camera. These tests run in
-//! builds with and without `light_propagation`.
+//! Tests of the order in which the blended faces of a chunk draw, under each
+//! `BlendedOrder`. A test reads the index buffer of the mesh of each blended
+//! child of a chunk, as the renderer would draw it, and checks that its
+//! triangles go back to front for the camera. These tests run in builds with
+//! and without `light_propagation`.
+//!
+//! A headless app has no render device, so it stands for a device that can't
+//! run order-independent transparency. A test of the order on a device that
+//! can run it says so to the world first.
 
 use std::collections::{HashMap, HashSet};
 
@@ -15,6 +19,7 @@ use crate::prelude::*;
 
 const STONE: u8 = 1;
 const GLASS: u8 = 2;
+const WATER: u8 = 3;
 
 /// Panes of glass and stone across every chunk: glass at y = 2 and 6, each on
 /// stone, so every blended face looks up, from one of two planes.
@@ -49,8 +54,19 @@ fn glass_boxes(position: IVec3) -> WorldVoxel {
     }
 }
 
-/// A world of the voxels `voxels` returns, with glass blended, seen from a
-/// camera at each of `cameras`.
+/// A tank of glass in every chunk, as in [`glass_boxes`], filled with water,
+/// so one blended material sits inside another.
+fn glass_tanks(position: IVec3) -> WorldVoxel {
+    let local = position.rem_euclid(IVec3::splat(32));
+    let inside = local.cmpgt(IVec3::splat(4)) & local.cmplt(IVec3::splat(12));
+    match glass_boxes(position) {
+        WorldVoxel::Air if inside.all() => WorldVoxel::Solid(WATER),
+        voxel => voxel,
+    }
+}
+
+/// A world of the voxels `voxels` returns, with glass and water blended,
+/// drawn in the order `order`, seen from a camera at each of `cameras`.
 ///
 /// A camera with no render target casts no spawning rays, so only the chunk
 /// of a camera and the chunks beside it spawn.
@@ -58,6 +74,7 @@ fn glass_boxes(position: IVec3) -> WorldVoxel {
 struct OrderWorld {
     voxels: fn(IVec3) -> WorldVoxel,
     cameras: Vec<Vec3>,
+    order: BlendedOrder,
 }
 
 impl Default for OrderWorld {
@@ -71,7 +88,12 @@ impl OrderWorld {
         Self {
             voxels,
             cameras: vec![camera],
+            order: BlendedOrder::Sorted,
         }
+    }
+
+    fn in_order(self, order: BlendedOrder) -> Self {
+        Self { order, ..self }
     }
 }
 
@@ -93,7 +115,17 @@ impl VoxelWorldConfig for OrderWorld {
     }
 
     fn translucent_materials(&self) -> Vec<(u8, Translucency)> {
-        vec![(GLASS, Translucency::blended())]
+        vec![
+            (GLASS, Translucency::blended()),
+            (WATER, Translucency::blended()),
+        ]
+    }
+
+    fn translucent_look(&self) -> TranslucentLook {
+        TranslucentLook {
+            blended_order: self.order,
+            ..default()
+        }
     }
 }
 
@@ -151,18 +183,43 @@ fn chunk_entity(app: &mut App, position: IVec3) -> Entity {
         .unwrap_or_else(|| panic!("no chunk at {position}"))
 }
 
-/// The child of `chunk` that draws its blended faces, which is its only
-/// child in these worlds.
-fn blended_child(app: &mut App, chunk: Entity) -> Option<Entity> {
-    let children: Vec<Entity> = app
-        .world_mut()
+/// The children of `chunk` that draw its blended faces, which are all its
+/// children in these worlds.
+fn blended_children(app: &mut App, chunk: Entity) -> Vec<Entity> {
+    app.world_mut()
         .query_filtered::<(Entity, &ChildOf), With<Mesh3d>>()
         .iter(app.world())
         .filter(|(_, child_of)| child_of.parent() == chunk)
         .map(|(entity, _)| entity)
-        .collect();
+        .collect()
+}
+
+/// The child of `chunk` that draws its blended faces, which is its only
+/// child in these worlds.
+fn blended_child(app: &mut App, chunk: Entity) -> Option<Entity> {
+    let children = blended_children(app, chunk);
     assert!(children.len() <= 1, "a chunk has more than one child");
     children.first().copied()
+}
+
+/// The mesh handles of the blended children of the chunk at `position`,
+/// ordered by their asset ids.
+fn blended_handles(app: &mut App, position: IVec3) -> Vec<Handle<Mesh>> {
+    let chunk = chunk_entity(app, position);
+    let mut handles: Vec<Handle<Mesh>> = blended_children(app, chunk)
+        .into_iter()
+        .map(|child| app.world().get::<Mesh3d>(child).unwrap().0.clone())
+        .collect();
+    handles.sort_by_key(Handle::id);
+    handles
+}
+
+/// Tells world `app` that its render device can run order-independent
+/// transparency, before its first update.
+fn on_a_device_that_runs_oit(app: &mut App) {
+    app.world_mut()
+        .resource_mut::<crate::material_table::WorldMaterials<OrderWorld>>()
+        .assume_oit_runs();
 }
 
 /// The mesh handle of the blended child of the chunk at `position`.
@@ -280,6 +337,7 @@ fn blended_faces_that_face_two_opposite_ways_draw_back_to_front_from_anywhere_an
 
 #[test]
 fn a_chunk_resorts_when_the_camera_moves_to_another_voxel_and_not_within_one() {
+    crate::test::warnings::warnings();
     let first = Vec3::new(10.5, 8.5, 8.5);
     let mut app = settled(OrderWorld::of(glass_boxes, first));
     let order = blended_triangles(&mut app, IVec3::ZERO);
@@ -358,6 +416,7 @@ fn with_two_cameras_a_chunk_sorts_for_the_nearer() {
     let mut app = settled(OrderWorld {
         voxels: glass_boxes,
         cameras: vec![near, far],
+        order: BlendedOrder::Sorted,
     });
 
     let order = blended_triangles(&mut app, IVec3::ZERO);
@@ -428,4 +487,153 @@ fn in_the_wasm_mode_at_most_one_resort_starts_a_frame_nearest_chunk_first() {
             camera
         ));
     }
+}
+
+/// The cameras the tests of fixed and order-independent orders look from,
+/// around the tank of the chunk at the origin, and inside its glass.
+const AROUND_THE_TANK: [Vec3; 4] = [
+    Vec3::new(8.5, 8.5, 2.5),
+    Vec3::new(2.5, 8.5, 9.5),
+    Vec3::new(13.5, 2.5, 6.5),
+    Vec3::new(7.5, 20.0, 14.5),
+];
+
+#[test]
+fn under_the_fixed_order_each_blended_material_draws_by_plane_as_a_child_of_its_own_and_never_resorts(
+) {
+    let mut app = settled(
+        OrderWorld::of(glass_tanks, AROUND_THE_TANK[0]).in_order(BlendedOrder::Fixed),
+    );
+    let handles = blended_handles(&mut app, IVec3::ZERO);
+    assert_eq!(handles.len(), 2, "glass and water draw as one child each");
+    let orders: Vec<_> = handles
+        .iter()
+        .map(|handle| triangles(&app, handle, IVec3::ZERO))
+        .collect();
+    // Every chunk holds the same tank, and shares its meshes.
+    assert_eq!(blended_handles(&mut app, IVec3::X), handles);
+
+    for camera in AROUND_THE_TANK {
+        move_cameras::<OrderWorld>(&mut app, Transform::from_translation(camera));
+        for _ in 0..10 {
+            app.update();
+        }
+        assert_eq!(blended_handles(&mut app, IVec3::ZERO), handles);
+        for (handle, order) in handles.iter().zip(&orders) {
+            assert_eq!(&triangles(&app, handle, IVec3::ZERO), order, "it resorted");
+            assert_planes_back_to_front(order, camera);
+        }
+    }
+}
+
+#[test]
+fn under_order_independent_transparency_a_chunk_draws_every_blended_face_in_one_child_and_never_sorts(
+) {
+    let mut app = app_of(
+        OrderWorld::of(glass_tanks, AROUND_THE_TANK[0])
+            .in_order(BlendedOrder::OrderIndependent),
+    );
+    on_a_device_that_runs_oit(&mut app);
+    settle(&mut app);
+    let handles = blended_handles(&mut app, IVec3::ZERO);
+    assert_eq!(handles.len(), 1, "glass and water draw as one child");
+    let order = triangles(&app, &handles[0], IVec3::ZERO);
+    // A mesh that sorts for a camera is never shared, and this one is.
+    assert_eq!(blended_handles(&mut app, IVec3::X), handles);
+
+    for camera in AROUND_THE_TANK {
+        move_cameras::<OrderWorld>(&mut app, Transform::from_translation(camera));
+        for _ in 0..10 {
+            app.update();
+        }
+        assert_eq!(blended_handles(&mut app, IVec3::ZERO), handles);
+        assert_eq!(
+            triangles(&app, &handles[0], IVec3::ZERO),
+            order,
+            "it sorted"
+        );
+    }
+}
+
+#[test]
+fn order_independent_transparency_on_a_device_that_cant_run_it_draws_sorted_and_warns_once(
+) {
+    crate::test::warnings::warnings();
+    let first = Vec3::new(10.5, 8.5, 8.5);
+    let mut app = settled(
+        OrderWorld::of(glass_boxes, first).in_order(BlendedOrder::OrderIndependent),
+    );
+    let order = blended_triangles(&mut app, IVec3::ZERO);
+    assert!(back_to_front(&order, first));
+
+    let other_voxel = Vec3::new(5.5, 8.5, 8.5);
+    move_cameras::<OrderWorld>(&mut app, Transform::from_translation(other_voxel));
+    update_until(&mut app, "the chunk to resort", |app| {
+        blended_triangles(app, IVec3::ZERO) != order
+    });
+    assert!(back_to_front(
+        &blended_triangles(&mut app, IVec3::ZERO),
+        other_voxel
+    ));
+    assert_eq!(
+        crate::test::warnings::warned(
+            "can't run order-independent transparency, so world \
+             bevy_voxel_world::test::blended_order::OrderWorld"
+        ),
+        1
+    );
+}
+
+#[test]
+fn an_order_independent_camera_with_a_depth_prepass_warns_once() {
+    use bevy::core_pipeline::{
+        oit::OrderIndependentTransparencySettings, prepass::DepthPrepass,
+    };
+    crate::test::warnings::warnings();
+    let mut app = app_of(
+        OrderWorld::of(glass_boxes, AROUND_THE_TANK[0])
+            .in_order(BlendedOrder::OrderIndependent),
+    );
+    on_a_device_that_runs_oit(&mut app);
+    app.world_mut().spawn((
+        OrderIndependentTransparencySettings::default(),
+        DepthPrepass,
+    ));
+    settle(&mut app);
+    app.world_mut().spawn((
+        OrderIndependentTransparencySettings::default(),
+        DepthPrepass,
+    ));
+    for _ in 0..5 {
+        app.update();
+    }
+    assert_eq!(
+        crate::test::warnings::warned(
+            "has a `DepthPrepass`, so the blended faces of world \
+             bevy_voxel_world::test::blended_order::OrderWorld"
+        ),
+        1
+    );
+}
+
+#[test]
+fn a_change_of_blended_order_lands_the_children_of_the_new_order() {
+    let camera = Vec3::new(2.5, 8.5, 9.5);
+    let mut app = settled(OrderWorld::of(glass_tanks, camera));
+    assert_eq!(blended_handles(&mut app, IVec3::ZERO).len(), 1);
+
+    app.world_mut().resource_mut::<OrderWorld>().order = BlendedOrder::Fixed;
+    update_until(&mut app, "glass and water to draw apart", |app| {
+        blended_handles(app, IVec3::ZERO).len() == 2
+    });
+
+    app.world_mut().resource_mut::<OrderWorld>().order = BlendedOrder::Sorted;
+    update_until(&mut app, "glass and water to draw together", |app| {
+        blended_handles(app, IVec3::ZERO).len() == 1
+    });
+    settle(&mut app);
+    assert!(back_to_front(
+        &blended_triangles(&mut app, IVec3::ZERO),
+        camera
+    ));
 }

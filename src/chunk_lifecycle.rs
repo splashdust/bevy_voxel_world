@@ -1007,7 +1007,7 @@ impl<C: VoxelWorldConfig> ChunkLifecycle<C> {
             Some(parent.mul_transform(*transform).affine().inverse())
         };
         let sorts_blended = !materials.table.all_opaque()
-            && materials.look.blended_order == BlendedOrder::Sorted;
+            && materials.blended_order() == BlendedOrder::Sorted;
         let mut pending = Pending::<C> {
             starter: TaskStarter {
                 blended_cameras: sorts_blended.then(|| BlendedCameras {
@@ -1785,6 +1785,7 @@ impl<C: VoxelWorldConfig> TaskStarter<'_, C> {
                     texture_index_mapper,
                     meshing_materials,
                 );
+                chunk_task.order_by_plane();
                 if let Some(camera) = blended_camera {
                     chunk_task.order_blended(camera);
                 }

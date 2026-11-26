@@ -383,6 +383,21 @@ fn a_moving_sub_grid_marks_nothing_under_the_fixed_order() {
     }
 }
 
+#[test]
+fn a_moving_sub_grid_marks_its_blended_children_under_oit_on_a_device_that_cant_run_it() {
+    // A headless app has no render device, so blended faces sort.
+    let (mut app, sub_grid) = moving_windscreen(HullWorld {
+        look: TranslucentLook {
+            blended_order: BlendedOrder::OrderIndependent,
+            ..default()
+        },
+        ..default()
+    });
+    let glass = child_of_mode(&mut app, sub_grid, AlphaMode::Blend);
+    let pose = Transform::from_xyz(2.3, 4.0, 2.0);
+    assert!(frame_at(&mut app, sub_grid, pose).contains(&glass));
+}
+
 /// A hollow box of glass from (0, 0, 0) to (8, 8, 8), whose blended faces
 /// look in all six directions, so its mesh sorts for the camera.
 fn glass_box() -> Vec<(IVec3, u8)> {

@@ -545,6 +545,10 @@ pub enum BlendedOrder {
     /// through opaque walls, and the world logs a warning once. The cost grows
     /// with the blended faces covering each pixel, and with the size of the
     /// screen.
+    ///
+    /// A custom material with a fragment shader of its own hands its blended
+    /// colours to `oit_draw`, as the [`rendering`](crate::rendering) module
+    /// describes.
     OrderIndependent,
 }
 

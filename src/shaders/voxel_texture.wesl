@@ -3,8 +3,12 @@ import bevy_pbr::render::{
     pbr_fragment::pbr_input_from_standard_material,
     pbr_functions::alpha_discard,
     mesh_functions,
+    pbr_types,
     view_transformations::position_world_to_clip,
 };
+
+@if(MATERIAL_OIT_ENABLED)
+import bevy_core_pipeline::oit::draw::oit_draw;
 
 @if(VOXEL_LIGHT)
 import bevy_voxel_world::light::{sample_face_light, apply_voxel_light};
@@ -145,6 +149,24 @@ fn fragment(
     out.color = finish_voxel_light(pbr_input, out.color);
 @if(!PREPASS_PIPELINE)
     out.color = main_pass_post_lighting_processing(pbr_input, out.color);
+
+    // Under order-independent transparency, a blended fragment goes in the
+    // list of fragments of its pixel, with its colour times its alpha, and
+    // draws nothing here. Bevy sorts and blends each list after the
+    // transparent pass. Colours of the `Premultiplied` and `Add` modes are
+    // premultiplied already.
+@if(MATERIAL_OIT_ENABLED && !PREPASS_PIPELINE) {
+    let alpha_mode = pbr_input.material.flags & pbr_types::STANDARD_MATERIAL_FLAGS_ALPHA_MODE_RESERVED_BITS;
+    if alpha_mode == pbr_types::STANDARD_MATERIAL_FLAGS_ALPHA_MODE_BLEND {
+        oit_draw(in.position, vec4(out.color.rgb * out.color.a, out.color.a));
+        discard;
+    }
+    if alpha_mode == pbr_types::STANDARD_MATERIAL_FLAGS_ALPHA_MODE_PREMULTIPLIED
+        || alpha_mode == pbr_types::STANDARD_MATERIAL_FLAGS_ALPHA_MODE_ADD {
+        oit_draw(in.position, out.color);
+        discard;
+    }
+}
 
     return out;
 }

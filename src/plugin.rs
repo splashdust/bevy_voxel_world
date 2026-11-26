@@ -7,7 +7,7 @@ use bevy::render::render_resource::AsBindGroup;
 use bevy::{asset::load_internal_asset, ecs::system::EntityCommands, prelude::*};
 
 use crate::{
-    blended_order::{resort_blended_faces, ResortsPerFrame},
+    blended_order::{resort_blended_faces, warn_of_blended_order, ResortsPerFrame},
     chunk::Chunk,
     chunk_lifecycle::ChunkLifecycle,
     configuration::{DefaultWorld, VoxelWorldConfig},
@@ -51,7 +51,7 @@ pub struct VoxelWorldMaterialHandle<M: Material> {
 pub(crate) type VariantFn<M> = Arc<dyn Fn(&M, AlphaMode) -> M + Send + Sync>;
 
 /// Returns the alpha mode each face group of translucent faces draws with,
-/// in the order of [`FaceGroup::OF_CHILDREN`], with `cutout` for cutout
+/// in the order of [`FaceGroup::variant_index`], with `cutout` for cutout
 /// faces.
 fn variant_alpha_modes(cutout: AlphaMode) -> [AlphaMode; 3] {
     [cutout, AlphaMode::Blend, AlphaMode::Multiply]
@@ -95,7 +95,7 @@ pub(crate) struct WorldMaterial<C, M: Material> {
     /// when those faces draw with `handle`.
     pub make_variant: Option<VariantFn<M>>,
     /// The materials of the face groups of translucent faces, in the order of
-    /// [`FaceGroup::OF_CHILDREN`], with the material they were made from.
+    /// [`FaceGroup::variant_index`], with the material they were made from.
     /// They are made the first time a chunk shows translucent faces, so a
     /// world without them holds only its opaque material.
     variants: Option<(AssetId<M>, [Handle<M>; 3])>,
@@ -137,7 +137,7 @@ impl<C, M: Material> WorldMaterial<C, M> {
         materials: Option<&mut Assets<M>>,
     ) -> Option<Handle<M>> {
         let handle = self.handle.as_ref()?;
-        let Some(at) = group.child_index() else {
+        let Some(at) = group.variant_index() else {
             return Some(handle.clone());
         };
         let Some(make_variant) = &self.make_variant else {
@@ -248,7 +248,7 @@ impl<C, M: Material> WorldMaterial<C, M> {
             return;
         };
         let cutout = materials.add(make_variant(&opaque, mode));
-        if let Some(at) = FaceGroup::CUTOUT.child_index() {
+        if let Some(at) = FaceGroup::CUTOUT.variant_index() {
             variants[at] = cutout.clone();
         }
         for children in &chunks {
@@ -678,6 +678,7 @@ where
                 (
                     ConfigCopy::<C>::follow,
                     WorldMaterials::<C>::follow,
+                    WorldMaterials::<C>::find_oit_support,
                     Internals::<C>::setup,
                 ),
             )
@@ -787,10 +788,12 @@ where
         // Spawning of meshes is optional, mainly to simplify testing.
         // This makes voxel_world work with a MinimalPlugins setup.
         if self.spawn_meshes {
-            app.init_resource::<ResortsPerFrame<C>>().add_systems(
-                PostUpdate,
-                resort_blended_faces::<C>.after(TransformSystems::Propagate),
-            );
+            app.init_resource::<ResortsPerFrame<C>>()
+                .add_systems(
+                    PostUpdate,
+                    resort_blended_faces::<C>.after(TransformSystems::Propagate),
+                )
+                .add_systems(Update, warn_of_blended_order::<C>);
             #[cfg(feature = "sub_grids")]
             app.add_systems(
                 PostUpdate,

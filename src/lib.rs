@@ -205,6 +205,18 @@ pub mod rendering {
     //!   rims. The Multiply mode of Bevy multiplies by the lit colour, which
     //!   darkens panes in shade nearly to black. A custom material with a
     //!   fragment shader of its own handles Multiply in that shader.
+    //! - Under the `MATERIAL_OIT_ENABLED` shader def, which Bevy sets for a
+    //!   blended face seen by a camera with
+    //!   `OrderIndependentTransparencySettings`, the shaders pass the final
+    //!   colour times alpha, `vec4(color.rgb * color.a, color.a)`, to
+    //!   `oit_draw` of Bevy, and discard the pixel. Bevy then sorts and blends
+    //!   the colours of each pixel after the transparent pass. A colour in the
+    //!   `Premultiplied` or `Add` mode goes to `oit_draw` as it is, since it is
+    //!   premultiplied already. A custom material in a world set to
+    //!   [`BlendedOrder::OrderIndependent`](crate::prelude::BlendedOrder::OrderIndependent)
+    //!   calls `oit_draw` in its own fragment shader, and returns `true` from
+    //!   `Material::enable_oit`, as it does by default. The light wrap passes
+    //!   that answer on from the wrapped material.
     //!
     //! Cutout faces cast shadows with the holes of their texture. A shadow
     //! map holds only depth, so the shader that draws a shadow has holes only

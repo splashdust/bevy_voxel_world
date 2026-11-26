@@ -40,7 +40,6 @@ use crate::{
     configuration::LodLevel,
     material_table::{Drawn, MaterialTable, Seen},
     prelude::TextureIndexMapperFn,
-    translucency::TranslucentKind,
     voxel::WorldVoxel,
     voxel_material::ATTRIBUTE_TEX_INDEX,
 };
@@ -191,41 +190,67 @@ impl<I: Copy + Eq + Hash> MeshingMaterials<I> {
 ///
 /// A mesher gets the group of a material from
 /// [`MeshingMaterials::face_group`], and puts the faces of the material in the
-/// mesh of that group with [`ChunkMeshes::insert`].
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-pub struct FaceGroup(u8);
+/// mesh of that group with [`ChunkMeshes::insert`]. A chunk has a group for
+/// opaque, cutout and multiplied faces each, and one or more for blended
+/// faces, depending on the blended order of the world.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+pub struct FaceGroup(u32);
 
 impl FaceGroup {
     /// The faces of opaque materials, drawn in the mesh of the chunk entity.
     pub(crate) const OPAQUE: Self = Self(0);
     /// The faces of cutout materials.
     pub(crate) const CUTOUT: Self = Self(1);
-    /// The faces of blended materials that don't draw by multiplying.
+    /// The faces of every blended material that doesn't draw by
+    /// multiplying, in a world whose blended materials draw together.
     pub(crate) const BLENDED: Self = Self(2);
     /// The faces of multiplied materials.
     pub(crate) const MULTIPLIED: Self = Self(3);
-    /// The groups other than the opaque one, each drawn by a child entity of
-    /// the chunk. [`FaceGroup::child_index`] is the place of a group here.
-    pub(crate) const OF_CHILDREN: [Self; 3] =
-        [Self::CUTOUT, Self::BLENDED, Self::MULTIPLIED];
-    /// The number of groups the built-in mesher fills.
-    const COUNT: usize = 4;
+    /// The first group of [`FaceGroup::blended_material`].
+    const FIRST_OF_ONE_MATERIAL: u32 = 4;
 
-    /// Returns the place of the group in [`FaceGroup::OF_CHILDREN`], or `None`
-    /// for the opaque group.
-    pub(crate) fn child_index(self) -> Option<usize> {
-        (self != Self::OPAQUE).then(|| self.0 as usize - 1)
+    /// Returns the group of the faces of one blended material alone, the
+    /// `rank`th blended material the world declares, in a world whose
+    /// blended materials each draw apart, under `BlendedOrder::Fixed`.
+    pub(crate) fn blended_material(rank: u32) -> Self {
+        Self(Self::FIRST_OF_ONE_MATERIAL.saturating_add(rank))
+    }
+
+    /// Returns whether the group holds blended faces that don't draw by
+    /// multiplying.
+    pub(crate) fn is_blended(self) -> bool {
+        self == Self::BLENDED || self.is_one_blended_material()
+    }
+
+    /// Returns whether the group holds the faces of one blended material
+    /// alone, as under `BlendedOrder::Fixed`.
+    pub(crate) fn is_one_blended_material(self) -> bool {
+        self.0 >= Self::FIRST_OF_ONE_MATERIAL
+    }
+
+    /// Returns which of the three material variants of a world the faces of
+    /// the group draw with: 0 for cutout, 1 for blended and 2 for multiplied
+    /// faces. Returns `None` for the opaque group, which draws with the
+    /// opaque material.
+    pub(crate) fn variant_index(self) -> Option<usize> {
+        match self {
+            Self::OPAQUE => None,
+            Self::CUTOUT => Some(0),
+            Self::MULTIPLIED => Some(2),
+            _ => Some(1),
+        }
     }
 
     /// Returns the group of the faces of a material that draws as `drawn`
     /// says, or the opaque group for `None`.
     fn of(drawn: Option<Drawn>) -> Self {
-        match drawn.map(|drawn| drawn.kind) {
-            None => Self::OPAQUE,
-            Some(TranslucentKind::Cutout) => Self::CUTOUT,
-            Some(TranslucentKind::Blended) => Self::BLENDED,
-            Some(TranslucentKind::Multiplied) => Self::MULTIPLIED,
-        }
+        drawn.map_or(Self::OPAQUE, |drawn| drawn.group)
+    }
+
+    /// Returns the place of the group in a list indexed by group, such as the
+    /// mesh buffers of the built-in mesher.
+    fn index(self) -> usize {
+        self.0 as usize
     }
 }
 
@@ -703,7 +728,7 @@ pub(crate) fn binary_chunk_mesh<I: Copy + Eq + Hash>(
                                 },
                                 voxel,
                                 group,
-                                alone: group == FaceGroup::BLENDED,
+                                alone: group.is_blended(),
                             }
                         }
                         _ => FaceLook {
@@ -736,17 +761,27 @@ pub(crate) fn binary_chunk_mesh<I: Copy + Eq + Hash>(
     }
 
     let faces = FaceNumbers::of_chunk(voxel_size_from_shape(shape));
-    let mut quad_counts = [0; FaceGroup::COUNT];
+    // A world whose blended materials draw apart has a group for each of
+    // them, so the list of groups grows with the blended materials it
+    // declares.
+    let mut quad_counts = vec![0; FaceGroup::MULTIPLIED.index() + 1];
     for (_, _, look) in &quads {
-        quad_counts[look.group.0 as usize] += 1;
+        let at = look.group.index();
+        if at >= quad_counts.len() {
+            quad_counts.resize(at + 1, 0);
+        }
+        quad_counts[at] += 1;
     }
     // The opaque group always has a mesh, the others only where they have
     // quads.
-    let mut buffers: [Option<MeshBuffers>; FaceGroup::COUNT] =
-        std::array::from_fn(|group| {
-            (group == FaceGroup::OPAQUE.0 as usize || quad_counts[group] > 0)
-                .then(|| MeshBuffers::new(quad_counts[group], shape, texture_scale))
-        });
+    let mut buffers: Vec<Option<MeshBuffers>> = quad_counts
+        .iter()
+        .enumerate()
+        .map(|(group, &count)| {
+            (group == FaceGroup::OPAQUE.index() || count > 0)
+                .then(|| MeshBuffers::new(count, shape, texture_scale))
+        })
+        .collect();
     for (face, quad, look) in quads {
         let material_type = match look.voxel {
             WorldVoxel::Solid(mt) => texture_index_mapper(mt),
@@ -765,14 +800,14 @@ pub(crate) fn binary_chunk_mesh<I: Copy + Eq + Hash>(
             casts(7),
             casts(6),
         ]);
-        if let Some(buffers) = &mut buffers[look.group.0 as usize] {
+        if let Some(buffers) = &mut buffers[look.group.index()] {
             buffers.push_quad(&faces[face], &quad, ao, material_type);
         }
     }
     let mut meshes = ChunkMeshes::default();
     for (group, buffers) in buffers.into_iter().enumerate() {
         if let Some(buffers) = buffers {
-            meshes.insert(FaceGroup(group as u8), buffers.into_mesh());
+            meshes.insert(FaceGroup(group as u32), buffers.into_mesh());
         }
     }
     meshes
