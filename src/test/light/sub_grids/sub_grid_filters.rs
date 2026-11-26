@@ -17,7 +17,7 @@ use crate::test::light::filters::{translucent, DIM_GLASS, GLASS};
 use crate::test::light::voxel_light::{app, LampWorld, LAMP, STONE};
 
 /// Glass that passes only red light, and drops none of it.
-const PURE_RED_GLASS: u8 = 10;
+pub(super) const PURE_RED_GLASS: u8 = 10;
 
 /// The sky reach of these scenes. At reach 14, a drop of 2 levels takes 2
 /// rounds, so direct sky behind dimming glass reads 13.
@@ -46,7 +46,7 @@ fn glass_sky() -> LampWorld {
 
 /// Spawns a sub-grid at `transform` holding each of `voxels`, a material at
 /// a position.
-fn spawn_voxels(
+pub(super) fn spawn_voxels(
     app: &mut App,
     transform: Transform,
     voxels: HashMap<IVec3, u8>,
@@ -62,7 +62,7 @@ fn spawn_voxels(
 }
 
 /// Stone at each of `solids`, and `material` at each of `panes`.
-fn with_panes(
+pub(super) fn with_panes(
     solids: impl IntoIterator<Item = IVec3>,
     panes: &[IVec3],
     material: u8,
@@ -76,7 +76,7 @@ fn with_panes(
 
 /// A closed cabin from (0, 0, 0) to (10, 8, 10) with a windscreen of
 /// `material` in its roof, over the columns at x and z from 4 to 6.
-fn cabin_with_windscreen(material: u8) -> HashMap<IVec3, u8> {
+pub(super) fn cabin_with_windscreen(material: u8) -> HashMap<IVec3, u8> {
     let (min, max) = (IVec3::ZERO, IVec3::new(10, 8, 10));
     let panes: Vec<IVec3> = (4..=6)
         .flat_map(|x| (4..=6).map(move |z| IVec3::new(x, max.y, z)))
@@ -85,7 +85,7 @@ fn cabin_with_windscreen(material: u8) -> HashMap<IVec3, u8> {
 }
 
 /// The voxels inside the cabin under the middle of its windscreen.
-fn under_windscreen() -> Vec<IVec3> {
+pub(super) fn under_windscreen() -> Vec<IVec3> {
     (1..=7).map(|y| IVec3::new(5, y, 5)).collect()
 }
 

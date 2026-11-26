@@ -16,9 +16,14 @@
 //! drop joins the light of the solve at the round of its drop, as direct sky
 //! through filters of the world does. Each voxel takes the best of its six
 //! lines, so a voxel in line with a side window has direct sky through it
-//! even below an opaque roof. Sky light of a sub-grid has no colour: a line
-//! drops by its brightest colour component, and the kernel meets each filter
-//! by its dim.
+//! even below an opaque roof.
+//!
+//! The drops of a line are summed colour component by colour component, and
+//! each component takes the best of the six lines on its own. Where every
+//! voxel gets the same drop in each component, direct sky has no colour and
+//! drops by the smallest. Otherwise a voxel takes direct sky through a filter
+//! with a colour, and the solve runs once for each component, as sky light of
+//! the world does near such a filter.
 //!
 //! Lines reach past the box of a solve, so a solve reads the voxels of its
 //! box, where a chunk position the sub-grid has no chunk at is air, and then
@@ -48,7 +53,7 @@ use crate::light::config::SubGridSky;
 use crate::light::filter::{rounds, FilterTable};
 use crate::light::inputs::LightInputs;
 use crate::light::kernel::Plane;
-use crate::light::solver::{ChunkLight, DirectCells, Neighbourhood};
+use crate::light::solver::{ChunkLight, DirectCells, DirectSky, Neighbourhood};
 use crate::light::view::{LightView, ViewMaps};
 use crate::light::LightSettings;
 use crate::sub_grid::SubGrids;
@@ -83,15 +88,18 @@ pub(crate) type JoiningCells = Vec<(u32, Box<DirectCells>)>;
 ///
 /// Returns the voxels with direct sky at full strength, a plane per chunk
 /// position of `neighbours`, and the voxels whose direct sky light filters
-/// delay, by the rounds of the delay.
+/// delay, by the rounds of the delay. It returns them once as
+/// [`DirectSky::Cells`] where no voxel takes direct sky through a filter
+/// with a colour, and once per colour component as
+/// [`DirectSky::Components`] otherwise.
 ///
 /// A line passes translucent voxels and stops at an opaque one. The drop of a
 /// line is the sum of the drops of the filters on it, the voxel itself
-/// included, and the best of the six lines of a voxel wins. Sky light of a
-/// sub-grid has no colour, so a line drops by its brightest colour
-/// component. The drop turns into rounds once, as a world column does: see
-/// [`rounds`]. A voxel whose drop takes more rounds than `reach` gets no
-/// direct sky.
+/// included, for each colour component. For each component the best of the
+/// six lines of a voxel wins. Without a colour, the voxel drops by the
+/// smallest of its three best drops. The drop turns into rounds once, as a
+/// world column does: see [`rounds`]. A voxel whose drop takes more rounds
+/// than `reach` gets no direct sky.
 ///
 /// A position of `neighbours` that holds nothing reads as air, as the solve
 /// of the sub-grid reads it. The voxels of the 3×3×3 come from `neighbours`,
@@ -107,7 +115,7 @@ pub(crate) fn direct_cells(
     position: IVec3,
     record: &LineRecord,
     reach: u32,
-) -> (Box<DirectCells>, JoiningCells) {
+) -> DirectSky {
     let centre = index(1, 1, 1);
     let inputs_at = |at: usize| -> Option<&LightInputs> {
         if at == centre {
@@ -289,13 +297,54 @@ pub(crate) fn direct_cells(
         mut planes,
         dropped,
     } = found;
-    let mut later: JoiningCells = Vec::new();
-    for ((at, column, z), drops) in dropped {
-        let bit = 1 << z;
-        if planes[at][column] & bit != 0 {
-            continue;
+    for (at, plane) in planes.iter_mut().enumerate() {
+        for (column, direct) in plane.iter_mut().enumerate() {
+            *direct &= !opaque(at, column % CHUNK, column / CHUNK);
         }
-        let drop = drops.into_iter().fold(f32::INFINITY, f32::min);
+    }
+    let dropped: Vec<((usize, usize, u32), [f32; 3])> = dropped
+        .into_iter()
+        .filter(|((at, column, z), _)| planes[*at][*column] >> z & 1 == 0)
+        .collect();
+    // A voxel takes sky from a coloured line where its best drops differ by
+    // component, and some component reaches it.
+    let colored = dropped.iter().any(|(_, drops)| {
+        drops.iter().any(|drop| *drop != drops[0])
+            && drops.iter().any(|drop| rounds(*drop, reach) <= reach)
+    });
+    if !colored {
+        let drops = dropped.iter().map(|(place, drops)| {
+            (*place, drops.iter().copied().fold(f32::INFINITY, f32::min))
+        });
+        let (cells, later) = joining(&planes, drops, reach);
+        return DirectSky::Cells(cells, later);
+    }
+    let components = [0, 1, 2].map(|component| {
+        joining(
+            &planes,
+            dropped
+                .iter()
+                .map(|(place, drops)| (*place, drops[component])),
+            reach,
+        )
+    });
+    DirectSky::Components(Box::new(components))
+}
+
+/// Returns the direct sky of a solve box whose voxels at full strength
+/// `planes` holds, and whose other direct voxels `drops` gives with their
+/// drops, by chunk position, column and z: the cells at full strength, and
+/// the cells that join later, by the rounds of their drop, fewest first. A
+/// voxel whose drop takes more rounds than `reach` gets no direct sky.
+fn joining(
+    planes: &[Box<Plane>; 27],
+    drops: impl Iterator<Item = ((usize, usize, u32), f32)>,
+    reach: u32,
+) -> (Box<DirectCells>, JoiningCells) {
+    let mut planes = planes.clone();
+    let mut later: JoiningCells = Vec::new();
+    for ((at, column, z), drop) in drops {
+        let bit = 1 << z;
         let rounds = rounds(drop, reach);
         if !drop.is_finite() || rounds > reach {
             continue;
@@ -316,12 +365,8 @@ pub(crate) fn direct_cells(
         plane[column] |= bit;
     }
     later.sort_by_key(|(rounds, _)| *rounds);
-
     let mut cells: Box<DirectCells> = Box::new(std::array::from_fn(|_| None));
-    for (at, mut plane) in planes.into_iter().enumerate() {
-        for (column, direct) in plane.iter_mut().enumerate() {
-            *direct &= !opaque(at, column % CHUNK, column / CHUNK);
-        }
+    for (at, plane) in planes.into_iter().enumerate() {
         if plane.iter().any(|column| *column != 0) {
             cells[at] = Some(plane);
         }
@@ -409,7 +454,7 @@ impl Found {
                 }
                 LineVoxel::Open => {}
             }
-            if sums.contains(&0.0) {
+            if sums == [0.0; 3] {
                 self.planes[at][column] |= 1 << z;
                 continue;
             }
@@ -845,7 +890,11 @@ mod tests {
         });
         let own = inputs(chunk_solid(IVec3::ZERO));
 
-        let (cells, later) = direct_cells(&neighbours, &own, IVec3::ZERO, &record, 14);
+        let DirectSky::Cells(cells, later) =
+            direct_cells(&neighbours, &own, IVec3::ZERO, &record, 14)
+        else {
+            panic!("direct sky with no colour");
+        };
         assert!(later.is_empty());
         let mut direct = 0;
         for offset in (0..27).map(|at| IVec3::new(at % 3, at / 3 % 3, at / 9) - 1) {

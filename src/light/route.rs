@@ -320,7 +320,7 @@ use crate::configuration::VoxelWorldConfig;
 use crate::grid::GridKey;
 #[cfg(feature = "sub_grids")]
 use {
-    super::sub_grid::tag_map::columns::{HintedColumns, Hinting},
+    super::sub_grid::tag_map::columns::{ColumnSky, HintedColumns, Hinting},
     super::sub_grid::tag_map::{PendingWrites, Placed, TagMap, TagMapWrites},
     super::view::in_world,
     crate::chunk::MAX_LOD_LEVEL,
@@ -2110,6 +2110,12 @@ impl<C: VoxelWorldConfig> LightRoute<C> {
             }
         }
         self.retag(Tagged::Chunk(id), shows);
+        // The sky light colour the tag map holds for a kept chunk may change
+        // while its tag stays.
+        #[cfg(feature = "sub_grids")]
+        if self.sky_colored && self.chunks[&id].kept {
+            self.tag_map_touch(key);
+        }
     }
 
     /// Returns what the level-0 chunk `id` shows in `slot`, after bringing
@@ -2258,6 +2264,20 @@ impl<C: VoxelWorldConfig> LightRoute<C> {
         }
         if self.sky_colored {
             sees.sky_color = self.kept_sky_colors_seen(chunk.key, &light);
+            // A chunk that shows no mesh is read only through the tag map,
+            // whose entry holds one sky light colour beside the tag, so one
+            // sky light colour alone needs no slot there.
+            #[cfg(feature = "sub_grids")]
+            {
+                let one = matches!(sees.sky_color, Seen::One(_));
+                let without = FacesSee {
+                    sky_color: Seen::Nothing,
+                    ..sees
+                };
+                if !chunk.shown && one && !without.needs_slot() {
+                    sees.sky_color = Seen::Nothing;
+                }
+            }
         }
         Some((light, sees))
     }
@@ -2874,7 +2894,7 @@ impl<C: VoxelWorldConfig> LightRoute<C> {
             mut columns,
         } = mapping;
         let answer = |position: IVec3| {
-            self.tag_at(&shown, &mut columns, hinting, position, nothing_known)
+            self.answer_at(&shown, &mut columns, hinting, position, nothing_known)
         };
         map.write_entries(
             placement.added,
@@ -2915,7 +2935,7 @@ impl<C: VoxelWorldConfig> LightRoute<C> {
     pub fn start_hinted_walks(
         &mut self,
         count: usize,
-        spawn: impl FnMut(IVec3) -> bevy::tasks::Task<bool>,
+        spawn: impl FnMut(IVec3) -> bevy::tasks::Task<ColumnSky>,
     ) {
         if let Some(mapping) = self.tag_map.as_mut() {
             mapping.columns.start(count, spawn);
@@ -2980,33 +3000,52 @@ impl<C: VoxelWorldConfig> LightRoute<C> {
     }
 
     /// Returns the tag the screen shows at the level-0 world chunk position
-    /// `position`:
+    /// `position`, with the packed sky light colour that the tag map holds
+    /// beside it:
     ///
-    /// 1. The tag of the level-0 chunk there.
-    /// 2. Otherwise the tag of the finest coarse chunk covering it.
+    /// 1. The tag of the level-0 chunk there. A chunk with no slot that shows
+    ///    no mesh holds the one sky light colour its open voxels and shell
+    ///    read, if they read one. Any other chunk holds white, since a tag
+    ///    with a slot finds its sky light colour through the slot.
+    /// 2. Otherwise the tag of the finest coarse chunk covering it, in white.
     /// 3. Hinted air that `hinting` holds, with a light entry, shows the most
     ///    common levels among the open voxels of the entry. Its light colour
-    ///    is the most common one among those voxels at that voxel light level.
+    ///    is the most common one among those voxels at that voxel light level,
+    ///    and its sky light colour the most common one among the open voxels
+    ///    with sky light.
     /// 4. Hinted air with no light entry is dark in a world without sky
-    ///    light, or where its column answer from `columns` says the column
-    ///    isn't open. Otherwise it shows `nothing_known`, which it also shows
-    ///    until the answer lands.
+    ///    light. Otherwise it shows the direct sky its column answer from
+    ///    `columns` gives, in the sky light colour of the filters on the
+    ///    column. Until the answer lands it shows `nothing_known`.
     /// 5. Anywhere else the tag is `nothing_known`: full sky light, in white.
     #[cfg(feature = "sub_grids")]
-    fn tag_at(
+    fn answer_at(
         &self,
         shown: &ShownChunks,
         columns: &mut HintedColumns,
         hinting: &Hinting,
         position: IVec3,
         nothing_known: u32,
-    ) -> u32 {
+    ) -> super::sub_grid::tag_map::Answer {
+        let white = |tag| (tag, WHITE);
         if let Some(chunk) = shown
             .level_0
             .get(&position)
             .and_then(|id| self.chunks.get(id))
         {
-            return chunk.tag;
+            let flat = chunk.tag & HAS_SLOT == 0 && chunk.kept && !chunk.shown;
+            let sky_color =
+                match chunk.light.as_ref().filter(|_| flat && self.sky_colored) {
+                    Some(light) => {
+                        let light = self.kept_light(chunk.key, light);
+                        match self.kept_sky_colors_seen(chunk.key, &light) {
+                            Seen::One(color) => color,
+                            _ => WHITE,
+                        }
+                    }
+                    None => WHITE,
+                };
+            return (chunk.tag, sky_color);
         }
         for (level, count) in shown.coarse_levels.iter().enumerate() {
             if *count == 0 {
@@ -3018,11 +3057,11 @@ impl<C: VoxelWorldConfig> LightRoute<C> {
                 .get(&key)
                 .and_then(|entity| self.coarse.get(entity))
             {
-                return chunk.tag;
+                return white(chunk.tag);
             }
         }
         if !hinting.holds(position) {
-            return nothing_known;
+            return white(nothing_known);
         }
         let to = self.precision;
         if let Some(light) = self.entries.get(&in_world(position)) {
@@ -3033,16 +3072,33 @@ impl<C: VoxelWorldConfig> LightRoute<C> {
             } else {
                 WHITE
             };
-            return tag_levels(to.convert(sky, from), to.convert(voxel, from), to)
+            let sky_color = if self.sky_colored && sky > 0 {
+                super::slot::most_common_open_sky_color(light)
+            } else {
+                WHITE
+            };
+            let tag = tag_levels(to.convert(sky, from), to.convert(voxel, from), to)
                 | tag_cut(color) << COLOR_SHIFT;
+            return (tag, sky_color);
         }
-        let dark = tag_levels(0, 0, to);
         if !hinting.sky {
-            return dark;
+            return white(tag_levels(0, 0, to));
         }
         match columns.answer(position) {
-            Some(false) => dark,
-            Some(true) | None => nothing_known,
+            Some(ColumnSky {
+                sky,
+                color,
+                precision,
+            }) => {
+                let sky = to.convert(sky, precision);
+                let color = if self.sky_colored && sky > 0 {
+                    color
+                } else {
+                    WHITE
+                };
+                (tag_levels(sky, 0, to), color)
+            }
+            None => white(nothing_known),
         }
     }
 

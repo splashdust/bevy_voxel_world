@@ -435,7 +435,30 @@ pub(crate) enum DirectSky {
     /// that light filters delay, by the rounds of their delay, fewest first.
     /// Every cell set must be open. A column answer adds nothing to them.
     Cells(Box<DirectCells>, Vec<(u32, Box<DirectCells>)>),
+    /// Cells as [`Cells`](Self::Cells) gives them, one set for each colour
+    /// component, red, green and blue, where some voxel takes direct sky
+    /// through light filters with a colour. Each component drops by its own
+    /// drops, so sky light runs once for each.
+    #[cfg(feature = "sub_grids")]
+    Components(Box<[CellSky; 3]>),
 }
+
+impl DirectSky {
+    /// Whether some voxel takes this direct sky through a light filter with a
+    /// colour, in cells.
+    fn takes_colored_cells(&self) -> bool {
+        #[cfg(feature = "sub_grids")]
+        if let DirectSky::Components(_) = self {
+            return true;
+        }
+        false
+    }
+}
+
+/// The direct sky of [`DirectSky::Cells`]: the cells at full strength, and
+/// the cells that light filters delay, by the rounds of their delay.
+#[cfg(feature = "sub_grids")]
+pub(crate) type CellSky = (Box<DirectCells>, Vec<(u32, Box<DirectCells>)>);
 
 /// How a solve of the chunk at `key` reads its box: how it reads positions
 /// holding nothing, and whether it takes sky fill.
@@ -469,14 +492,13 @@ fn direct_sky(
     }
     #[cfg(feature = "sub_grids")]
     if let Some(lines) = &snapshot.lines {
-        let (cells, later) = super::sub_grid::enclosure::direct_cells(
+        return super::sub_grid::enclosure::direct_cells(
             &snapshot.neighbours,
             inputs,
             key.position(),
             lines,
             reach,
         );
-        return DirectSky::Cells(cells, later);
     }
     #[cfg(not(feature = "sub_grids"))]
     let _ = (snapshot, reach);
@@ -1256,9 +1278,9 @@ fn read_cells(cells: &FillCells, position: IVec3) -> CellsAround {
 /// light box holds such a filter, or takes direct sky through one from the
 /// column answers. Then it runs three times, once for each colour component,
 /// and the colour of each voxel mixes the three: see
-/// [`color`](super::color). Sky light given its direct sky as
-/// [`DirectSky::Cells`], as the chunks of sub-grids are, has no colour and
-/// always runs once.
+/// [`color`](super::color). The chunks of sub-grids, which take direct sky
+/// in cells, also run three times where a voxel takes direct sky through a
+/// filter with a colour, as `DirectSky::Components` gives it.
 pub(crate) fn solve_sky(
     neighbours: &Neighbourhood,
     missing: Missing,
@@ -1276,14 +1298,13 @@ pub(crate) fn solve_sky(
             ChunkColor::White,
         );
     }
-    // Direct sky in cells, as the chunks of sub-grids take it, has no colour.
-    let colored = matches!(direct, DirectSky::Columns)
-        && neighbours.iter().flatten().any(|inputs| {
+    let colored = direct.takes_colored_cells()
+        || neighbours.iter().flatten().any(|inputs| {
             inputs
                 .filters
                 .as_ref()
                 .is_some_and(|filters| filters.any_colored())
-                || inputs.takes_colored_sky()
+                || matches!(direct, DirectSky::Columns) && inputs.takes_colored_sky()
         });
     let run = |component| {
         sky_run(
@@ -1363,6 +1384,13 @@ fn sky_run(
             direct
         }
         DirectSky::Cells(cells, joining) => {
+            later = joining.clone();
+            (**cells).clone()
+        }
+        // `solve_sky` runs every component of these.
+        #[cfg(feature = "sub_grids")]
+        DirectSky::Components(components) => {
+            let (cells, joining) = &components[component.unwrap_or(0)];
             later = joining.clone();
             (**cells).clone()
         }

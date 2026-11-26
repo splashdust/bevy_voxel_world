@@ -25,15 +25,18 @@
 //!   emissive voxels does.
 //!
 //! A tag carries the light colour of its chunk, so the entries of the map
-//! carry it too.
+//! carry it too. Beside the tag, each entry holds a sky light colour, which
+//! only a tag with no slot shows: a tag with a slot finds its sky light colour
+//! through its slot, and a tag has no room for one.
 //!
 //! # Slots near a sub-grid
 //!
 //! While the map holds a position, the route keeps the level-0 world chunk
 //! there, including a chunk of air with no mesh. It gives that chunk a slot,
-//! unless every one of its open voxels holds one sky light level and one voxel
-//! light level, and so does every open voxel that the shell of its slot copies
-//! from its face neighbours. The bytes of the slot are made from the light the
+//! unless every one of its open voxels holds one sky light level, one voxel
+//! light level and one sky light colour, and so does every open voxel that
+//! the shell of its slot copies from its face neighbours. The entry of a chunk
+//! of air with no slot holds that sky light colour. The bytes of the slot are made from the light the
 //! world view already stores, so no relight runs. A chunk of air with no solid
 //! in its padding shows the larger of its own sky light and the sky light of
 //! the sky fill field, as `light_at` reads it.
@@ -83,11 +86,17 @@
 //! light of its light entry, if it has one. Its sky light level and its voxel
 //! light level are each the most common among the open voxels of the entry.
 //! Its light colour is the most common light colour among the open voxels at
-//! that voxel light level.
+//! that voxel light level. Its sky light colour is the most common sky light
+//! colour among the open voxels with sky light.
 //!
 //! Otherwise the position holds what `light_at` reads at its middle voxel with
-//! sky fill left out. That is sky 15 if the column above the voxel is open and
-//! sky 0 if not, with voxel 0. With sky light off it is sky 0.
+//! sky fill left out, with voxel 0:
+//!
+//! - Under a column open to the sky, it holds the direct sky that the light
+//!   filters on the column leave, in the sky light colour of those filters.
+//!   A column with no filter leaves sky 15 in white.
+//! - Under a column with an opaque voxel, it holds sky 0.
+//! - With sky light off, it holds sky 0.
 //!
 //! The column is walked in a task under `JobKind::HintedColumn`, and the
 //! position holds sky 15 until the answer lands. The answer is kept while the
@@ -107,7 +116,9 @@
 //!
 //! - The first two words hold the x, y and z of the position, packed into 21
 //!   bits each as [`key`] describes.
-//! - The third word holds nothing, and is zero.
+//! - The third word holds a packed sky light colour in its low 16 bits.
+//!   The shader reads it only for a tag with no slot, which has no room for
+//!   one. A tag with a slot finds its sky light colour through the slot.
 //! - The fourth word holds the tag.
 //!
 //! The 21 bits reach chunk positions from -1,048,576 to 1,048,575 on each
@@ -149,7 +160,7 @@ use crate::voxel_world::{ConfigCopy, VoxelWorldCamera};
 
 use crate::light::route::LightRoute;
 use crate::light::LightSettings;
-use columns::{walked_voxel, Hinting};
+use columns::{walked_voxel, ColumnSky, Hinting};
 
 pub(crate) mod columns;
 
@@ -163,8 +174,13 @@ pub(crate) const TABLE_WIDTH: u32 = 256;
 /// The room a new table has, in entries.
 const FIRST_CAPACITY: usize = TABLE_WIDTH as usize;
 
-/// One entry: the packed position in two words, a free word, then the tag.
+/// One entry: the packed position in two words, the packed sky light colour,
+/// then the tag.
 type Texel = [u32; 4];
+
+/// What an entry holds for its position: the tag, and the packed sky light
+/// colour that a tag with no slot shows.
+pub(crate) type Answer = (u32, u16);
 
 const EMPTY_TEXEL: Texel = [0, 0, 0, EMPTY];
 
@@ -276,12 +292,28 @@ impl TagTable {
         }
     }
 
-    /// Sets the tag at `position` to `tag`, which must not be [`EMPTY`].
-    /// The table must keep at least one empty entry.
+    /// The packed sky light colour at `position`, if the table holds it.
+    #[cfg(test)]
+    pub fn sky_color(&self, position: IVec3) -> Option<u16> {
+        self.find(position)
+            .ok()
+            .map(|index| self.texels[index][2] as u16)
+    }
+
+    /// Sets the tag at `position` to `tag`, in white sky light.
+    #[cfg(test)]
     pub fn insert(&mut self, position: IVec3, tag: u32) {
+        self.set(position, (tag, crate::light::color::WHITE));
+    }
+
+    /// Sets the entry at `position` to `answer`: a tag, which must not be
+    /// [`EMPTY`], and a packed sky light colour. The table must keep at
+    /// least one empty entry.
+    pub fn set(&mut self, position: IVec3, answer: Answer) {
+        let (tag, sky_color) = answer;
         debug_assert_ne!(tag, EMPTY);
         let index = match self.find(position) {
-            Ok(index) if self.texels[index][3] == tag => return,
+            Ok(index) if self.texels[index][2..] == [sky_color as u32, tag] => return,
             Ok(index) => index,
             Err(index) => {
                 debug_assert!(self.len + 1 < self.capacity(), "the table is full");
@@ -290,7 +322,7 @@ impl TagTable {
             }
         };
         let [low, high] = key(position);
-        self.texels[index] = [low, high, 0, tag];
+        self.texels[index] = [low, high, sky_color as u32, tag];
         self.changed.push(index as u32);
     }
 
@@ -332,8 +364,8 @@ impl TagTable {
     /// this one's entries.
     pub fn grown_to(&self, capacity: usize) -> Self {
         let mut grown = Self::with_capacity(capacity);
-        for (position, tag) in self.entries() {
-            grown.insert(position, tag);
+        for texel in self.texels.iter().filter(|texel| texel[3] != EMPTY) {
+            grown.set(position_of(texel), (texel[3], texel[2] as u16));
         }
         grown.changed.clear();
         grown
@@ -348,6 +380,7 @@ impl TagTable {
     }
 
     /// Each position the table holds, with its tag.
+    #[cfg(test)]
     pub fn entries(&self) -> impl Iterator<Item = (IVec3, u32)> + '_ {
         self.texels
             .iter()
@@ -488,6 +521,12 @@ impl TagMap {
         self.table.get(position)
     }
 
+    /// The packed sky light colour at `position`, if the map holds it.
+    #[cfg(test)]
+    pub fn sky_color_answer(&self, position: IVec3) -> Option<u16> {
+        self.table.sky_color(position)
+    }
+
     /// The map's texture, which the world's materials bind.
     pub fn texture(&self) -> &Handle<Image> {
         &self.texture
@@ -567,7 +606,7 @@ impl TagMap {
         &mut self,
         added: Vec<IVec3>,
         touched: impl Iterator<Item = IVec3>,
-        mut answer: impl FnMut(IVec3) -> u32,
+        mut answer: impl FnMut(IVec3) -> Answer,
         nothing_known: u32,
         images: &mut Assets<Image>,
     ) {
@@ -579,17 +618,17 @@ impl TagMap {
             whole = true;
         }
         for position in new {
-            self.table.insert(position, answer(position));
+            self.table.set(position, answer(position));
         }
         if nothing_known != self.nothing_known {
             self.nothing_known = nothing_known;
             for position in self.held.keys() {
-                self.table.insert(*position, answer(*position));
+                self.table.set(*position, answer(*position));
             }
         } else {
             for position in touched {
                 if self.held.contains_key(&position) {
-                    self.table.insert(position, answer(position));
+                    self.table.set(position, answer(position));
                 }
             }
         }
@@ -852,7 +891,11 @@ pub(crate) fn upkeep<C: VoxelWorldConfig>(
     let finished = route.upkeep_tag_map(&bodies, &hinting, &mut images);
     budget.set_finished_last_frame(JobKind::HintedColumn, finished);
 
-    if let Some(rule) = settings.sky_rule.filter(|_| route.wants_hinted_walks()) {
+    let scale = settings.task.sky_scale.clone();
+    if let (Some(rule), Some(scale)) = (
+        settings.sky_rule.filter(|_| route.wants_hinted_walks()),
+        scale,
+    ) {
         let mut count = budget.idle();
         if route.hinted_walks_running() == 0 {
             count = count.max(1);
@@ -866,14 +909,11 @@ pub(crate) fn upkeep<C: VoxelWorldConfig>(
         let filters = std::sync::Arc::new(settings.task.filters.clone());
         route.start_hinted_walks(count, |position| {
             let (world, counters) = (world.clone(), counters.clone());
-            let filters = filters.clone();
+            let (filters, scale) = (filters.clone(), scale.clone());
             let reader = edits.reader();
             let top = (position.y + 1) * crate::chunk::CHUNK_SIZE_I;
             pool.spawn(async move {
-                // The tag map holds no sky light colour, and holds hinted air
-                // either lit by direct sky or not, so only a column whose
-                // filters drop nothing counts as lit.
-                crate::light::request::column_drops(
+                let drops = crate::light::request::column_drops(
                     walked_voxel(position),
                     1,
                     top,
@@ -882,7 +922,16 @@ pub(crate) fn upkeep<C: VoxelWorldConfig>(
                     &reader,
                     &filters,
                     &counters.requests,
-                ) == Some([0.0; 3])
+                );
+                let (sky, color) = drops
+                    .map_or((0, crate::light::color::WHITE), |drops| {
+                        crate::light::request::direct_sky_steps(drops, 1, &scale)
+                    });
+                ColumnSky {
+                    sky,
+                    color,
+                    precision: scale.precision(),
+                }
             })
         });
     }
@@ -1027,13 +1076,14 @@ mod tests {
     }
 
     #[test]
-    fn an_entry_holds_its_position_in_two_words_and_leaves_the_third_free() {
+    fn an_entry_holds_its_position_in_two_words_then_its_sky_colour_and_its_tag() {
         let mut table = TagTable::with_capacity(16);
         let position = IVec3::new(FAR[2], FAR[0], -3);
-        table.insert(position, 5);
+        let red = crate::light::color::pack(LinearRgba::rgb(1.0, 0.0, 0.0));
+        table.set(position, (5, red));
         let index = table.take_changed()[0] as usize;
         let texel = table.texels[index];
-        assert_eq!(texel[2], 0);
+        assert_eq!(texel[2], red as u32);
         assert_eq!(texel[3], 5);
         // x in the low 21 bits of the first word, z in the high 21 bits of
         // the second, y split across them, each as 21-bit two's complement.

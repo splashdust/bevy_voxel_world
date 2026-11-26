@@ -30,7 +30,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use bevy::platform::collections::HashMap;
 use bevy::prelude::*;
 
-use super::color::{unpack, ComponentMixer};
+use super::color::{unpack, ComponentMixer, WHITE};
 use super::filter::{rounds_in_cells, FilterTable};
 use super::levels::{LevelScale, LightLevels};
 use super::sky::SkyRule;
@@ -193,14 +193,33 @@ pub(crate) fn direct_sky_through(
     width: u32,
     scale: &LevelScale,
 ) -> LightLevels {
+    let (sky, color) = direct_sky_steps(drops, width, scale);
+    let levels = LightLevels::of_steps(sky, 0, scale.precision());
+    if color == WHITE {
+        return levels;
+    }
+    levels.with_sky_color(unpack(color))
+}
+
+/// Returns the direct sky that [`direct_sky_through`] gives, as the sky
+/// level in steps of the precision of `scale` and the packed sky light
+/// colour.
+pub(crate) fn direct_sky_steps(
+    drops: [f32; 3],
+    width: u32,
+    scale: &LevelScale,
+) -> (u8, u16) {
     let (reach, precision) = (scale.reach(), scale.precision());
     let coarse = (width > 1).then(|| LevelScale::coarse(reach, width, precision));
     let scale = coarse.as_ref().unwrap_or(scale);
     let level = |drop: f32| scale.level(rounds_in_cells(drop, reach, width));
     let [red, green, blue] = drops.map(level);
     if red == green && red == blue {
-        return LightLevels::of_steps(red, 0, precision);
+        return (red, WHITE);
     }
     let (top, color) = ComponentMixer::new(precision).mix([red, green, blue]);
-    LightLevels::of_steps(top, 0, precision).with_sky_color(unpack(color))
+    if top == 0 {
+        return (0, WHITE);
+    }
+    (top, color)
 }

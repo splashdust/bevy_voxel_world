@@ -177,7 +177,7 @@ var light_texture: texture_3d<u32>;
 @group(constants::MATERIAL_BIND_GROUP) @binding(201)
 var<uniform> light_look: LightLook;
 
-// The world's tag map, under `SUB_GRIDS`: see `tag_map_tag`.
+// The world's tag map, under `SUB_GRIDS`: see `tag_map_entry`.
 @if(SUB_GRIDS)
 @group(constants::MATERIAL_BIND_GROUP) @binding(202)
 var tag_map: texture_2d<u32>;
@@ -924,7 +924,8 @@ fn tag_map_key(position: vec3<i32>) -> vec2<u32> {
 }
 
 // The tag the tag map holds for the level-0 world chunk at `position`, or
-// `EMPTY` if it holds none.
+// `EMPTY` if it holds none, then the packed sky light colour it holds beside
+// the tag, which only a tag with no slot shows.
 //
 // It follows the crate's lookup exactly. It hashes the position wrapped into
 // the 21 bits per axis of an entry, and masks the hash by the capacity, a
@@ -932,7 +933,7 @@ fn tag_map_key(position: vec3<i32>) -> vec2<u32> {
 // until it finds the position or an empty entry. Entry `i` is texel
 // `(i % width, i / width)`.
 @if(SUB_GRIDS)
-fn tag_map_tag(position: vec3<i32>) -> u32 {
+fn tag_map_entry(position: vec3<i32>) -> vec2<u32> {
     let size = textureDimensions(tag_map);
     let capacity = size.x * size.y;
     let mask = capacity - 1u;
@@ -947,11 +948,11 @@ fn tag_map_tag(position: vec3<i32>) -> u32 {
             break;
         }
         if all(entry.xy == key) {
-            return entry.w;
+            return entry.wz;
         }
         index = (index + 1u) & mask;
     }
-    return EMPTY;
+    return vec2<u32>(EMPTY, 0u);
 }
 
 // The world's light at a face of a sub-grid, from the face's position and
@@ -964,20 +965,28 @@ fn tag_map_tag(position: vec3<i32>) -> u32 {
 // the point half a voxel in front of the face, whose voxel is the nearest of
 // the cells read, and reads every cell from that chunk's slot, whose shell
 // holds its neighbours' cells. A chunk above LOD level 0 reads its cells, `1 << L`
-// voxels wide, from its own minimum corner. A position the tag map doesn't
-// hold reads open sky with no lamps. A face never glows from the world's
+// voxels wide, from its own minimum corner. A tag with no slot reads its
+// levels from the tag, and under `SKY_COLOR` its sky light colour from the
+// entry. A position the tag map doesn't hold reads open sky with no lamps. A face never glows from the world's
 // lamps.
 @if(SUB_GRIDS)
 fn world_light(world_position: vec3<f32>, world_normal: vec3<f32>) -> LightLevels {
     let n = unit_normal(world_normal);
     let nearest = vec3<i32>(floor(world_position + n * 0.5));
     let chunk = nearest >> vec3<u32>(CHUNK_SHIFT);
-    let tag = tag_map_tag(chunk);
+    let entry = tag_map_entry(chunk);
+    let tag = entry.x;
     if tag == EMPTY {
         return LightLevels(15.0, 0.0, 0.0, vec3<f32>(1.0), vec3<f32>(1.0), vec3<f32>(1.0));
     }
     if (tag & HAS_SLOT) == 0u {
-        return tag_levels(tag);
+        var levels = tag_levels(tag);
+        @if(SKY_COLOR) {
+            if levels.sky > 0.0 {
+                levels.sky_color = unpack_color(entry.y, 7u, 127.0);
+            }
+        }
+        return levels;
     }
     // A coarse chunk's minimum corner is a multiple of its extent in
     // level-0 chunks, `1 << L`.
@@ -1004,9 +1013,12 @@ fn world_light(world_position: vec3<f32>, world_normal: vec3<f32>) -> LightLevel
 // is set, the voxel light of the world is capped the same way, so the lamps
 // of the world don't shine through the walls of a closed cabin. The face then
 // shows the larger of that voxel light and the voxel light of the sub-grid.
-// Its light colour is the colour the two mix to, each weighing its
-// `mixing_weight` at its level. The glow of the face comes from the sub-grid
-// alone.
+// Under `SKY_COLOR`, the capped voxel light of the world is also tinted by
+// the sky light colour of the sub-grid, since it reaches the face through
+// the same glass. The light colour of the face is the colour the two mix to,
+// each weighing its `mixing_weight` at its level. The sky light colour of the
+// face is the product of the two sky light colours. The glow of the face comes
+// from the sub-grid alone.
 fn sample_face_light(
     tag: u32,
     local_position: vec3<f32>,
@@ -1019,14 +1031,23 @@ fn sample_face_light(
         if (tag & SUB_GRID) != 0u {
             let world = world_light(world_position, world_normal);
             var world_voxel = world.voxel;
+            var world_color = world.voxel_color;
             if light_look.enclosure_caps_voxel == 1u {
                 world_voxel = min(world_voxel, own.sky);
+                @if(SKY_COLOR) {
+                    world_color *= own.sky_color;
+                    // Light of a colour the sky light of the sub-grid
+                    // passes none of stays out.
+                    if max(world_color.x, max(world_color.y, world_color.z)) <= 0.0 {
+                        world_voxel = 0.0;
+                    }
+                }
             }
-            var color = world.voxel_color;
+            var color = world_color;
             @if(LIGHT_COLOR) {
                 var mix = ColorMix(vec3<f32>(0.0), vec3<f32>(0.0));
                 if world_voxel > 0.0 {
-                    mix = mix_color(mix, world.voxel_color, world_voxel, 1.0);
+                    mix = mix_color(mix, world_color, world_voxel, 1.0);
                 }
                 if own.voxel > 0.0 {
                     mix = mix_color(mix, own.voxel_color, own.voxel, 1.0);

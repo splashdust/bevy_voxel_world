@@ -19,8 +19,17 @@
 //! light filters of the sub-grid as voxel light of the world meets those of
 //! the world, and hands on to component runs at a filter with a colour. The
 //! faces of the chunk and `grid(g).light_at` mix the light of the world with
-//! that light by the same rule. The enclosure of a sub-grid is sky light,
-//! which has no colour.
+//! that light by the same rule.
+//!
+//! The enclosure of a sub-grid is sky light, and it takes the colours of the
+//! filters its lines pass, as sky light of the world does. Its solve runs
+//! three component runs where its box holds a filter with a colour, or where
+//! a voxel takes direct sky through one, and the chunk holds a sky light
+//! colour, a slot and the sky colour bit of its tag as a world chunk does.
+//! The faces of the chunk and `grid(g).light_at` show the product of the sky
+//! light colours of the world and of the sub-grid. Where the enclosure caps
+//! the voxel light of the world, it also tints that light by the sky light
+//! colour of the sub-grid.
 //!
 //! # Inputs from the commit
 //!

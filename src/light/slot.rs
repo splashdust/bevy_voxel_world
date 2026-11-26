@@ -1530,6 +1530,28 @@ pub(crate) fn most_common_open_color(light: &ChunkLight, level: u8) -> u16 {
         .map_or(WHITE, |(color, _)| color)
 }
 
+/// Returns the most common packed sky light colour among the open voxels of
+/// the chunk lit by `light` that hold sky light. Where none holds sky light,
+/// it returns white.
+///
+/// Its cost grows with the open voxels of the chunk where its sky light
+/// colour varies.
+#[cfg(feature = "sub_grids")]
+pub(crate) fn most_common_open_sky_color(light: &ChunkLight) -> u16 {
+    if light.sky_color == ChunkColor::White {
+        return WHITE;
+    }
+    let Some(open) = open_voxels(light.inputs.opaque()) else {
+        return WHITE;
+    };
+    let mut counts = Vec::new();
+    count_sky_colors(light, &open, &mut counts);
+    counts
+        .into_iter()
+        .max_by_key(|(color, count)| (*count, std::cmp::Reverse(*color)))
+        .map_or(WHITE, |(color, _)| color)
+}
+
 /// Returns the most common level of `levels`, in steps of `precision`, among
 /// the voxels set in `voxels`. With no voxels, levels held as planes give 0.
 fn most_common_over(

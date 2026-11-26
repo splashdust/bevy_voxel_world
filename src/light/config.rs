@@ -664,21 +664,27 @@ pub enum SubGridSky {
     /// Which way up the sub-grid is changes nothing, so turning it solves
     /// nothing.
     ///
-    /// A line passes translucent voxels, and their light filters drop it.
-    /// The direct sky of a line through glass drops by the summed drops of
-    /// the filters on it, and each voxel takes the best of its six lines. So
-    /// clear glass in a windscreen lights the cabin under it as an opening
-    /// would, and a voxel in line with a side window has direct sky through
-    /// it. Sky light inside a sub-grid has no colour: a filter with a colour
-    /// drops it by the component it passes best. The voxel light of the
+    /// A line passes translucent voxels, and their light filters drop and
+    /// colour it. The direct sky of a line through glass drops by the summed
+    /// drops of the filters on it, colour by colour, and for each colour the
+    /// best of the six lines of a voxel wins. So clear glass in a windscreen
+    /// lights the cabin under it as an opening would, and a voxel in line
+    /// with a side window has direct sky through it. A red windscreen lights
+    /// the cabin red at full strength, as a red roof lights a floor in the
+    /// world. A face shows the product of the sky light colour of the world
+    /// and that of the sub-grid, so a red windscreen under a blue window of
+    /// the world shows light that passed both. The voxel light of the
     /// sub-grid takes the colour of the filters it passes, as in the world.
     ///
     /// The enclosure caps the voxel light of the world the same way, so a
     /// world lamp outside a closed cabin lights its outside and not its
     /// inside. The cap says how open a voxel is to the outside, not which
     /// way, so light from a world lamp beside the cabin still shows under an
-    /// opening in its roof. With sky light off no enclosure is solved, and
-    /// the voxel light of the world shows inside as it does under `World`.
+    /// opening in its roof. Where the enclosure caps the voxel light of the
+    /// world, it also tints that light by the sky light colour of the
+    /// sub-grid. So a world lamp beside a car with a red windscreen lights
+    /// the cabin red. With sky light off no enclosure is solved, and the
+    /// voxel light of the world shows inside as it does under `World`.
     ///
     /// It costs memory and edit time:
     ///

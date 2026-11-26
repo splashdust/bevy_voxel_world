@@ -876,11 +876,19 @@ impl<'a, C: VoxelWorldConfig> GridVoxels<'a, C> {
     /// An emissive voxel on a sub-grid lights only the sub-grid. The light of
     /// the world never shows it.
     ///
+    /// The sky light colour is the product of the sky light colour of the
+    /// world there and the sky light colour of the sub-grid, component by
+    /// component. So a red windscreen under a blue window of the world shows
+    /// light that passed both, which is darker than either colour alone.
+    ///
     /// Under [`SubGridSky::Enclosed`](crate::prelude::SubGridSky::Enclosed),
     /// the enclosure of the sub-grid caps the light of the world at an open
     /// voxel. It caps the sky light, and with sky light on it caps the voxel
     /// light too. So the inside of a closed cabin reads no sky, and the
     /// emissive voxels of the world don't light it through its walls. Where
+    /// enclosure caps the voxel light of the world, it also tints that light
+    /// by the sky light colour of the sub-grid. So a lamp of the world beside
+    /// a car with a red windscreen lights the cabin red. Where
     /// the sub-grid has no chunk, such as deep inside a hangar, the voxel is
     /// open where a line from it along an axis of the sub-grid leaves the
     /// sub-grid. Elsewhere it is closed in, which reads darker than the truth
@@ -927,13 +935,22 @@ impl<'a, C: VoxelWorldConfig> GridVoxels<'a, C> {
         };
         let capped = config.sub_grid_sky == crate::light::config::SubGridSky::Enclosed
             && !self.get_voxel(position).is_solid();
-        let world_voxel = if capped && caps_voxel {
-            world.voxel.min(own.sky)
+        let tints = capped && caps_voxel;
+        let (world_voxel, world_color) = if tints {
+            let tinted = multiply(world.voxel_color, own.sky_color);
+            // Light the colour of the sub-grid's sky passes none of stays
+            // out.
+            let voxel = if tinted.red.max(tinted.green).max(tinted.blue) > 0.0 {
+                world.voxel.min(own.sky)
+            } else {
+                0.0
+            };
+            (voxel, tinted)
         } else {
-            world.voxel
+            (world.voxel, world.voxel_color)
         };
         let voxel_color = crate::light::color::mix([
-            (world.voxel_color, world_voxel),
+            (world_color, world_voxel),
             (own.voxel_color, own.voxel),
         ]);
         let sky = if capped {
@@ -946,12 +963,18 @@ impl<'a, C: VoxelWorldConfig> GridVoxels<'a, C> {
             voxel: world_voxel.max(own.voxel),
             voxel_color,
             sky_color: if sky > 0.0 {
-                world.sky_color
+                multiply(world.sky_color, own.sky_color)
             } else {
                 LinearRgba::WHITE
             },
         })
     }
+}
+
+/// The product of the colours `a` and `b`, component by component.
+#[cfg(feature = "light_propagation")]
+fn multiply(a: LinearRgba, b: LinearRgba) -> LinearRgba {
+    LinearRgba::rgb(a.red * b.red, a.green * b.green, a.blue * b.blue)
 }
 
 /// Edits one grid of the voxel world `C`, from [`VoxelWorld::grid_mut`]. It

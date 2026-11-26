@@ -57,7 +57,7 @@ fn set_in(app: &mut App, entity: Entity, position: IVec3, voxel: WorldVoxel) {
 
 /// Each chunk showing its mesh, with its grid's entity (`None` for the
 /// world), its chunk position on that grid, and its tag.
-fn tags(app: &mut App) -> Vec<(Option<Entity>, IVec3, u32)> {
+pub(super) fn tags(app: &mut App) -> Vec<(Option<Entity>, IVec3, u32)> {
     app.world_mut()
         .query::<(&Chunk<LampWorld>, &MeshTag, Option<&ChildOf>)>()
         .iter(app.world())

@@ -9,5 +9,6 @@ mod sub_grid_colors;
 mod sub_grid_edits;
 mod sub_grid_filters;
 mod sub_grid_light;
+mod sub_grid_sky_colors;
 mod sub_grid_tags;
 mod tag_map;

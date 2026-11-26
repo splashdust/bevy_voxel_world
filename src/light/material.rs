@@ -140,8 +140,12 @@
 //! of that capped level and the voxel light level of the sub-grid, so the
 //! emissive voxels of the sub-grid add to those of the world. Under
 //! `LIGHT_COLOR`, the face shows the light colour that the two voxel lights
-//! mix to. The sun gate reads the capped sky. A face of a world chunk reads
-//! light as `sample_light` reads it.
+//! mix to. Under `SKY_COLOR`, the capped world voxel light is also tinted by
+//! the sky light colour of the sub-grid, a multiply per fragment of a face of
+//! a sub-grid, since it comes in through the same glass. The sky light colour
+//! of the face is the product of the sky light colours of the world and of
+//! the sub-grid. The sun gate reads the capped sky. A face of a world chunk
+//! reads light as `sample_light` reads it.
 //!
 //! `world_light` reads as `sample_light` would for a world face at the same
 //! place. A face on the grid of the world reads the voxel in front of it, and
