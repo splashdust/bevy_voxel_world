@@ -431,7 +431,15 @@ fn places_bar() -> impl Scene {
 // --- Turning settings -----------------------------------------------------------
 
 /// Chooses `option` of the setting at `index`, if that changes anything.
-fn apply(world: &mut TranslucencyWorld, panel: &mut Panel, index: usize, option: usize) {
+///
+/// It takes the `ResMut` itself, since reaching the config through it as
+/// `&mut` would mark the resource changed before any comparison.
+fn apply(
+    world: &mut ResMut<TranslucencyWorld>,
+    panel: &mut Panel,
+    index: usize,
+    option: usize,
+) {
     panel.explained = Some(index);
     let mut settings = world.settings.clone();
     SETTINGS[index].set(&mut settings, panel.glass(), option);
