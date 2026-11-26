@@ -97,6 +97,16 @@ fn removing_a_propagated_not_shadow_caster_from_an_ancestor_leaves_it_on_glass()
     app.update();
     app.update();
     assert!(app.world().get::<NotShadowCaster>(chunk).is_some());
+    // It reaches the cutout child too, and the glass keeps its own.
+    let cast_none = |mode: &str, over| (mode.to_string(), true, over);
+    assert_eq!(
+        child_shadows(&mut app, chunk),
+        vec![
+            cast_none("Blend", true),
+            cast_none("Mask(0.5)", false),
+            cast_none("Multiply", true),
+        ]
+    );
 
     app.world_mut()
         .entity_mut(chunk)

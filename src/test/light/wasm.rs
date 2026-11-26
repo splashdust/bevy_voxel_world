@@ -66,7 +66,10 @@ fn a_single_voxel_edits_light_lands_within_2_frames() {
     let mut frames = 0;
     while !settled_but(&mut app, None) {
         frames += 1;
-        assert!(frames <= 2, "the edit's light hasn't landed by frame 2");
+        assert!(
+            frames <= 2,
+            "the light of the edit hasn't landed by frame 2"
+        );
         framed_update(&mut app);
     }
     assert_matches(
@@ -105,7 +108,7 @@ fn a_big_edit_relights_within_the_budget_each_frame_give_or_take_one_relight() {
     let mut frames = 1;
     while !settled_but(&mut app, None) {
         frames += 1;
-        assert!(frames < 1000, "the bomb's light never settled");
+        assert!(frames < 1000, "the light of the bomb never settled");
         app.update();
     }
 
@@ -175,7 +178,10 @@ fn a_single_voxel_edits_coloured_light_lands_within_2_frames() {
     let mut frames = 0;
     while !settled_but(&mut app, None) {
         frames += 1;
-        assert!(frames <= 2, "the edit's light hasn't landed by frame 2");
+        assert!(
+            frames <= 2,
+            "the light of the edit hasn't landed by frame 2"
+        );
         framed_update(&mut app);
     }
     let (reach, shape, precision) = COLOURED_REACH;
@@ -206,7 +212,7 @@ fn a_big_edit_in_coloured_light_relights_within_the_budget_each_frame_give_or_ta
     let mut frames = 1;
     while !settled_but(&mut app, None) {
         frames += 1;
-        assert!(frames < 1000, "the bomb's light never settled");
+        assert!(frames < 1000, "the light of the bomb never settled");
         app.update();
     }
 
@@ -292,7 +298,10 @@ fn a_single_voxel_edit_beside_coloured_glass_lands_within_2_frames() {
     let mut frames = 0;
     while !settled_but(&mut app, None) {
         frames += 1;
-        assert!(frames <= 2, "the edit's light hasn't landed by frame 2");
+        assert!(
+            frames <= 2,
+            "the light of the edit hasn't landed by frame 2"
+        );
         framed_update(&mut app);
     }
     assert_glass_on_the_reference(&mut app, &edit);
@@ -322,7 +331,7 @@ fn a_big_edit_among_coloured_glass_relights_within_the_budget_each_frame_give_or
     let mut frames = 1;
     while !settled_but(&mut app, None) {
         frames += 1;
-        assert!(frames < 1000, "the bomb's light never settled");
+        assert!(frames < 1000, "the light of the bomb never settled");
         app.update();
     }
 

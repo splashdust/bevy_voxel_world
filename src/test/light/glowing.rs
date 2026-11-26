@@ -199,7 +199,7 @@ fn settles_on_the_reference(
     assert!(checked.contains(&IVec3::ZERO));
     let mut wrong = Vec::new();
     for chunk in checked {
-        for (p, levels) in chunk_light(&mut app, chunk).expect("the chunk's light") {
+        for (p, levels) in chunk_light(&mut app, chunk).expect("the light of the chunk") {
             let (level, color) = if reference.holds(p) {
                 (reference.read(reference.voxel_at(p)), reference.color_at(p))
             } else {

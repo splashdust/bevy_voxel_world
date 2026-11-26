@@ -22,8 +22,8 @@ pub(super) const LEAVES: u8 = 4;
 pub(super) const GLASS: u8 = 5;
 /// Glass that drops light by 2 levels for each voxel crossed.
 pub(super) const DIM_GLASS: u8 = 6;
-/// Glass coloured red that drops light by 1 level, which acts by its dim
-/// alone.
+/// Glass coloured red that drops red light by 1 level, and green and blue by
+/// more.
 pub(super) const RED_GLASS: u8 = 7;
 /// Water that drops light by 0.2 levels for each voxel crossed.
 pub(super) const WATER: u8 = 8;
@@ -270,7 +270,7 @@ pub(super) fn fully_loaded(app: &mut App) -> Vec<IVec3> {
         .collect();
     assert!(
         loaded.contains(&IVec3::ZERO),
-        "the origin's box isn't loaded"
+        "the box around the origin isn't loaded"
     );
     loaded
 }
@@ -295,7 +295,7 @@ pub(super) fn assert_matches(
 ) {
     let mut wrong = Vec::new();
     for chunk in fully_loaded(app) {
-        for (p, levels) in chunk_light(app, chunk).expect("the chunk's light") {
+        for (p, levels) in chunk_light(app, chunk).expect("the light of the chunk") {
             let expected = match kind {
                 Kind::Sky => reference.sky_at(p),
                 Kind::Voxel => reference.voxel_at(p),
@@ -494,7 +494,7 @@ fn a_chunk_with_no_light_filter_in_its_light_box_lights_as_without_translucency(
 }
 
 #[test]
-fn a_coloured_light_filter_dims_light_by_its_dim_alone() {
+fn sky_light_behind_a_coloured_filter_reads_the_level_of_its_dim_alone() {
     let red = |p: IVec3| match hall(p) {
         WorldVoxel::Solid(DIM_GLASS) => WorldVoxel::Solid(RED_GLASS),
         voxel => voxel,

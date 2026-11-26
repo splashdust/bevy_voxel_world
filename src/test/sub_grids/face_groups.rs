@@ -120,15 +120,19 @@ fn run<T: 'static>(
         .unwrap()
 }
 
-/// Runs `app` until every chunk has been Ready for a few frames in a row.
+/// Runs `app` until it has chunks, and every chunk has been Ready for a few
+/// frames in a row.
 fn settle(app: &mut App) {
     let mut frames = 0;
     update_until(app, "every chunk to be ready", |app| {
-        let ready = app
+        let states: Vec<ChunkStatus> = app
             .world_mut()
             .query::<&ChunkStateOf<HullWorld>>()
             .iter(app.world())
-            .all(|state| state.status() == ChunkStatus::Ready);
+            .map(|state| state.status())
+            .collect();
+        let ready = !states.is_empty()
+            && states.iter().all(|status| *status == ChunkStatus::Ready);
         frames = if ready { frames + 1 } else { 0 };
         frames >= 5
     });

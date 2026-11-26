@@ -475,6 +475,17 @@ fn in_the_wasm_mode_at_most_one_resort_starts_a_frame_nearest_chunk_first() {
         started.len() == chunks.len()
     });
     assert_eq!(started[0], IVec3::ZERO, "the nearest chunk resorted first");
+    // Each later resort starts on a chunk no nearer the camera than the one
+    // before it.
+    let distance = |position: &IVec3| {
+        let min = (*position * 32).as_vec3();
+        camera.clamp(min, min + 32.0).distance(camera)
+    };
+    let distances: Vec<f32> = started.iter().map(distance).collect();
+    assert!(
+        distances.is_sorted(),
+        "resorts started out of order: {started:?} at {distances:?}"
+    );
     update_until(&mut app, "every chunk to show its resort", |app| {
         chunks
             .iter()

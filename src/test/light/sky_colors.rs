@@ -204,7 +204,7 @@ fn fully_loaded(app: &mut App) -> Vec<IVec3> {
         .collect();
     assert!(
         loaded.contains(&IVec3::ZERO),
-        "the origin's box isn't loaded"
+        "the box around the origin isn't loaded"
     );
     loaded
 }
@@ -223,7 +223,7 @@ pub(super) fn assert_matches(
     let mut wrong_colors = Vec::new();
     let mut tinted = 0;
     for chunk in fully_loaded(app) {
-        for (p, levels) in chunk_light(app, chunk).expect("the chunk's light") {
+        for (p, levels) in chunk_light(app, chunk).expect("the light of the chunk") {
             let expected = reference.sky_at(p) as u32;
             let read = (levels.sky * top_of(precision) as f32 / 15.0).round() as u32;
             if read != expected {
