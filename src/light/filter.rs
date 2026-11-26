@@ -153,6 +153,18 @@ pub(crate) fn rounds(levels: f32, reach: u32) -> u32 {
     (levels * (reach + 1) as f32 / 15.0).round() as u32
 }
 
+/// Returns how many rounds a drop of `levels` takes in a coarse chunk whose
+/// cells are `width` voxels wide, for light of `reach` counted in voxels:
+/// `round(levels × (reach + 1) / (15 × width))`.
+///
+/// A round of a coarse chunk crosses `width` voxels, so it drops `width`
+/// times the levels a round drops at level 0. For example, a cell 2 voxels
+/// wide of `dim(2.0)` drops 4 levels, which light of reach 14 takes 2 rounds
+/// to drop at level 1, as one voxel of it takes at level 0.
+pub(crate) fn rounds_in_cells(levels: f32, reach: u32, width: u32) -> u32 {
+    (levels * (reach + 1) as f32 / (15.0 * width as f32)).round() as u32
+}
+
 /// How one run of the kernel meets the voxels of a light filter.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub(crate) enum Pass {
@@ -223,14 +235,22 @@ impl Pass {
 /// `log₀.₇(light_c)` for the share of the run in that component. For
 /// example, white light at red glass of `srgb(1.0, 0.5, 0.5)` and no dim
 /// hands on red at once, and green and blue each about 4.4 levels later.
+///
+/// The voxel is a cell `width` voxels wide, 1 at level 0. A cell drops by
+/// the filter `width` times, and by the share of the run once, in rounds
+/// that cross `width` voxels each (see [`rounds_in_cells`]).
 pub(crate) fn hand_off_rounds(
     filter: &LightFilter,
     light: [f32; 3],
     reach: u32,
+    width: u32,
 ) -> [Option<u32>; 3] {
     let (passed, drops) = (filter.components(), filter.drops());
     std::array::from_fn(|c| {
-        (light[c] * passed[c] > 0.0).then(|| rounds(drops[c] + light[c].log(0.7), reach))
+        (light[c] * passed[c] > 0.0).then(|| {
+            let levels = drops[c] * width as f32 + light[c].log(0.7);
+            rounds_in_cells(levels, reach, width)
+        })
     })
 }
 

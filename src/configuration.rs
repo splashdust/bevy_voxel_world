@@ -26,8 +26,23 @@ pub type VoxelLookupFn<I = u8> =
 pub type LodLevel = u8;
 /// Makes the voxel lookup function for one chunk.
 ///
-/// It is given the chunk's position in level-0 chunks, its LOD level, and its
-/// previous data if the chunk was generated before.
+/// It is given the position of the chunk in level-0 chunks, its LOD level,
+/// and the previous data of the chunk if it was generated before.
+///
+/// # Above level 0
+///
+/// At LOD level `L`, the voxel a lookup returns stands for a cell `1 << L`
+/// voxels wide, for meshing and for light. So a pane of glass or a canopy
+/// one voxel thick shows far away only where a lookup lands on it. A
+/// generator that wants thin glass and canopies to last far away thickens
+/// them at the levels it is given. A cell of a translucent material dims
+/// light as much as the voxels it stands for.
+///
+/// The padding of a chunk is the ring of voxels just outside it, which the
+/// mesher reads to decide the faces at its border. A face of a translucent
+/// voxel beside `Unset` shows, so padding left `Unset` gives a translucent
+/// voxel at the border its outer face, as a skirt. A generator that wants no
+/// skirt returns the translucent voxel in the padding too.
 pub type VoxelLookupDelegate<I = u8> =
     Box<dyn Fn(IVec3, LodLevel, Option<ChunkData<I>>) -> VoxelLookupFn<I> + Send + Sync>;
 

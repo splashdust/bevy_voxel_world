@@ -1078,7 +1078,7 @@ pub(crate) fn solve_voxel_colors<I>(
         }
         let light = unpack(color).to_f32_array_no_alpha();
         for (round, filter, row, z) in run(color, light, &seeds, &[]) {
-            let after = hand_off_rounds(&filter, light, reach);
+            let after = hand_off_rounds(&filter, light, reach, 1);
             for ((_, arrivals), after) in components.iter_mut().zip(after) {
                 if let Some(after) = after {
                     arrivals.push((round + after, row, z));

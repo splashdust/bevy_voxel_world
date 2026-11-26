@@ -362,10 +362,10 @@ impl<C: VoxelWorldConfig> LightSettings<C> {
             |cell: UVec3| route.and_then(|route| route.coarse_cell(chunk.entity, cell));
         let tag = work.coarse_levels(chunk.entity);
         let levels = copy(cell).or(tag)?;
-        if coarse::cell_is_open(chunk, cell) {
+        if coarse::cell_is_open(chunk, cell, &self.task.filters) {
             return Some(levels);
         }
-        // A solid cell's own texel holds light only for a lamp.
+        // An opaque cell holds light in its own texel only for a lamp.
         if copy(cell).is_some_and(|levels| levels.voxel > 0.0) {
             return Some(levels);
         }
@@ -379,7 +379,7 @@ impl<C: VoxelWorldConfig> LightSettings<C> {
             IVec3::NEG_Z,
         ] {
             let neighbour = (cell.as_ivec3() + offset).as_uvec3();
-            if coarse::cell_is_open(chunk, neighbour) {
+            if coarse::cell_is_open(chunk, neighbour, &self.task.filters) {
                 let levels = copy(neighbour).or(tag).unwrap_or_default();
                 brightest = brighter(brightest, levels);
             }
@@ -717,6 +717,8 @@ fn edit_systems<C: VoxelWorldConfig>() -> ScheduleConfigs<ScheduleSystem> {
 ///   chunks are worked out again. The forgotten positions refill as sky
 ///   probes read them again. A first light filter with a colour, or the last
 ///   one losing it, switches the world between white and coloured light.
+///   The change also solves again the coarse chunks whose light read a
+///   material whose filter changed.
 /// - Making a material translucent or opaque changes which voxels block
 ///   light, which only the voxels tell. The chunks holding a solid voxel
 ///   generate again, and light starts over as after `reset_light`.
@@ -1065,7 +1067,10 @@ pub(crate) fn follow_config<C: VoxelWorldConfig>(
         }
         work.solve_coarse_again();
     } else {
-        if emission_differs {
+        // Making a material translucent or opaque generates its chunks
+        // again, coarse ones included, so only a change of filters alone
+        // solves coarse chunks again here.
+        if emission_differs || filter_change == filter::FilterChange::Filters {
             work.solve_coarse_holding(&old, &settings.task);
         }
 

@@ -917,6 +917,13 @@ fn a_translucent_face_beside_unset_shows() {
 }
 
 #[test]
+fn a_translucent_face_beside_unset_shows_in_a_coarse_chunk() {
+    let meshes = mesh_at_level(WorldVoxel::Unset, &[(IVec3::splat(3), GLASS)], 2);
+
+    assert_eq!(quads_of(&meshes, GLASS).len(), 6);
+}
+
+#[test]
 fn a_material_listed_twice_takes_its_first_entry() {
     let materials =
         MeshingMaterials::of_table(Arc::new(MaterialTable::of_translucent(vec![

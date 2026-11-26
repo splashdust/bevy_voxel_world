@@ -142,7 +142,7 @@ use bevy::tasks::{AsyncComputeTaskPool, Task};
 use futures_lite::future;
 
 use super::census::{Cause, ChangeCensus};
-use super::coarse::{emission_changed, CoarseSolved};
+use super::coarse::{materials_changed, CoarseSolved};
 use super::color::{unpack, EmissionTable};
 use super::faces::{could_reach_sooner, Face};
 use super::fill::open_cells;
@@ -279,7 +279,8 @@ struct LandedCoarse<I> {
     /// The levels that its tag holds without a slot, as in a texel, with the
     /// light colour of its tag.
     levels: LightLevels,
-    /// The solid materials its cells hold, as its solve noted them.
+    /// The materials its light read, as its solve noted them: see
+    /// [`CoarseSolved::materials`].
     materials: Box<[I]>,
 }
 
@@ -504,6 +505,16 @@ impl<C: VoxelWorldConfig> LightWork<C> {
         self.coarse.get(&entity).map(|landed| landed.levels)
     }
 
+    /// Returns how many coarse chunks whose light has landed noted
+    /// `material`.
+    #[cfg(test)]
+    pub fn coarse_noting(&self, material: C::MaterialIndex) -> usize {
+        self.coarse
+            .values()
+            .filter(|landed| landed.materials.contains(&material))
+            .count()
+    }
+
     /// Queues every coarse chunk whose light has landed to be solved again
     /// from its published voxels, after a change of precision.
     ///
@@ -521,9 +532,9 @@ impl<C: VoxelWorldConfig> LightWork<C> {
     }
 
     /// Queues every coarse chunk whose light has landed to be solved again
-    /// from its published voxels, if it holds a material whose entry in the
-    /// emissive list differs between `old` and `new`, in level or in light
-    /// colour.
+    /// from its published voxels, if its light read a material that `old`
+    /// and `new` treat differently: one whose entry in the emissive list
+    /// differs in level or in light colour, or whose light filter differs.
     ///
     /// The old light of each chunk shows until its new light lands. A coarse
     /// chunk whose light is still to land, or which is queued or being solved
@@ -540,7 +551,7 @@ impl<C: VoxelWorldConfig> LightWork<C> {
             .chain(self.coarse_running.iter().map(|(_, entity, _)| *entity))
             .collect();
         for (entity, landed) in &self.coarse {
-            if !waiting.contains(entity) && emission_changed(&landed.materials, old, new)
+            if !waiting.contains(entity) && materials_changed(&landed.materials, old, new)
             {
                 self.coarse_queue.push((landed.key, *entity));
             }
@@ -1893,9 +1904,10 @@ impl<C: VoxelWorldConfig> Relights<C> {
             let levels = LightLevels::of_steps(sky, voxel, solved.precision)
                 .with_voxel_color(unpack(solved.color.tag));
             // Whether the light was solved before a change of precision, or
-            // before a change to the emission of a material the chunk holds.
+            // before a change to the emission or the light filter of a
+            // material the light of the chunk read.
             let stale = solved.precision != settings.task.precision
-                || emission_changed(&solved.materials, &solved.settings, &settings.task);
+                || materials_changed(&solved.materials, &solved.settings, &settings.task);
             work.coarse.insert(
                 entity,
                 LandedCoarse {

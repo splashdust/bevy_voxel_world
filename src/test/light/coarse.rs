@@ -30,6 +30,7 @@ struct CoarseWorld {
     hints: Option<KeyHints>,
     light: LightPropagation,
     emissive: Vec<(u8, Emission)>,
+    translucent: Vec<(u8, Translucency)>,
     /// Holds back the lookups that the chunk task at the position of the hold
     /// makes in its padding, at any LOD level.
     hold: Option<Arc<Hold>>,
@@ -53,6 +54,7 @@ impl Default for CoarseWorld {
                 ..default()
             },
             emissive: Vec::new(),
+            translucent: Vec::new(),
             hold: None,
             protected: 1,
         }
@@ -133,6 +135,10 @@ impl VoxelWorldConfig for CoarseWorld {
 
     fn emissive_materials(&self) -> Vec<(Self::MaterialIndex, Emission)> {
         self.emissive.clone()
+    }
+
+    fn translucent_materials(&self) -> Vec<(Self::MaterialIndex, Translucency)> {
+        self.translucent.clone()
     }
 }
 
@@ -1167,4 +1173,78 @@ fn coarse_copy_bytes_count_the_copies_of_colour_slots() {
     // One coarse chunk holds a colour slot, which copies 34³ texels of 2 bytes
     // each.
     assert_eq!(colored, white + 34 * 34 * 34 * 2);
+}
+
+/// Glass that drops light by 2 levels for each voxel crossed, until a test
+/// changes its filter.
+const DIM_GLASS: u8 = 10;
+
+/// The slab and shaft of [`slab_and_shaft`] with a pane of [`DIM_GLASS`]
+/// 4 voxels thick floating at y = 20 over part of the slab, in [`ABOVE`]
+/// and clear of the padding of its neighbours.
+fn glass_over_slab(p: IVec3) -> WorldVoxel {
+    let pane =
+        (80..96).contains(&p.x) && (20..24).contains(&p.y) && (16..48).contains(&p.z);
+    if pane {
+        WorldVoxel::Solid(DIM_GLASS)
+    } else {
+        slab_and_shaft(p)
+    }
+}
+
+/// A voxel under the pane of [`glass_over_slab`] and above the slab.
+const UNDER_GLASS: IVec3 = IVec3::new(88, 16, 32);
+
+fn glass_world(dim: f32) -> CoarseWorld {
+    CoarseWorld {
+        scene: Arc::new(glass_over_slab),
+        translucent: vec![(
+            DIM_GLASS,
+            Translucency::blended().with_light_filter(LightFilter::dim(dim)),
+        )],
+        ..default()
+    }
+}
+
+fn coarse_noting(app: &App, material: u8) -> usize {
+    app.world()
+        .resource::<crate::light::relight::LightWork<CoarseWorld>>()
+        .coarse_noting(material)
+}
+
+#[test]
+fn a_change_of_a_light_filter_solves_again_exactly_the_coarse_chunks_that_noted_it() {
+    let mut app = emission_app(glass_world(2.0));
+    until_still(&mut app);
+    let dimmed = sky_at(&mut app, UNDER_GLASS);
+    let far = light_at(&mut app, FAR_FROM_LAMP);
+    assert!(
+        dimmed > 0.0 && dimmed < 15.0,
+        "the pane dims the sky to {dimmed}"
+    );
+    let noting = coarse_noting(&app, DIM_GLASS);
+    assert!(
+        noting >= 1,
+        "the coarse chunk holding the pane notes its glass"
+    );
+    let solves = coarse_solves(&app);
+
+    app.world_mut().resource_mut::<CoarseWorld>().translucent = vec![(
+        DIM_GLASS,
+        Translucency::blended().with_light_filter(LightFilter::dim(0.0)),
+    )];
+    app.update();
+    assert!(
+        !light_is_settled(&mut app),
+        "the coarse solves are waited for"
+    );
+    update_until(&mut app, "the clear glass to let the sky through", |app| {
+        sky_at(app, UNDER_GLASS) > dimmed && light_is_settled(app)
+    });
+    for _ in 0..20 {
+        app.update();
+    }
+    assert_eq!(sky_at(&mut app, UNDER_GLASS), 15.0);
+    assert_eq!(coarse_solves(&app), solves + noting as u64);
+    assert_eq!(light_at(&mut app, FAR_FROM_LAMP), far);
 }
