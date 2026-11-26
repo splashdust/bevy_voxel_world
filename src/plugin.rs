@@ -577,8 +577,10 @@ where
     /// crate calls it the first time a chunk shows translucent faces. It calls
     /// it again each time the material of the world changes, so the variants
     /// follow your edits, for a material added by hand through
-    /// [`VoxelWorldMaterialHandle`] too. A change of `alpha_to_coverage` calls
-    /// it once more for cutout faces.
+    /// [`VoxelWorldMaterialHandle`] too. The variants take an edit one frame
+    /// after the material does, since the crate learns of the edit from the
+    /// asset events of that frame. A change of `alpha_to_coverage` calls it
+    /// once more for cutout faces.
     ///
     /// A world whose material is `StandardMaterial` needs no closure, since
     /// the crate copies the material and sets its `alpha_mode`. Any other
