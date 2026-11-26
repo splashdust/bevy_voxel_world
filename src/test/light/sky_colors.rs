@@ -361,17 +361,19 @@ fn water_takes_more_of_its_colour_the_deeper_light_goes() {
 
 #[test]
 fn sky_color_is_white_wherever_sky_light_is_0() {
-    let mut app = settled(world(red_roof, 30, LightPrecision::Steps16));
-    let mut dark = 0;
+    // At reach 14, sky light through the stained windows of the hall dies
+    // out in the air of the hall.
+    let mut app = settled(world(stained_hall, 14, LightPrecision::Steps16));
+    let mut dark_open = 0;
     for chunk in fully_loaded(&mut app) {
         for (p, levels) in chunk_light(&mut app, chunk).expect("light") {
             if levels.sky == 0.0 {
-                dark += 1;
+                dark_open += (stained_hall(p) == WorldVoxel::Air) as u32;
                 assert_eq!(levels.sky_color, LinearRgba::WHITE, "at {p}");
             }
         }
     }
-    assert!(dark > 0);
+    assert!(dark_open > 0, "no voxel of air without sky light");
     // Inside the stone of the ground, through `light_at`.
     let stone = levels(&mut app, IVec3::new(12, 0, 12));
     assert_eq!(stone.sky, 0.0);
@@ -422,7 +424,7 @@ fn view_lights(app: &App) -> HashMap<GridKey, Arc<ChunkLight>> {
 
 #[test]
 fn a_world_whose_filters_lack_a_colour_stores_no_sky_colour_and_runs_sky_light_once() {
-    let mut app = settled(world(colourless, 30, LightPrecision::Steps16));
+    let mut app = settled(colourless_world());
     let (component_runs, solves) = sky_runs(&app);
     assert!(solves > 0);
     assert_eq!(component_runs, 0);
