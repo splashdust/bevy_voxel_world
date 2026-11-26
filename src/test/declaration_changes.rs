@@ -529,7 +529,11 @@ fn making_a_material_translucent_regenerates_nearest_first_and_keeps_the_old_loo
         let new = names(&[AlphaMode::Mask(0.5), AlphaMode::Blend, AlphaMode::Multiply]);
         assert!(mesh.is_some(), "the chunk showed no opaque mesh");
         if mesh.as_ref() == Some(&old_mesh) {
-            assert_ne!(modes, new, "the new faces showed with the old mesh");
+            assert_eq!(
+                modes,
+                names(&[AlphaMode::Mask(0.5), AlphaMode::Multiply]),
+                "the old mesh showed without the old faces"
+            );
         }
         modes == new
     });
@@ -555,6 +559,23 @@ fn making_a_material_translucent_regenerates_nearest_first_and_keeps_the_old_loo
     );
 }
 
+/// The positions of the opaque mesh of `chunk`, sorted.
+fn opaque_positions(app: &App, chunk: Entity) -> Vec<[u32; 3]> {
+    let mesh = app.world().get::<Mesh3d>(chunk).expect("an opaque mesh");
+    let mesh = app.world().resource::<Assets<Mesh>>().get(&mesh.0).unwrap();
+    let Some(bevy::mesh::VertexAttributeValues::Float32x3(positions)) =
+        mesh.attribute(Mesh::ATTRIBUTE_POSITION)
+    else {
+        panic!("the opaque mesh has no positions");
+    };
+    let mut positions: Vec<[u32; 3]> = positions
+        .iter()
+        .map(|position| position.map(f32::to_bits))
+        .collect();
+    positions.sort();
+    positions
+}
+
 #[test]
 fn making_a_material_opaque_regenerates_it_as_stone() {
     let mut app = settled(DrawWorld::default());
@@ -565,11 +586,22 @@ fn making_a_material_opaque_regenerates_it_as_stone() {
     update_until(&mut app, "the leaves to draw opaque", |app| {
         child_alpha_modes(app, chunk) == names(&[AlphaMode::Blend, AlphaMode::Multiply])
     });
+    settle(&mut app);
 
     assert!(arrived_after::<ChunkPublished<DrawWorld>>(
         &app, SURFACE, start
     ));
-    assert!(app.world().get::<Mesh3d>(chunk).is_some());
+    // The opaque mesh now holds the faces of the leaves, as in a world that
+    // never declared them translucent.
+    let mut opaque = settled(DrawWorld {
+        leaves: None,
+        ..default()
+    });
+    let stone = chunk_entity(&mut opaque, SURFACE);
+    assert_eq!(
+        opaque_positions(&app, chunk),
+        opaque_positions(&opaque, stone)
+    );
 }
 
 /// Holds the chunk map of `app` for reading, so the data of finished tasks
