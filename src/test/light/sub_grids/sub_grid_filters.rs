@@ -314,3 +314,21 @@ fn enclosure_closes_in_a_glass_voxel_of_a_closed_cabin_as_it_does_the_air_beside
     );
     assert_eq!(read, vec![0.0, 0.0], "in the glass and beside it");
 }
+
+#[test]
+fn a_voxel_where_a_glass_hangar_has_no_chunk_reads_closed_in() {
+    let mut app = app(glass_sky());
+    settle(&mut app, "the world to settle");
+    // A hollow box of dimming glass whose middle chunk position holds no
+    // voxel of it, so the sub-grid has no chunk there.
+    let (min, max) = (IVec3::ZERO, IVec3::splat(100));
+    let walls: Vec<IVec3> = hollow(min, max).into_iter().collect();
+    let entity = spawn_voxels(
+        &mut app,
+        Transform::from_xyz(-50.0, 4.0, -50.0),
+        with_panes(std::iter::empty(), &walls, DIM_GLASS),
+    );
+    settle_light(&mut app, "the hangar to settle");
+    let read = grid_light(&mut app, entity, &[IVec3::splat(48)])[0];
+    assert_eq!(read.sky, 0.0, "{read:?}");
+}

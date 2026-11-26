@@ -796,9 +796,10 @@ impl<C: VoxelWorldConfig> LightSettings<C> {
     /// Whether enclosure closes in the voxel at `position` of the sub-grid
     /// `grid`, in a chunk position where the sub-grid has no chunk: whether,
     /// under [`SubGridSky::Enclosed`], every line along the sub-grid's axes
-    /// from it meets one of its voxels. Such a voxel holds no light of its
-    /// own, and sky spreading from an opening within sky reach of it is
-    /// left out, so it reads darker than the truth there, never brighter.
+    /// from it meets one of its voxels, opaque or translucent. Such a voxel
+    /// holds no light of its own. Sky spreading from an opening within sky
+    /// reach of it is left out, and so is sky through glass, so it reads
+    /// darker than the truth there, never brighter.
     pub fn closed_in_at(&self, grid: GridId, position: IVec3) -> bool {
         let view = self.view.read();
         let Some(lines) = view.lines.as_ref() else {
@@ -807,7 +808,7 @@ impl<C: VoxelWorldConfig> LightSettings<C> {
         // A sub-grid with no record has no voxels to close anything in.
         lines
             .get(&grid)
-            .is_some_and(|lines| !lines.record.open_lines(position, |_| false).any())
+            .is_some_and(|lines| !lines.record.has_clear_line(position))
     }
 }
 

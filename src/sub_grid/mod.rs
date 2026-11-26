@@ -894,8 +894,9 @@ impl<'a, C: VoxelWorldConfig> GridVoxels<'a, C> {
     /// each level is 0.7 times as bright as the one above it. Where
     /// the sub-grid has no chunk, such as deep inside a hangar, the voxel is
     /// open where a line from it along an axis of the sub-grid leaves the
-    /// sub-grid. Elsewhere it is closed in, which reads darker than the truth
-    /// within sky light reach of an opening.
+    /// sub-grid without meeting any of its voxels, glass included. Elsewhere
+    /// it is closed in, which reads darker than the truth within sky light
+    /// reach of an opening or behind glass.
     ///
     /// Returns `None` when the world has no light propagation, or where
     /// `VoxelWorld::light_at` says nothing of the world voxel.

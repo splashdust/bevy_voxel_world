@@ -255,6 +255,14 @@ impl ChunkLines {
         self.masks[axis.index()][line.x as usize] & (1 << line.y) != 0
     }
 
+    /// Whether the line at `line` across `axis` holds a light filter and no
+    /// opaque voxel.
+    pub fn filters(&self, axis: Axis, line: UVec2) -> bool {
+        self.filtered.as_ref().is_some_and(|filtered| {
+            filtered.masks[axis.index()][line.x as usize] & (1 << line.y) != 0
+        })
+    }
+
     pub fn is_empty(&self) -> bool {
         self.masks.iter().flatten().all(|word| *word == 0) && self.filtered.is_none()
     }
@@ -410,6 +418,23 @@ impl LineRecord {
         open
     }
 
+    /// Whether a line from the voxel at grid position `voxel`, in a chunk
+    /// position where the sub-grid has no chunk, leaves the sub-grid without
+    /// meeting any of its voxels, opaque or translucent.
+    ///
+    /// Light reads such a voxel only through these lines, with no drop or
+    /// tint, so a line through glass counts as closed. The voxel then reads
+    /// darker than the truth behind glass, never brighter.
+    pub fn has_clear_line(&self, voxel: IVec3) -> bool {
+        Direction::ALL.into_iter().any(|direction| {
+            let (along, across) = direction.axis.split(voxel);
+            let chunk_along = along >> CHUNK_SHIFT;
+            let past = (direction.axis, across, chunk_along, direction.positive);
+            !self.row_holds_past(past.0, past.1, past.2, past.3)
+                && !self.row_filters_past(past.0, past.1, past.2, past.3)
+        })
+    }
+
     fn line_is_open(
         &self,
         voxel: IVec3,
@@ -517,6 +542,33 @@ impl LineRecord {
             (chunk_along + 1..=max).any(holds)
         } else {
             (min..chunk_along).any(holds)
+        }
+    }
+
+    /// Whether a chunk of the row along `axis` through `across`, past the one
+    /// at `chunk_along` in the given direction, holds a light filter on the
+    /// row with no opaque voxel.
+    fn row_filters_past(
+        &self,
+        axis: Axis,
+        across: IVec2,
+        chunk_along: i32,
+        positive: bool,
+    ) -> bool {
+        let Some((min, max)) = self.bounds else {
+            return false;
+        };
+        let (row, line) = Row { axis, across }.chunk_line();
+        let (min, max) = (axis.split(min).0, axis.split(max).0);
+        let filters = |c: i32| {
+            self.chunks
+                .get(&axis.join(c, row))
+                .is_some_and(|lines| lines.filters(axis, line))
+        };
+        if positive {
+            (chunk_along + 1..=max).any(filters)
+        } else {
+            (min..chunk_along).any(filters)
         }
     }
 
