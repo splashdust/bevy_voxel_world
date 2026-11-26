@@ -55,7 +55,8 @@ pub const TEXTURE: &str = "translucency_texture.png";
 pub const TILE_COUNT: u32 = 24;
 
 // Tiles of `TEXTURE`, from the top. Most materials have a tile of their own,
-// at the index of the material plus 2, after the grass top and side.
+// at the index of the material plus 1. Grass takes tile 0 for its top and
+// tile 1 for its sides.
 const TILE_GRASS_TOP: u32 = 0;
 const TILE_GRASS_SIDE: u32 = 1;
 

@@ -208,7 +208,7 @@ Other `VoxelWorldConfig` methods that matter with LOD levels:
 
 - `chunk_data_shape` and `chunk_meshing_shape` can be used for sampling a level more or less densely than the default.
 - `voxel_lookup_delegate` is called with world positions, so it works unchanged at every level.
-- `chunk_meshing_delegate` builds its mesh as for a level-0 chunk, and the crate scales it to the chunk's size. A custom mesher should scale its own texture coordinates with `scale_texture_coordinates`.
+- `chunk_meshing_delegate` builds its mesh as for a level-0 chunk, and the crate scales it to the chunk's size. `generate_chunk_mesh` already scales its texture coordinates by the LOD level. A custom mesher that builds its own mesh should scale its texture coordinates with `scale_texture_coordinates`.
 - `chunk_fill_hint` is an opt-in optimization that lets a world hint at the contents of a chunk. By hinting that a chunk is all air or all one material, the chunk streaming policy can decide to skip over it, or to stop at it when the material is opaque, thereby avoiding unnecessary work.
 
 The consuming code is responsible for hiding seams between levels. `examples/noise_terrain_lod.rs` streams terrain 500 chunks out in six levels, uses fill hints, and hides cracks with skirts by returning `WorldVoxel::Unset` in the padding of its level-1 chunks.

@@ -48,11 +48,11 @@ The cost of translucency grows with these factors:
 - The number of light filters within light reach of each chunk, and whether they have a colour (solving)
 - The number of loaded chunks, when the declaration changes (remeshing or relighting)
 
-The `translucency` example shows every setting in a cathedral by a river, and `light_mountain_house` gains leaves, glass and glowing crystals.
+The `translucency` example shows every setting in a cathedral by a river. In `light_mountain_house`, the house gains windows of glass, and its leaves and glowing crystals become translucent.
 
 ### One built-in mesher
 
-The binary mesher is now the only built-in mesher, and block-mesh is no longer a dependency, so a game build no longer pulls in `ilattice`, `ndcopy` and a second `glam`. Every world meshes and draws as before, with the same meshes.
+The binary mesher is now the only built-in mesher, and block-mesh is no longer a dependency, so a game build no longer pulls in `ilattice`, `ndcopy` and a second `glam`. Every world whose meshing shape is at most a padded 64 voxels along each axis meshes and draws as before, with the same meshes.
 
 A custom mesher now gets one `MeshingInput` and returns `ChunkMeshes`: see "Migrating from 0.19.3" below.
 

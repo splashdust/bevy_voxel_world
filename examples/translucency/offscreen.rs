@@ -5,7 +5,8 @@
 //!
 //! Both modes take a picture from each place with every setting at its
 //! default, once the world has settled: every chunk is Ready, light has
-//! settled in a lit world, and every pipeline has compiled. A lit build also
+//! settled in a lit world, and every pipeline has compiled but those Bevy
+//! specializes for the material of a mesh. A lit build also
 //! takes one of the west front at night. The shots mode saves them and stops.
 //!
 //! The audit mode then changes each setting to each of its other options,

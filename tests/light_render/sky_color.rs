@@ -12,9 +12,10 @@
 //!
 //! The roof starts clear, so the world has no light filter with a colour and
 //! its materials don't carry `SKY_COLOR`. Once the world has settled, the
-//! floor must be grey. The glass then turns red. The picture of that frame,
-//! in which the shaders compile for `SKY_COLOR`, must hold no pixel of the
-//! clear colour, and neither must any picture after it. Once the world has
+//! floor must be grey. The glass then turns red, and the shaders compile for
+//! `SKY_COLOR`. From then on the check takes a picture as soon as the one
+//! before it has come back, so it sees most frames but not every one. None
+//! of those pictures may hold a pixel of the clear colour. Once the world has
 //! settled again, the floor must be red.
 
 use super::*;
