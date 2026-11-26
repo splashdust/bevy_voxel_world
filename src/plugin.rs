@@ -808,7 +808,9 @@ where
             app.init_resource::<ResortsPerFrame<C>>()
                 .add_systems(
                     PostUpdate,
-                    resort_blended_faces::<C>.after(TransformSystems::Propagate),
+                    resort_blended_faces::<C>
+                        .run_if(any_with_component::<crate::blended_order::Resorts<C>>)
+                        .after(TransformSystems::Propagate),
                 )
                 .add_systems(
                     Update,

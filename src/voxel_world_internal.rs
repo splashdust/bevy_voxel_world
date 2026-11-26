@@ -402,8 +402,11 @@ where
             // has no `Mesh3d`. Without `Visibility` the chunk would break the
             // chain its children inherit visibility through. It comes before
             // the children spawn, since Bevy checks the parent of a child as
-            // the child gets its own.
-            commands.entity(entity).insert_if_new(Visibility::default());
+            // the child gets its own. A chunk with no child needs none, so a
+            // world with no translucent material queues no command for it.
+            if !drawn.is_empty() {
+                commands.entity(entity).insert_if_new(Visibility::default());
+            }
             let had = children.map_or(&[][..], |children| &children.0[..]);
             let mut kept = Vec::with_capacity(drawn.len());
             for (group, mesh, material) in drawn {
@@ -442,7 +445,9 @@ where
             }
 
             let mut chunk = commands.entity(entity);
-            chunk.remove::<FirstSort>();
+            if first_sort.is_some() {
+                chunk.remove::<FirstSort>();
+            }
             match meshes.get(FaceGroup::OPAQUE) {
                 Some(mesh) => chunk.insert(Mesh3d(mesh.clone())),
                 None => chunk.remove::<Mesh3d>(),
