@@ -538,6 +538,34 @@ type CellArrival = (u32, UVec3);
 /// the light filter of the cell, and the cell.
 type CellHandOff = (u32, LightFilter, UVec3);
 
+/// Returns a lamp at each interior cell of a coarse chunk that is
+/// `material` throughout, if `emission` says the material gives off light,
+/// as a level-0 chunk of one emissive material has an emissive voxel at each
+/// of its voxels.
+fn uniform_lamps<I: Copy + PartialEq>(
+    emission: &EmissionTable<I>,
+    material: I,
+) -> Vec<Lamp> {
+    let Some(emitter) = emission.get(material) else {
+        return Vec::new();
+    };
+    let (level, color) = (emitter.level, emission.color(emitter.material));
+    let interior = 1..=CHUNK as u32;
+    let mut lamps = Vec::with_capacity(CHUNK * CHUNK * CHUNK);
+    for z in interior.clone() {
+        for y in interior.clone() {
+            for x in interior.clone() {
+                lamps.push(Lamp {
+                    cell: UVec3::new(x, y, z),
+                    level,
+                    color,
+                });
+            }
+        }
+    }
+    lamps
+}
+
 impl<I: Copy + PartialEq> Cells<I> {
     /// Returns the cells of `chunk`, reading which voxels emit light from
     /// `emission` and which hold a light filter from `filters`.
@@ -563,6 +591,7 @@ impl<I: Copy + PartialEq> Cells<I> {
                 return match (voxel, filters.filter_of(voxel)) {
                     (WorldVoxel::Solid(material), Some(filter)) => Self {
                         filters: vec![(filter, vec![ALL_CELLS; SIDE * SIDE])],
+                        lamps: uniform_lamps(emission, *material),
                         materials: vec![*material],
                         ..uniform(true)
                     },
@@ -631,6 +660,13 @@ impl<I: Copy + PartialEq> Cells<I> {
                     {
                         note(material);
                         open[x + y * SIDE] |= 1 << z;
+                        if let Some((level, color)) = emits {
+                            lamps.push(Lamp {
+                                cell: UVec3::new(x as u32, y as u32, z as u32),
+                                level,
+                                color,
+                            });
+                        }
                         if cell_filters.get(filter_at).map(|(held, _)| *held)
                             != Some(filter)
                         {
@@ -879,9 +915,10 @@ impl<I: Copy + PartialEq> Cells<I> {
     /// chunk that ran sky light once.
     ///
     /// Faces read the open cells, filter cells included, that touch one of
-    /// the opaque cells of the chunk by a face, an edge or a corner, as at
-    /// level 0, padding included. A chunk with no such cell reads all its
-    /// open interior cells. The chunk needs a slot in these cases:
+    /// the opaque cells or filter cells of the chunk by a face, an edge or a
+    /// corner, as at level 0, padding included. A chunk with no such cell
+    /// reads all its open interior cells. The chunk needs a slot in these
+    /// cases:
     ///
     /// - Its faces see more than one level, or more than one light colour.
     /// - Its faces see a sky light colour other than white, which a tag
@@ -894,9 +931,22 @@ impl<I: Copy + PartialEq> Cells<I> {
         (colors, sky_colors): (Option<&[u16]>, Option<&[u16]>),
     ) -> CoarseFacesSee {
         let interior = ALL_CELLS & !1 & !(1 << (SIDE - 1));
+        // Faces of filter cells need light as those of opaque cells do. A
+        // chunk with no filter cell builds no columns of them.
+        let filtered: Option<Vec<u64>> = (!self.filters.is_empty()).then(|| {
+            (0..SIDE * SIDE)
+                .map(|i| {
+                    self.filters
+                        .iter()
+                        .fold(0, |held, (_, cells)| held | cells[i])
+                })
+                .collect()
+        });
         let solid = |x: usize, y: usize| -> u64 {
             if (1..=CHUNK).contains(&x) && (1..=CHUNK).contains(&y) {
-                let column = !self.open[x + y * SIDE] & interior;
+                let i = x + y * SIDE;
+                let held = filtered.as_ref().map_or(0, |filtered| filtered[i]);
+                let column = (!self.open[i] | held) & interior;
                 column | column << 1 | column >> 1
             } else {
                 0
@@ -1391,11 +1441,24 @@ fn run_in<R: Row>(
         // A filter cell that delays light is closed, and the waiting list
         // watches it. A lit cell holds the top level, so it stays open.
         let unlit = |row: usize| lit.map_or(u64::MAX, |lit| !lit[row]);
+        // An emissive filter cell stays closed and waits even with no delay,
+        // since a seed opens its cell for its own round only. An open one
+        // would close for good after that round. Only voxel light seeds
+        // lamps, and only sky light starts lit.
+        let glowing: Option<Vec<u64>> = (lit.is_none() && !lamps.is_empty()).then(|| {
+            let mut glowing = vec![0; SIDE * SIDE];
+            for lamp in lamps {
+                let row = lamp.cell.x as usize + lamp.cell.y as usize * SIDE;
+                glowing[row] |= 1 << lamp.cell.z;
+            }
+            glowing
+        });
         let mut waiting = Waiting::<R>::default();
         let mut handing = Vec::new();
         for (filter, cells) in filters {
             let delay = match pass(filter) {
-                Pass::Delay(0) => continue,
+                Pass::Delay(0) if glowing.is_none() => continue,
+                Pass::Delay(0) => Some(0),
                 Pass::Delay(delay) => Some(delay),
                 Pass::HandOff => {
                     handing.push(*filter);
@@ -1404,7 +1467,10 @@ fn run_in<R: Row>(
                 Pass::Closed => None,
             };
             let closed: Vec<u64> = (0..SIDE * SIDE)
-                .map(|row| cells[row] & unlit(row))
+                .map(|row| match (delay, &glowing) {
+                    (Some(0), Some(glowing)) => cells[row] & glowing[row],
+                    _ => cells[row] & unlit(row),
+                })
                 .collect();
             let rows = rows_of(&closed);
             for (open, closed) in light_box.open_rows_mut().iter_mut().zip(&rows) {
@@ -1816,9 +1882,12 @@ mod tests {
     const WATER: u8 = 4;
     /// Red glass that drops light by 1 level for each voxel crossed.
     const RED_GLASS: u8 = 5;
+    /// A crystal that drops no light and glows at level 15.
+    const CRYSTAL: u8 = 6;
 
     fn filters() -> FilterTable<u8> {
         FilterTable::new(vec![
+            (CRYSTAL, LightFilter::dim(0.0)),
             (DIM_GLASS, LightFilter::dim(2.0)),
             (WATER, LightFilter::dim(0.2)),
             (
@@ -1839,10 +1908,10 @@ mod tests {
             sky_scale: Some(LevelScale::new(14, precision)),
             shape: LightShape::Round,
             routed: true,
-            emission: EmissionTable::new(&[(
-                LAMP,
-                crate::prelude::Emission::level(15.0),
-            )])
+            emission: EmissionTable::new(&[
+                (LAMP, crate::prelude::Emission::level(15.0)),
+                (CRYSTAL, crate::prelude::Emission::level(15.0)),
+            ])
             .with_colored_filters(filters.is_colored()),
             filters,
             counters: Arc::new(LightCounters::default()),
@@ -2195,5 +2264,41 @@ mod tests {
         // The cell above the glass takes sky light before the glass colours
         // it.
         assert_eq!(sky_color_of(&solved, UVec3::new(4, 24, 16)), unpack(WHITE));
+    }
+
+    #[test]
+    fn the_faces_of_filter_cells_read_the_open_cells_in_front_of_them() {
+        let (solved, _) = solve_counting(open_sky(), &chunk(layer(RED_GLASS, 20, 20)));
+
+        // The top of the glass reads white sky, and the stone under it reads
+        // red sky, so the faces see two sky colours.
+        assert!(solved.sky_color.bytes.is_some(), "a sky colour slot");
+    }
+
+    #[test]
+    fn an_emissive_filter_cell_lights_the_cells_around_it() {
+        for crystal in [UVec3::splat(16)] {
+            let solved = solve(
+                None,
+                &chunk(|cell| {
+                    if cell == crystal {
+                        WorldVoxel::Solid(CRYSTAL)
+                    } else if cell.y < 4 {
+                        WorldVoxel::Solid(STONE)
+                    } else {
+                        WorldVoxel::Air
+                    }
+                }),
+            );
+            let (_, beside) = levels(&solved, crystal + UVec3::X);
+            assert_eq!(beside, coarse_level(1), "beside the crystal at {crystal}");
+        }
+        let uniform = ChunkData {
+            fill_type: FillType::Uniform(WorldVoxel::Solid(CRYSTAL)),
+            voxels: None,
+            ..chunk(|_| WorldVoxel::Air)
+        };
+        let solved = solve(None, &uniform);
+        assert_eq!(levels(&solved, UVec3::splat(16)).1, coarse_level(0));
     }
 }
