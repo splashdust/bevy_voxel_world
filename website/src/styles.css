@@ -595,6 +595,14 @@ h1 {
   left: var(--touch-inset);
 }
 
+/* Six swatches and the buttons on the right don't fit in one row on a narrow phone. */
+@media (max-width: 420px) {
+  .touch-bar.start {
+    flex-wrap: wrap;
+    max-width: calc(var(--touch-small) * 3 + 8px);
+  }
+}
+
 .touch-bar.end {
   right: var(--touch-inset);
 }
@@ -633,7 +641,7 @@ h1 {
 .touch-swatch,
 .touch-swatch[aria-pressed='true'],
 .touch-swatch.down {
-  background-size: 100% 1800%;
+  background-size: 100% 2000%;
   background-color: var(--rock);
   border-color: rgb(15 31 43 / 0.6);
   image-rendering: pixelated;

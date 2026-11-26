@@ -9,6 +9,13 @@
 //! their light meets, the colours mix. Some rooms have lamps and some only
 //! windows. The cellar has neither, and stays dark however bright the sky.
 //!
+//! Some materials are translucent, and show what lies behind them. The leaves
+//! of the spruces have holes, and dim the light that passes through them a
+//! little. The windows of the house hold clear glass. The crystals let light
+//! through as well as glowing, and the light that passes through them turns
+//! blue. Clear glass and red stained glass can be placed, and the light
+//! through stained glass turns red.
+//!
 //! Bevy does the rest. The atmosphere draws the sky and lights the world
 //! through its environment map, which propagated light dims wherever sky light
 //! is weak. The sun shines only on faces with direct sky. Distance fog and a
@@ -24,10 +31,10 @@
 //!
 //! Walk with WASD, hold Shift to run, jump with Space and look with the mouse.
 //! A left click places a voxel against the face under the crosshair. A right
-//! click removes the voxel there, or fells a tree. The keys 1 to 4 choose
-//! stone, timber, a lantern or a crystal to place. `[` and `]` lower and raise
-//! the sun, L carries a lantern into the dark, H hides the help, and Esc frees
-//! the mouse.
+//! click removes the voxel there, or fells a tree. The keys 1 to 6 choose
+//! stone, timber, a lantern, a crystal, clear glass or stained glass to place.
+//! `[` and `]` lower and raise the sun, L carries a lantern into the dark, H
+//! hides the help, and Esc frees the mouse.
 //!
 //! The scene renders `RENDER_HEIGHT` pixels tall, and is stretched over the
 //! window. So a larger window, or a high-density display, costs no more to
@@ -80,6 +87,8 @@ const CRYSTAL: u8 = 11;
 const GRAVEL: u8 = 12;
 const FLOOR: u8 = 13;
 const HEARTH: u8 = 14;
+const GLASS: u8 = 15;
+const STAINED_GLASS: u8 = 16;
 
 // Tiles of `assets/mountain_house_texture.png`, from the top.
 const TILE_GRASS_TOP: u32 = 0;
@@ -100,7 +109,9 @@ const TILE_CRYSTAL: u32 = 14;
 const TILE_GRAVEL: u32 = 15;
 const TILE_FLOOR_PLANKS: u32 = 16;
 const TILE_HEARTH: u32 = 17;
-const TILE_COUNT: u32 = 18;
+const TILE_GLASS: u32 = 18;
+const TILE_STAINED_GLASS: u32 = 19;
+const TILE_COUNT: u32 = 20;
 
 /// The tiles of a material's top, sides and bottom.
 fn texture_indices(material: u8) -> [u32; 3] {
@@ -120,6 +131,8 @@ fn texture_indices(material: u8) -> [u32; 3] {
         GRAVEL => [TILE_GRAVEL; 3],
         FLOOR => [TILE_FLOOR_PLANKS; 3],
         HEARTH => [TILE_HEARTH; 3],
+        GLASS => [TILE_GLASS; 3],
+        STAINED_GLASS => [TILE_STAINED_GLASS; 3],
         _ => [TILE_STONE; 3],
     }
 }
@@ -390,8 +403,9 @@ const HOUSE_Z: i32 = 12;
 /// Builds the house: a stone ground floor and a plank upper floor under a
 /// gabled roof, with a cellar below. Its front faces -z.
 ///
-/// Its rooms show the ways a room gets light. The hearth room and the lamp room
-/// above it have lamps, which glow through their windows. The window room and
+/// Its rooms show the ways a room gets light. The windows hold clear glass,
+/// which lets light through as an opening would. The hearth room and the lamp
+/// room above it have lamps, which glow through their windows. The window room and
 /// the attic have only windows, so they take sky light that spreads in through
 /// them. The cellar has neither, and only a little sky light reaches it down
 /// its stairs.
@@ -469,14 +483,14 @@ fn build_house(b: &mut Blueprint) {
     b.solid([1, 1, 5], [1, 1, 7], HEARTH);
     b.solid([1, 5, 5], [2, 21, 7], COBBLESTONE);
     b.set([4, 3, 11], Solid(LANTERN));
-    b.air([1, 2, 0], [3, 4, 0]);
+    b.solid([1, 2, 0], [3, 4, 0], GLASS);
     b.set([2, 1, 1], Solid(TIMBER));
     b.set([2, 2, 1], Solid(LANTERN));
-    b.air([0, 2, 9], [0, 4, 10]);
+    b.solid([0, 2, 9], [0, 4, 10], GLASS);
 
     // The window room: no lamp, and big windows in the front and side walls.
-    b.air([15, 2, 0], [17, 4, 0]);
-    b.air([w, 2, 5], [w, 4, 7]);
+    b.solid([15, 2, 0], [17, 4, 0], GLASS);
+    b.solid([w, 2, 5], [w, 4, 7], GLASS);
 
     // The hall: stairs up beside the window room, rising towards the back.
     for i in 1..=5 {
@@ -506,16 +520,16 @@ fn build_house(b: &mut Blueprint) {
     // The lamp room: a lamp on the back wall and one on a stand in a front
     // window, two windows in the front and one in the gable.
     b.set([3, 9, 11], Solid(LANTERN));
-    b.air([2, 8, 0], [4, 10, 0]);
+    b.solid([2, 8, 0], [4, 10, 0], GLASS);
     b.set([3, 7, 1], Solid(TIMBER));
     b.set([3, 8, 1], Solid(LANTERN));
-    b.air([7, 8, 0], [8, 10, 0]);
-    b.air([0, 9, 9], [0, 10, 10]);
+    b.solid([7, 8, 0], [8, 10, 0], GLASS);
+    b.solid([0, 9, 9], [0, 10, 10], GLASS);
 
     // The attic: windows only, and the stairs coming up from the hall.
-    b.air([10, 8, 0], [11, 10, 0]);
-    b.air([15, 8, 0], [16, 10, 0]);
-    b.air([w, 9, 5], [w, 11, 7]);
+    b.solid([10, 8, 0], [11, 10, 0], GLASS);
+    b.solid([15, 8, 0], [16, 10, 0], GLASS);
+    b.solid([w, 9, 5], [w, 11, 7], GLASS);
 
     // A gravel path from the door along the ledge to the cave mouth.
     b.solid([8, 0, -4], [10, 0, -1], GRAVEL);
@@ -765,6 +779,10 @@ fn scene_voxel(
     WorldVoxel::Solid(terrain.material(position, column, depth))
 }
 
+/// The light colour of the crystals, which also tints the light that passes
+/// through them.
+const CRYSTAL_BLUE: Color = Color::srgb(0.35, 0.65, 1.0);
+
 #[derive(Resource, Clone, Default)]
 struct MountainWorld;
 
@@ -856,9 +874,38 @@ impl VoxelWorldConfig for MountainWorld {
                 HEARTH,
                 Emission::level(14.0).with_color(Color::srgb(1.0, 0.45, 0.15)),
             ),
+            (CRYSTAL, Emission::level(12.0).with_color(CRYSTAL_BLUE)),
+        ]
+    }
+
+    // The faces of a translucent material show what lies behind them, and its
+    // light filter decides what light passes through its voxels.
+    //
+    // - Leaves are cut out where their tile has holes, and dim the light that
+    //   passes by one level, so the forest floor is a little darker.
+    // - Clear glass blends over what lies behind, and passes light unchanged.
+    // - Stained glass multiplies the colours behind it, and tints the light
+    //   that passes red.
+    // - Crystals blend rather than multiply, since a multiplied face takes no
+    //   light and would hide their glow. Light that passes through a crystal
+    //   takes its blue.
+    fn translucent_materials(&self) -> Vec<(Self::MaterialIndex, Translucency)> {
+        vec![
+            (
+                LEAVES,
+                Translucency::cutout().with_light_filter(LightFilter::dim(1.0)),
+            ),
+            (GLASS, Translucency::blended()),
+            (
+                STAINED_GLASS,
+                Translucency::multiplied().with_light_filter(
+                    LightFilter::dim(0.0).with_color(Color::srgb(1.0, 0.5, 0.5)),
+                ),
+            ),
             (
                 CRYSTAL,
-                Emission::level(12.0).with_color(Color::srgb(0.35, 0.65, 1.0)),
+                Translucency::blended()
+                    .with_light_filter(LightFilter::dim(0.5).with_color(CRYSTAL_BLUE)),
             ),
         ]
     }
@@ -1232,7 +1279,7 @@ fn help(placing: usize) -> String {
          Space  jump\n\
          left click  place {}\n\
          right click  remove, or fell a tree\n\
-         1-4  stone, timber, lantern, crystal\n\
+         1-6  stone, timber, lantern, crystal, glass, stained glass\n\
          [ ]  lower or raise the sun\n\
          L  carry a lantern\n\
          Esc  free the mouse\n\
@@ -1721,11 +1768,13 @@ fn grab_mouse(
 
 /// The voxels a left click can place, with the key that chooses each and its
 /// name.
-const PLACEABLE: [(KeyCode, u8, &str); 4] = [
+const PLACEABLE: [(KeyCode, u8, &str); 6] = [
     (KeyCode::Digit1, STONE, "stone"),
     (KeyCode::Digit2, TIMBER, "timber"),
     (KeyCode::Digit3, LANTERN, "lantern"),
     (KeyCode::Digit4, CRYSTAL, "crystal"),
+    (KeyCode::Digit5, GLASS, "glass"),
+    (KeyCode::Digit6, STAINED_GLASS, "stained glass"),
 ];
 
 /// The index in `PLACEABLE` of the voxel a left click places.
@@ -1831,6 +1880,9 @@ fn toggle_help(
 //    the chunks near a piece get them.
 // 4. `drop_lost_pieces` despawns a piece that falls out of the world, or has
 //    no voxels left.
+//
+// A sub-grid takes the translucent materials of its world, so the leaves of
+// a felled tree stay cut out, and still dim the light that passes them.
 //
 // A piece stays a sub-grid where it lands. The walker passes through it, since
 // it walks on the world's voxels only, but clicks reach it, so a felled tree
@@ -2075,5 +2127,72 @@ fn drop_lost_pieces(
         if empty || transform.translation().y < LOST_BELOW {
             voxel_world.despawn_sub_grid(entity);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Returns the translucency that `MountainWorld` declares for `material`.
+    fn translucency(material: u8) -> Option<Translucency> {
+        MountainWorld.translucent_materials().into_iter().find_map(
+            |(declared, translucency)| (declared == material).then_some(translucency),
+        )
+    }
+
+    #[test]
+    fn the_spruces_have_cutout_leaves_that_dim_light_by_one_level() {
+        assert_eq!(
+            translucency(LEAVES),
+            Some(Translucency::cutout().with_light_filter(LightFilter::dim(1.0)))
+        );
+    }
+
+    #[test]
+    fn the_house_windows_are_clear_glass_and_the_door_stays_open() {
+        assert_eq!(
+            translucency(GLASS),
+            Some(Translucency::blended().with_light_filter(LightFilter::default()))
+        );
+        let at =
+            |offset: [i32; 3]| BLUEPRINT.voxels.get(&(HOUSE + IVec3::from_array(offset)));
+        // The front window of the window room, the side window of the hearth
+        // room and the gable window of the attic.
+        for window in [[16, 3, 0], [0, 3, 9], [HOUSE_X, 10, 6]] {
+            assert_eq!(at(window), Some(&WorldVoxel::Solid(GLASS)), "{window:?}");
+        }
+        assert_eq!(at([9, 2, 0]), Some(&WorldVoxel::Air));
+    }
+
+    #[test]
+    fn the_crystals_are_blended_glow_blue_and_tint_the_light_through_them() {
+        let blue = Color::srgb(0.35, 0.65, 1.0);
+        assert_eq!(
+            translucency(CRYSTAL),
+            Some(
+                Translucency::blended()
+                    .with_light_filter(LightFilter::dim(0.5).with_color(blue))
+            )
+        );
+        let emission = MountainWorld
+            .emissive_materials()
+            .into_iter()
+            .find_map(|(material, emission)| (material == CRYSTAL).then_some(emission));
+        assert_eq!(emission, Some(Emission::level(12.0).with_color(blue)));
+    }
+
+    #[test]
+    fn keys_5_and_6_place_clear_and_stained_glass_and_the_help_lists_them() {
+        let placed = |key: KeyCode| {
+            PLACEABLE
+                .iter()
+                .find_map(|(placing, material, _)| (*placing == key).then_some(*material))
+        };
+        assert_eq!(placed(KeyCode::Digit5), Some(GLASS));
+        assert_eq!(placed(KeyCode::Digit6), Some(STAINED_GLASS));
+        assert!(translucency(STAINED_GLASS).is_some());
+        assert!(help(0)
+            .contains("1-6  stone, timber, lantern, crystal, glass, stained glass"));
     }
 }

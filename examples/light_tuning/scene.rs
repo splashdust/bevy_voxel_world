@@ -36,7 +36,7 @@ pub const BLUE_CRYSTAL: u8 = 15;
 /// The texture the materials' tiles come from, which the
 /// `light_mountain_house` example uses too, and how many tiles it holds.
 pub const TEXTURE: &str = "mountain_house_texture.png";
-pub const TILE_COUNT: u32 = 18;
+pub const TILE_COUNT: u32 = 20;
 
 // Tiles of `TEXTURE`, from the top.
 const TILE_GRASS_TOP: u32 = 0;

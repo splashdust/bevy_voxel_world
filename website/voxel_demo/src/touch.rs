@@ -42,7 +42,7 @@ enum Input {
 
 /// The buttons on the page, by the name the page gives them, with the key or
 /// mouse button that each one presses.
-const BUTTONS: [(&str, Input); 10] = [
+const BUTTONS: [(&str, Input); 12] = [
     ("jump", Input::Key(KeyCode::Space)),
     ("place", Input::Mouse(MouseButton::Left)),
     ("remove", Input::Mouse(MouseButton::Right)),
@@ -50,6 +50,8 @@ const BUTTONS: [(&str, Input); 10] = [
     ("timber", Input::Key(KeyCode::Digit2)),
     ("lantern", Input::Key(KeyCode::Digit3)),
     ("crystal", Input::Key(KeyCode::Digit4)),
+    ("glass", Input::Key(KeyCode::Digit5)),
+    ("stained_glass", Input::Key(KeyCode::Digit6)),
     ("sun_down", Input::Key(KeyCode::BracketLeft)),
     ("sun_up", Input::Key(KeyCode::BracketRight)),
     ("carry_lantern", Input::Key(KeyCode::KeyL)),
