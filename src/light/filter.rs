@@ -143,14 +143,20 @@ pub(crate) enum FilterChange {
 }
 
 /// Returns how many rounds of a kind of light of `reach` a drop of `levels`
-/// takes: `round(levels × (reach + 1) / 15)`.
+/// takes: `round(levels × (reach + 1) / 15)`, and at most `reach + 1`.
 ///
 /// Light of reach `r` loses 15 levels over `r + 1` rounds, so a filter dims
 /// sky light and voxel light by the same levels whatever their reach. For
 /// example, `dim(1.0)` delays light of reach 14 by 1 round and light of
 /// reach 30 by 2. A drop below half a round does nothing.
+///
+/// A delay of `reach + 1` rounds already puts out any light, so a larger
+/// drop, even an infinite one, takes no more. That keeps every delay far
+/// below the delays that mark hand-offs, and keeps the round a delay lands
+/// in from overflowing.
 pub(crate) fn rounds(levels: f32, reach: u32) -> u32 {
-    (levels * (reach + 1) as f32 / 15.0).round() as u32
+    let rounds = (levels * (reach + 1) as f32 / 15.0).round() as u32;
+    rounds.min(reach + 1)
 }
 
 /// Returns how many rounds a drop of `levels` takes in a coarse chunk whose
@@ -161,8 +167,11 @@ pub(crate) fn rounds(levels: f32, reach: u32) -> u32 {
 /// times the levels a round drops at level 0. For example, a cell 2 voxels
 /// wide of `dim(2.0)` drops 4 levels, which light of reach 14 takes 2 rounds
 /// to drop at level 1, as one voxel of it takes at level 0.
+///
+/// As in [`rounds`], a drop never takes more than `reach + 1` rounds.
 pub(crate) fn rounds_in_cells(levels: f32, reach: u32, width: u32) -> u32 {
-    (levels * (reach + 1) as f32 / (15.0 * width as f32)).round() as u32
+    let rounds = (levels * (reach + 1) as f32 / (15.0 * width as f32)).round() as u32;
+    rounds.min(reach + 1)
 }
 
 /// How one run of the kernel meets the voxels of a light filter.
@@ -444,5 +453,19 @@ mod tests {
         assert_eq!(rounds(0.4, 14), 0);
         assert_eq!(rounds(0.2, 30), 0);
         assert_eq!(rounds(0.3, 30), 1);
+    }
+
+    #[test]
+    fn a_drop_past_the_reach_of_light_takes_one_round_more_than_the_reach() {
+        for levels in [f32::INFINITY, 1e10, 16.0] {
+            assert_eq!(rounds(levels, 14), 15, "{levels}");
+            assert_eq!(rounds_in_cells(levels * 2.0, 14, 2), 15, "{levels}");
+        }
+        let black = LightFilter::dim(f32::INFINITY);
+        assert_eq!(Pass::by_dim(&black, 30), Pass::Delay(31));
+        let red = LightFilter::dim(1e10)
+            .with_color(bevy::color::Color::linear_rgb(1.0, 0.5, 0.5));
+        let after = hand_off_rounds(&red, [1.0, 1.0, 1.0], 14, 1);
+        assert_eq!(after, [Some(15); 3]);
     }
 }
