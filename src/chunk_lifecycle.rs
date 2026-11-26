@@ -11,6 +11,7 @@ use std::{
 };
 
 use bevy::{
+    math::Affine3A,
     platform::collections::{HashMap, HashSet},
     prelude::*,
     tasks::{AsyncComputeTaskPool, Task},
@@ -18,6 +19,7 @@ use bevy::{
 use futures_lite::future;
 
 use crate::{
+    blended_order::{self, FirstSort},
     chunk::{
         chunk_containing, padding_depth, Chunk, ChunkData, ChunkKey, ChunkTask,
         LevelCounts,
@@ -31,6 +33,7 @@ use crate::{
     pool_budget::{JobKind, PendingChunks, PoolBudget},
     prelude::default_chunk_meshing_delegate,
     streaming_policy::{CameraPosition, StartOrder},
+    translucency::BlendedOrder,
     voxel::WorldVoxel,
     voxel_edits::{chunks_including_box, ChangeSet, ChunkRange, EditedBox, VoxelEdits},
     voxel_world::{
@@ -899,6 +902,8 @@ impl<C: VoxelWorldConfig> ChunkLifecycle<C> {
         mut index: ResMut<ChunkIndex<C>>,
         mut budget: ResMut<PoolBudget<C>>,
         mut chunks: Query<(&'static Chunk<C>, &'static mut ChunkStateOf<C>)>,
+        frames: Query<(&Transform, Option<&ChildOf>), With<Chunk<C>>>,
+        parents: Query<&GlobalTransform>,
         cameras: Query<&GlobalTransform, With<VoxelWorldCamera<C>>>,
         mut ev_chunk_will_remesh: MessageWriter<ChunkWillRemesh<C>>,
         mesh_cache: Res<MeshCache<C>>,
@@ -918,8 +923,24 @@ impl<C: VoxelWorldConfig> ChunkLifecycle<C> {
         }
 
         let chunk_map_read_lock = chunk_map.get_read_lock();
+        // The frame of the mesh of a chunk, from its transform under its
+        // parent. A chunk spawned this frame has no global transform yet.
+        let mesh_from_world = |entity: Entity| {
+            let (transform, parent) = frames.get(entity).ok()?;
+            let parent = parent
+                .and_then(|parent| parents.get(parent.parent()).ok())
+                .copied()
+                .unwrap_or_default();
+            Some(parent.mul_transform(*transform).affine().inverse())
+        };
+        let sorts_blended = !materials.table.all_opaque()
+            && materials.look.blended_order == BlendedOrder::Sorted;
         let mut pending = Pending::<C> {
             starter: TaskStarter {
+                blended_cameras: sorts_blended.then(|| BlendedCameras {
+                    cameras: cameras.iter().map(GlobalTransform::translation).collect(),
+                    mesh_from_world: &mesh_from_world,
+                }),
                 thread_pool: AsyncComputeTaskPool::get(),
                 configuration: configuration.as_ref(),
                 mesh_cache: mesh_cache.as_ref(),
@@ -1054,7 +1075,16 @@ impl<C: VoxelWorldConfig> ChunkLifecycle<C> {
                                 .into_iter()
                                 .map(|(group, mesh)| (group, mesh_assets.add(mesh)))
                                 .collect();
-                            let mesh_ref = Arc::new(GroupMeshes::new(meshes));
+                            let mesh_ref = Arc::new(GroupMeshes::new(
+                                meshes,
+                                chunk_task.blended_triangles.take(),
+                            ));
+                            // The first chunk to show a blended mesh that
+                            // resorts draws the one it made, and sorts it in
+                            // place from then on.
+                            if let Some(first_sort) = &mut chunk_task.first_sort {
+                                first_sort.owns_mesh = true;
+                            }
                             user_bundle = chunk_task.user_bundle.take();
                             made.insert(hash, mesh_cache_insert_buffer.len());
                             mesh_cache_insert_buffer.push((
@@ -1095,6 +1125,7 @@ impl<C: VoxelWorldConfig> ChunkLifecycle<C> {
                     key: chunk.grid_key(),
                     chunk_data: chunk_task.chunk_data,
                     mesh,
+                    first_sort: chunk_task.first_sort.take(),
                     user_bundle,
                     #[cfg(feature = "light_propagation")]
                     solved_light: chunk_task.solved_light.take(),
@@ -1325,6 +1356,8 @@ pub(crate) struct Finished<C: VoxelWorldConfig> {
     /// The voxel data the chunk map takes for the chunk.
     pub chunk_data: ChunkData<C::MaterialIndex>,
     pub mesh: MeshDecision,
+    /// The order the task sorted a shown blended mesh that resorts in.
+    pub first_sort: Option<FirstSort>,
     /// The components a shown mesh comes with, from the meshing delegate or
     /// the mesh cache.
     pub user_bundle: Option<C::ChunkUserBundle>,
@@ -1352,6 +1385,7 @@ pub(crate) fn publish<C: VoxelWorldConfig>(
         key,
         chunk_data,
         mesh,
+        first_sort,
         user_bundle,
         #[cfg(feature = "light_propagation")]
         solved_light,
@@ -1364,17 +1398,19 @@ pub(crate) fn publish<C: VoxelWorldConfig>(
                 .remove::<Mesh3d>()
                 .remove::<MeshRef>()
                 .remove::<NeedsMaterial<C>>()
+                .remove::<FirstSort>()
                 .remove::<C::ChunkUserBundle>();
         }
         MeshDecision::Shown { mesh, transform } => {
             if let Some(bundle) = user_bundle {
                 commands.entity(entity).insert(bundle);
             }
-            commands.entity(entity).try_insert((
-                transform,
-                MeshRef(mesh),
-                NeedsMaterial::<C>::new(),
-            ));
+            let mut chunk = commands.entity(entity);
+            chunk.try_insert((transform, MeshRef(mesh), NeedsMaterial::<C>::new()));
+            match first_sort {
+                Some(first_sort) => chunk.try_insert(first_sort),
+                None => chunk.try_remove::<FirstSort>(),
+            };
         }
     }
     // A sub-grid's chunk arrives too, so the light its commit's relight
@@ -1433,8 +1469,30 @@ struct TaskStarter<'a, C: VoxelWorldConfig> {
     /// The material table each task keeps while it runs, so a newer table
     /// never changes the opacity of a chunk midway.
     materials: &'a Arc<MaterialTable<C::MaterialIndex>>,
+    /// The cameras the first sort of a blended mesh sorts for, in a world
+    /// whose blended faces sort.
+    blended_cameras: Option<BlendedCameras<'a>>,
     #[cfg(feature = "light_propagation")]
     light: Option<&'a crate::light::LightSettings<C>>,
+}
+
+/// Where the cameras of a world are, for the first sort of blended meshes in
+/// chunk tasks.
+struct BlendedCameras<'a> {
+    /// The cameras, in world space.
+    cameras: Vec<Vec3>,
+    /// Returns the transform from world space into the frame of the mesh of a
+    /// chunk entity.
+    mesh_from_world: &'a dyn Fn(Entity) -> Option<Affine3A>,
+}
+
+impl BlendedCameras<'_> {
+    /// Returns the camera nearest the chunk `entity` with the key `key`, in
+    /// the frame of the mesh of the chunk.
+    fn nearest(&self, entity: Entity, key: ChunkKey) -> Option<Vec3> {
+        let mesh_from_world = (self.mesh_from_world)(entity)?;
+        blended_order::nearest_camera(&self.cameras, mesh_from_world, key.voxel_extent())
+    }
 }
 
 impl<C: VoxelWorldConfig> TaskStarter<'_, C> {
@@ -1541,6 +1599,12 @@ impl<C: VoxelWorldConfig> TaskStarter<'_, C> {
         let mesh_map = self.mesh_cache.get_mesh_map();
         let materials = Arc::clone(self.materials);
         let meshing_materials = MeshingMaterials::of_table(Arc::clone(self.materials));
+        // `None` where blended faces don't sort, and `Some(None)` where they
+        // do but no camera is known.
+        let blended_camera = self
+            .blended_cameras
+            .as_ref()
+            .map(|cameras| cameras.nearest(entity, key));
 
         let task = self.thread_pool.spawn(async move {
             #[cfg(feature = "trace")]
@@ -1559,6 +1623,11 @@ impl<C: VoxelWorldConfig> TaskStarter<'_, C> {
                     texture_index_mapper,
                     meshing_materials,
                 );
+                if let Some(camera) = blended_camera {
+                    chunk_task.order_blended(camera);
+                }
+            } else if let Some(Some(camera)) = blended_camera {
+                chunk_task.sort_cached(&mesh_map, camera);
             }
 
             chunk_task

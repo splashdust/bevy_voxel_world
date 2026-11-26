@@ -6,18 +6,34 @@ use std::{
 use bevy::{platform::collections::HashMap, prelude::*};
 use weak_table::WeakValueHashMap;
 
-use crate::{meshing::FaceGroup, prelude::VoxelWorldConfig};
+use crate::{
+    blended_order::BlendedTriangles, meshing::FaceGroup, prelude::VoxelWorldConfig,
+};
 
 /// The mesh handles of one chunk, one for each face group that has faces.
 ///
-/// Every chunk holding the same voxels shares one `GroupMeshes`, so its
-/// chunks draw the same handles in every face group.
+/// Every chunk holding the same voxels shares one `GroupMeshes`. Its chunks
+/// draw the same handles in every face group but one: a blended mesh that
+/// resorts, which each chunk copies at its first sort.
 #[derive(Debug)]
-pub(crate) struct GroupMeshes(Vec<(FaceGroup, Handle<Mesh>)>);
+pub(crate) struct GroupMeshes(
+    Vec<(FaceGroup, Handle<Mesh>)>,
+    Option<Arc<BlendedTriangles>>,
+);
 
 impl GroupMeshes {
-    pub fn new(meshes: Vec<(FaceGroup, Handle<Mesh>)>) -> Self {
-        Self(meshes)
+    /// Returns the meshes of each group in `meshes`, where `blended` holds the
+    /// triangles of the blended mesh when that mesh resorts.
+    pub fn new(
+        meshes: Vec<(FaceGroup, Handle<Mesh>)>,
+        blended: Option<Arc<BlendedTriangles>>,
+    ) -> Self {
+        Self(meshes, blended)
+    }
+
+    /// Returns the triangles of the blended mesh when that mesh resorts.
+    pub fn blended_triangles(&self) -> Option<&Arc<BlendedTriangles>> {
+        self.1.as_ref()
     }
 
     /// Returns the mesh of `group`, or `None` when the chunk has no faces in

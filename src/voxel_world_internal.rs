@@ -3,9 +3,10 @@
 /// This module contains the internal systems and resources used to implement bevy_voxel_world.
 ///
 use bevy::{ecs::system::SystemParam, mesh::MeshTag, prelude::*};
-use std::marker::PhantomData;
+use std::{marker::PhantomData, sync::Arc};
 
 use crate::{
+    blended_order::{FirstSort, Resorts},
     chunk::*,
     chunk_lifecycle::{ChunkIndex, ChunkRequests, SpawnRequest},
     chunk_map::*,
@@ -305,14 +306,23 @@ where
     /// - a chunk with no opaque faces carries no `Mesh3d`, but still the
     ///   material and components, which its children read the tag from;
     /// - a chunk hidden since the last frame loses every child at once,
-    ///   without waiting for the material.
+    ///   without waiting for the material;
+    /// - a blended child whose mesh resorts carries [`Resorts`], starting from
+    ///   the [`FirstSort`] the chunk task left on the chunk.
     ///
     /// A world with the default material waits for its voxel texture to load.
     #[allow(clippy::type_complexity)]
     pub(crate) fn assign_material<M: Material>(
         mut commands: Commands,
         needs_material: Query<
-            (Entity, &MeshRef, &Transform, Option<&GroupChildren>),
+            (
+                Entity,
+                &Chunk<C>,
+                &MeshRef,
+                &Transform,
+                Option<&GroupChildren>,
+                Option<&FirstSort>,
+            ),
             With<NeedsMaterial<C>>,
         >,
         hidden: Query<(Entity, &GroupChildren), (With<Chunk<C>>, Without<MeshRef>)>,
@@ -334,7 +344,9 @@ where
             return;
         }
 
-        for (entity, mesh_ref, transform, children) in needs_material.iter() {
+        for (entity, chunk, mesh_ref, transform, children, first_sort) in
+            needs_material.iter()
+        {
             let meshes = &mesh_ref.0;
             // The material of each group with faces. A variant of a material
             // added by hand waits until that material has loaded, and the
@@ -365,20 +377,34 @@ where
                     continue;
                 };
                 let drawn = (Mesh3d(mesh), MeshMaterial3d(material));
-                match kept[at] {
+                let child = match kept[at] {
                     Some(child) => {
                         commands.entity(child).insert(drawn);
+                        child
                     }
                     None => {
                         let child = commands
                             .spawn((drawn, Transform::IDENTITY, ChildOf(entity)))
                             .id();
                         kept[at] = Some(child);
+                        child
                     }
-                }
+                };
+                let resorts = (FaceGroup::OF_CHILDREN[at] == FaceGroup::BLENDED)
+                    .then(|| meshes.blended_triangles())
+                    .flatten();
+                match resorts {
+                    Some(triangles) => commands.entity(child).insert(Resorts::<C>::new(
+                        Arc::clone(triangles),
+                        chunk.key.voxel_extent(),
+                        first_sort,
+                    )),
+                    None => commands.entity(child).remove::<Resorts<C>>(),
+                };
             }
 
             let mut chunk = commands.entity(entity);
+            chunk.remove::<FirstSort>();
             match meshes.get(FaceGroup::OPAQUE) {
                 Some(mesh) => chunk.insert(Mesh3d(mesh.clone())),
                 None => chunk.remove::<Mesh3d>(),

@@ -7,6 +7,7 @@ use bevy::render::render_resource::AsBindGroup;
 use bevy::{asset::load_internal_asset, ecs::system::EntityCommands, prelude::*};
 
 use crate::{
+    blended_order::{resort_blended_faces, ResortsPerFrame},
     chunk_lifecycle::ChunkLifecycle,
     configuration::{DefaultWorld, VoxelWorldConfig},
     edits::EditsCommitted,
@@ -642,6 +643,10 @@ where
         // Spawning of meshes is optional, mainly to simplify testing.
         // This makes voxel_world work with a MinimalPlugins setup.
         if self.spawn_meshes {
+            app.init_resource::<ResortsPerFrame<C>>().add_systems(
+                PostUpdate,
+                resort_blended_faces::<C>.after(TransformSystems::Propagate),
+            );
             load_internal_asset!(
                 app,
                 VOXEL_TEXTURE_SHADER_HANDLE,

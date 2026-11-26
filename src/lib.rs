@@ -5,6 +5,7 @@
 // item with the cargo features it needs.
 #![cfg_attr(docsrs, feature(doc_cfg))]
 
+mod blended_order;
 mod chunk;
 mod chunk_lifecycle;
 mod chunk_map;

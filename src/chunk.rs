@@ -1,4 +1,8 @@
-use bevy::{mesh::VertexAttributeValues, platform::hash::FixedHasher, prelude::*};
+use bevy::{
+    mesh::{Indices, VertexAttributeValues},
+    platform::hash::FixedHasher,
+    prelude::*,
+};
 use ndshape::{ConstShape3u32, RuntimeShape, Shape};
 use std::{
     fmt,
@@ -8,6 +12,7 @@ use std::{
 };
 
 use crate::{
+    blended_order::{self, BlendedTriangles, FirstSort},
     grid::{GridId, GridKey},
     material_table::{MaterialLookup, MaterialTable, Seen},
     mesh_cache::WeakMeshMap,
@@ -812,6 +817,13 @@ where
     /// Whether the chunk is one translucent material throughout and shows the
     /// faces between its voxels, so it is meshed although it keeps no voxels.
     meshes_uniform: bool,
+    /// The triangles of the blended mesh the task made, when that mesh
+    /// resorts.
+    pub blended_triangles: Option<Arc<BlendedTriangles>>,
+    /// The order the task sorted a blended mesh that resorts in, for the
+    /// nearest camera. The mesh is the one the task made, or the one in the
+    /// mesh cache.
+    pub first_sort: Option<FirstSort>,
     pub user_bundle: Option<C::ChunkUserBundle>,
     /// What the task needs to solve the chunk's light, in a world with light
     /// propagation.
@@ -845,6 +857,8 @@ impl<C: VoxelWorldConfig + Send + Sync + 'static, I: Hash + Copy + Eq> ChunkTask
             disagrees_with_hint: false,
             meshes: None,
             meshes_uniform: false,
+            blended_triangles: None,
+            first_sort: None,
             user_bundle: None,
             #[cfg(feature = "light_propagation")]
             light: None,
@@ -1038,6 +1052,40 @@ impl<C: VoxelWorldConfig + Send + Sync + 'static, I: Hash + Copy + Eq> ChunkTask
                 .collect(),
         );
         self.user_bundle = user_bundle;
+    }
+
+    /// Orders the blended mesh the task made, and sorts it for `camera`, in
+    /// the frame of the mesh, when the mesh resorts. See the `blended_order`
+    /// module.
+    pub fn order_blended(&mut self, camera: Option<Vec3>) {
+        let Some(meshes) = &mut self.meshes else {
+            return;
+        };
+        let Some((_, mesh)) = meshes
+            .iter_mut()
+            .find(|(group, _)| *group == FaceGroup::BLENDED)
+        else {
+            return;
+        };
+        self.blended_triangles = blended_order::order_blended(mesh);
+        if let (Some(triangles), Some(camera)) = (&self.blended_triangles, camera) {
+            let first_sort = FirstSort::new(triangles, camera, self.key.voxel_extent());
+            mesh.insert_indices(Indices::U32(first_sort.indices.clone()));
+            self.first_sort = Some(first_sort);
+        }
+    }
+
+    /// Sorts the cached blended mesh of the voxels of the chunk for
+    /// `camera`, in the frame of the mesh, when that mesh resorts.
+    pub fn sort_cached(&mut self, mesh_map: &RwLock<WeakMeshMap>, camera: Vec3) {
+        let cached = mesh_map.read().unwrap().get(&self.voxels_hash());
+        if let Some(triangles) = cached
+            .as_ref()
+            .and_then(|meshes| meshes.blended_triangles())
+        {
+            self.first_sort =
+                Some(FirstSort::new(triangles, camera, self.key.voxel_extent()));
+        }
     }
 
     /// Whether the chunk has no faces to mesh, so the mesher is skipped.
