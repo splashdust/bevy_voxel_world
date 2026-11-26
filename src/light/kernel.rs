@@ -46,7 +46,21 @@
 //! `k` rounds, the way sky fill seeds join. It then holds the level of round
 //! `d + k`, and from the next round it spreads as an open voxel. So each
 //! filter voxel on a path adds its own delay, and a wall of glass two voxels
-//! thick delays light twice as long as one. A filter of no rounds is open.
+//! thick delays light twice as long as one. A filter of no rounds is open,
+//! except at an emissive voxel.
+//!
+//! An emissive translucent voxel is a seed and a filter voxel at once. It
+//! stays closed even with a filter of no rounds, and light from elsewhere
+//! meets it as it meets any filter voxel: it joins through the waiting list,
+//! at the end of the round that touches it plus its delay, or hands off at
+//! it. A seed opens its own voxel for its own round only and then closes it,
+//! so an emissive voxel left open would stop passing light after its own
+//! light leaves.
+//!
+//! Light spreads on from an emissive translucent voxel from the earlier of
+//! its own light and the light passing it. The later of the two lights
+//! nothing that the earlier hasn't lit sooner. So once its own light leaves,
+//! no step touches it again, and passing light hands nothing off there.
 //!
 //! A run of voxel light can also hand off at a filter with a colour, which
 //! stops the run there: see [`color`](super::color). A voxel where the run
@@ -550,9 +564,9 @@ impl<R: Row> LightBox<R> {
     /// `THREE` it runs between the passes along y and z of three passes, and
     /// reads each pass from the rows that pass started from.
     ///
-    /// A row is dropped once every voxel of it is touched or lies outside the
-    /// rows of the round, since the rows of each later round lie within
-    /// those of this one. Scanning only the rows holding a filter, after the
+    /// A row is dropped once every voxel of it is touched, is already
+    /// reached, or lies outside the rows of the round, since the rows of each
+    /// later round lie within those of this one. Scanning only the rows holding a filter, after the
     /// step, costs less than marking touches inside the step loops, which
     /// would cost every row of every round.
     fn touch<const THREE: bool>(
@@ -597,7 +611,12 @@ impl<R: Row> LightBox<R> {
                     | reached[i - side]
                     | reached[i + side]
             };
-            untouched &= z_mask;
+            // A voxel the light already holds, such as an emissive filter
+            // voxel in the round its own light leaves, is never touched,
+            // since its own light is there first. A touch there would hand
+            // its own light off as though it had passed its filter, and
+            // start component runs that change no level or colour.
+            untouched &= z_mask & !reached[i];
             let hit = step & untouched;
             if hit != R::ZERO {
                 untouched &= !hit;

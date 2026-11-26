@@ -55,6 +55,15 @@
 //!
 //! Sky fill stays colourless: the fill reference reads the filters of a
 //! world by their dim alone.
+//!
+//! A translucent voxel can be emissive too. Its own light leaves it with no
+//! filter, as the light of any emissive voxel does, and the voxel holds its
+//! own level and light colour. Light from elsewhere meets its filter as at
+//! any other filter voxel, except that a filter of no rounds still makes
+//! that light wait for the end of the round it reaches the voxel in, so the
+//! light spreads on from the next round. Light spreads on from the voxel
+//! from the earlier of its own light and the light passing it, and once its
+//! own light has left, passing light hands nothing off there.
 
 use bevy::prelude::*;
 
@@ -119,6 +128,9 @@ pub(super) struct Reference {
     /// The rounds by which each translucent voxel delays sky light, 0 for
     /// every other voxel.
     delay: Vec<u32>,
+    /// Whether each voxel is emissive and translucent, so light passing it
+    /// waits even through a filter of no rounds.
+    glows: Vec<bool>,
     /// The rounds by which light filters delay the direct sky of each voxel,
     /// or `None` for a voxel without direct sky within reach. Set only for
     /// sky light.
@@ -299,6 +311,7 @@ impl Reference {
         let mut open = Vec::with_capacity(count);
         let mut solid = Vec::with_capacity(count);
         let mut delay = Vec::with_capacity(count);
+        let mut glows = Vec::with_capacity(count);
         let mut filters = Vec::with_capacity(count);
         let mut emissive = Vec::with_capacity(count);
         let mut own_color = Vec::with_capacity(count);
@@ -328,6 +341,7 @@ impl Reference {
                         },
                         None => (None, [1.0; 3]),
                     };
+                    glows.push(held.is_some() && level.is_some());
                     emissive.push(level);
                     own_color.push(color);
                 }
@@ -339,6 +353,7 @@ impl Reference {
             open,
             solid,
             delay,
+            glows,
             direct: vec![None; count],
             filter: filters,
             emissive,
@@ -812,9 +827,11 @@ impl Reference {
     ///
     /// A translucent voxel that delays light is reached at the end of the
     /// round its delay names, counted from the round a pass first spread
-    /// into it, and spreads from the next round on. Each of `joins` is a
-    /// voxel reached at the end of the round it names, unless light reached
-    /// it sooner.
+    /// into it, and spreads from the next round on. So is an emissive
+    /// translucent voxel whose filter delays light by no rounds. A source
+    /// that light reached before its own light starts spreads from the
+    /// earlier round. Each of `joins` is a voxel reached at the end of the
+    /// round it names, unless light reached it sooner.
     fn flood_through(
         &self,
         sources: &[(usize, u32)],
@@ -841,7 +858,7 @@ impl Reference {
         let mut pass = 0;
         for round in 1..=self.reach {
             for &(i, start) in sources {
-                if start + 1 == round {
+                if start + 1 == round && reached_at[i] == UNREACHED {
                     reached_at[i] = pass;
                 }
             }
@@ -866,7 +883,7 @@ impl Reference {
                                 hand_offs.push((i, round));
                             }
                         }
-                        Meets::Delay(0) => {
+                        Meets::Delay(0) if !self.glows[i] => {
                             if from_before() {
                                 reached_at[i] = pass;
                                 distance[i] = round;

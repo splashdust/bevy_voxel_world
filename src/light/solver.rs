@@ -125,7 +125,7 @@ use super::faces::{could_reach_sooner, run_hashes, BorderLevels, Face, FaceHashe
 use super::fill::seed::{CellsAround, FillSeeds, Seeding};
 use super::fill::{FillCells, CELL};
 use super::filter::{hand_off_rounds, FilterTable, Pass};
-use super::inputs::{is_opaque, EmissiveVoxel, LightInputs, Occupancy, Rescan};
+use super::inputs::{EmissiveVoxel, LightInputs, Occupancy, Rescan};
 use super::kernel::{
     LightBox, Plane, Row, Seed, TwoWords, Waiting, HAND_OFF, MAX_ONE_WORD_REACH,
 };
@@ -212,10 +212,15 @@ impl ChunkLight {
     }
 
     /// Returns the light at the voxel `local` of the chunk, which holds
-    /// `voxel`. An opaque voxel holds no light, except an emissive one,
-    /// which holds its own level and light colour. A translucent voxel, of a
-    /// material in `filters`, holds the light leaving it, as an open voxel
-    /// does.
+    /// `voxel`:
+    ///
+    /// - An emissive voxel holds its own level and light colour, and no sky
+    ///   light, whether it is opaque or translucent. That is what the cell of
+    ///   an emissive voxel shows faces in its slot: see
+    ///   [`put_lamp`](super::slot::put_lamp).
+    /// - Any other opaque voxel holds no light.
+    /// - A translucent voxel, of a material in `filters`, holds the light
+    ///   leaving it, as an open voxel does.
     pub fn levels_at<I: Copy + PartialEq>(
         &self,
         local: UVec3,
@@ -223,16 +228,13 @@ impl ChunkLight {
         emission: &EmissionTable<I>,
         filters: &FilterTable<I>,
     ) -> LightLevels {
-        match voxel {
-            WorldVoxel::Solid(material)
-                if is_opaque(&voxel) && filters.get(material).is_none() =>
-            {
-                emitted(emission, emission.get(material))
-            }
-            _ => {
-                self.open_levels_at(local.x as usize, local.y as usize, local.z as usize)
+        if let WorldVoxel::Solid(material) = voxel {
+            let emitter = emission.get(material);
+            if emitter.is_some() || filters.get(material).is_none() {
+                return emitted(emission, emitter);
             }
         }
+        self.open_levels_at(local.x as usize, local.y as usize, local.z as usize)
     }
 
     /// Returns the light at the open voxel `x`, `y`, `z` of the chunk.
@@ -247,9 +249,9 @@ impl ChunkLight {
     }
 }
 
-/// Returns the light that an opaque voxel holds when its material gives off
-/// `emitter`, with the light colour that `emission` names for it. An opaque
-/// voxel that isn't emissive, with no `emitter`, holds no light.
+/// Returns the light that an emissive voxel holds when its material gives
+/// off `emitter`, with the light colour that `emission` names for it. A
+/// voxel with no `emitter` is opaque and holds no light.
 pub(crate) fn emitted<I: Copy + PartialEq>(
     emission: &EmissionTable<I>,
     emitter: Option<Emitter>,
@@ -1640,14 +1642,33 @@ fn spread_in<R: Row>(
         }
         let mut waiting = Waiting::default();
         let mut handing = Vec::new();
-        for (meets, rows) in filters {
+        // Only voxel light seeds emissive voxels, and only sky light starts
+        // lit, so a sky run passes an emissive filter voxel as any other.
+        let glowing = (lit.is_none()
+            && filters
+                .iter()
+                .any(|(meets, _)| *meets == Meets::Pass(Pass::Delay(0))))
+        .then(|| glowing_rows::<R>(neighbours, reach))
+        .flatten();
+        for (meets, mut rows) in filters {
             let delay = match meets {
                 Meets::Pass(Pass::Delay(0)) => {
-                    for (open, filter) in light_box.open_rows_mut().iter_mut().zip(&rows)
+                    // An emissive filter voxel stays closed and waits even
+                    // with no delay, since a seed opens its voxel for its own
+                    // round only. An open one would close for good after
+                    // that round.
+                    for (row, (open, filter)) in light_box
+                        .open_rows_mut()
+                        .iter_mut()
+                        .zip(&mut rows)
+                        .enumerate()
                     {
-                        *open |= *filter;
+                        let glow =
+                            glowing.as_ref().map_or(R::ZERO, |glowing| glowing[row]);
+                        *open |= *filter & !glow;
+                        *filter &= glow;
                     }
-                    continue;
+                    0
                 }
                 Meets::Pass(Pass::Delay(delay)) => delay,
                 Meets::HandOff(filter) => {
@@ -1765,6 +1786,34 @@ fn filter_rows<R: Row>(
             (group, rows)
         })
         .collect()
+}
+
+/// Returns the emissive translucent voxels of the chunks of `neighbours` as
+/// rows of a box of light of `reach`, or `None` where the box holds none.
+/// It reads every emissive voxel of the chunks that hold a light filter.
+fn glowing_rows<R: Row>(neighbours: &Neighbourhood, reach: usize) -> Option<Vec<R>> {
+    let planes: [Option<Box<Plane>>; 27] = std::array::from_fn(|index| {
+        let inputs = neighbours[index].as_ref()?;
+        inputs.filters.as_ref()?;
+        let mut plane: Option<Box<Plane>> = None;
+        for voxel in &inputs.emissive {
+            let (x, y, z) = (voxel.x() as usize, voxel.y() as usize, voxel.z() as usize);
+            if !inputs.opaque().holds(x, y, z) {
+                plane.get_or_insert_with(|| Box::new([0; CHUNK * CHUNK]))
+                    [x + y * CHUNK] |= 1 << z;
+            }
+        }
+        plane
+    });
+    if planes.iter().all(Option::is_none) {
+        return None;
+    }
+    let side = CHUNK + 2 * reach;
+    let mut rows = vec![R::ZERO; side * side];
+    fill_rows(&mut rows, reach, |index, x, y| {
+        Some(planes[index].as_ref()?[x + y * CHUNK])
+    });
+    Some(rows)
 }
 
 /// Returns the box of the thread in `cached` for light at the reach of

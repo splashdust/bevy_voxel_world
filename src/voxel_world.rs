@@ -604,12 +604,20 @@ impl<C: VoxelWorldConfig> VoxelWorld<'_, '_, C> {
     /// with the light colour of its voxel light.
     ///
     /// It reads the light that has landed for the finest published chunk
-    /// holding the voxel. In a level-0 chunk, a solid voxel reads 0, and an
-    /// emissive voxel reads its own level and light colour. An open voxel reads
-    /// the light that reached it. Light beside a chunk that isn't loaded can
-    /// read darker than the truth, never brighter. The light of a chunk can
-    /// change after the chunk appears, as chunks arriving around it relight
-    /// it. [`VoxelWorld::light_is_settled`] says when that has finished.
+    /// holding the voxel. In a level-0 chunk, a voxel reads by what it holds:
+    ///
+    /// - An emissive voxel reads its own level and light colour as voxel
+    ///   light, and sky light 0. That holds for a translucent one too, such as
+    ///   a glowing crystal, though light passes through it.
+    /// - Air reads the light that reached it.
+    /// - Any other translucent voxel reads the light leaving it, after its
+    ///   light filter.
+    /// - Any other solid voxel reads 0.
+    ///
+    /// Light beside a chunk that isn't loaded can read darker than the truth,
+    /// never brighter. The light of a chunk can change after the chunk
+    /// appears, as chunks arriving around it relight it.
+    /// [`VoxelWorld::light_is_settled`] says when that has finished.
     ///
     /// A chunk above LOD level 0, or a level-0 chunk with a non-default
     /// [`chunk_data_shape`](VoxelWorldConfig::chunk_data_shape), reads what it

@@ -23,9 +23,26 @@
 //! writes 0 to its texel, and the shader reads a cell holding light as it
 //! reads air.
 //!
+//! # The lamp marker
+//!
 //! A chunk with an emissive voxel touching an open voxel always needs a slot.
 //! Only a slot holds the cell of the emissive voxel itself, which makes its
-//! faces glow.
+//! faces glow. That cell holds the lamp marker of [`put_lamp`]: the top level
+//! in its voxel half, which no other voxel holds, and the level of the
+//! emissive voxel in its sky half. The shader reads a cell with the top
+//! level in its voxel half as no sky light, and the sky half as voxel light.
+//! The smooth reads of a face blend that cell with the cells beside it, as
+//! they blend any others.
+//!
+//! An emissive translucent voxel, such as a glowing crystal, holds the
+//! marker too. So a face that reads the cell of the crystal reads no sky
+//! light and the level of the crystal as voxel light, though sky light and
+//! the light of other sources pass through the crystal. The opaque face
+//! behind a crystal is such a face, whether the crystal lies in its own
+//! chunk or across a face of it, in the shell. A wider texel could keep the
+//! glow and the light passing the crystal apart, but it would double the
+//! memory of every slot in every lit world. A table of emission per material
+//! in the shader would need every custom material to carry it.
 //!
 //! # Formats
 //!
@@ -133,8 +150,9 @@ pub(crate) fn texel_levels(sky: u8, voxel: u8, precision: LightPrecision) -> Lig
 }
 
 /// Writes the marker of a lamp at the whole level `level` into the texel at
-/// `texel`: the top level, which no open voxel holds, in its voxel half, and
-/// its level in its sky half, which a solid never uses.
+/// `texel`: the top level, which no other voxel holds, in its voxel half, and
+/// its level in its sky half. An emissive voxel gives up its sky light for
+/// the marker, even a translucent one that sky light passes through.
 pub(crate) fn put_lamp(
     bytes: &mut [u8],
     texel: usize,
@@ -270,7 +288,10 @@ pub(crate) fn own_faces_see(light: &ChunkLight) -> FacesSee {
                 .emissive
                 .iter()
                 .any(|lamp| touches_open(opaque, lamp)),
-            _ => false,
+            // Only a translucent voxel can be emissive in a chunk with no
+            // opaque voxel.
+            Occupancy::Open => !light.inputs.emissive.is_empty(),
+            Occupancy::Full => false,
         },
         color: Seen::Nothing,
     }
@@ -642,7 +663,8 @@ fn touching_open(solid: &Plane, opaque: &Occupancy) -> Box<Plane> {
 }
 
 /// Whether the emissive voxel `lamp` touches a voxel outside `opaque` in its
-/// own chunk.
+/// own chunk. A translucent `lamp` lies outside `opaque` itself, so it always
+/// does: the faces of the solid voxels around it read its cell.
 fn touches_open(opaque: &Plane, lamp: &EmissiveVoxel) -> bool {
     let (x, y, z) = (lamp.x() as usize, lamp.y() as usize, lamp.z() as usize);
     let around = ((0b111u64 << z) >> 1) as u32;
@@ -1166,8 +1188,12 @@ pub(crate) fn border_voxels(inputs: &LightInputs, face: Face) -> Box<Plane> {
 
 /// Returns what [`across`] returns without light colours: the levels that
 /// the faces of a chunk whose voxels are `own` read across `face` from
-/// `neighbour`. It also notes whether an emissive voxel of the chunk on the
-/// face touches one of the voxels the faces read.
+/// `neighbour`. It also notes a lamp in either of two cases:
+///
+/// - An emissive voxel of the chunk on the face touches one of the voxels
+///   the faces read.
+/// - An emissive translucent voxel of `neighbour` on its face touches a solid
+///   voxel of the chunk, whose faces read its lamp marker in the shell.
 fn across_levels(
     own: &LightInputs,
     face: Face,
@@ -1190,11 +1216,22 @@ fn across_levels(
     let mut lamps = [0u32; CHUNK];
     for_lamps_on(&own.emissive, face, |u, v, _| lamps[v] |= 1 << u);
     let near_lamps = spread(lamps);
+    let mut glowing = [0u32; CHUNK];
+    for_lamps_on(&neighbour.inputs.emissive, back, |u, v, lamp| {
+        let (x, y, z) = lamp.at();
+        if !neighbour
+            .inputs
+            .opaque()
+            .holds(x as usize, y as usize, z as usize)
+        {
+            glowing[v] |= 1 << u;
+        }
+    });
 
     let mut seen = FacesSee::default();
     for v in 0..CHUNK {
         let mut cells = open[v] & near[v];
-        seen.lamp |= open[v] & near_lamps[v] != 0;
+        seen.lamp |= open[v] & near_lamps[v] != 0 || glowing[v] & near[v] != 0;
         while cells != 0 {
             let u = cells.trailing_zeros() as usize;
             cells &= cells - 1;

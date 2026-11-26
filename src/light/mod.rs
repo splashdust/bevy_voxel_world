@@ -398,6 +398,12 @@ impl<C: VoxelWorldConfig> LightSettings<C> {
         edits: &VoxelEdits<C, C::MaterialIndex>,
     ) -> Option<LightLevels> {
         let own = edits.reader().get(position);
+        // An emissive voxel holds its own light, even a translucent one.
+        if let Some(crate::voxel::WorldVoxel::Solid(material)) = own {
+            if let Some(emitter) = self.task.emission.get(material) {
+                return Some(solver::emitted(&self.task.emission, Some(emitter)));
+            }
+        }
         let open = match own {
             Some(voxel) => !is_opaque(&voxel),
             None => {
@@ -487,16 +493,17 @@ impl<C: VoxelWorldConfig> LightSettings<C> {
             .clone();
         let local = (position - chunk * crate::chunk::CHUNK_SIZE_I).as_uvec3();
         let (x, y, z) = (local.x as usize, local.y as usize, local.z as usize);
-        if light.inputs.opaque().holds(x, y, z) {
-            let emitter = light
-                .inputs
-                .emissive
-                .iter()
-                .find(|emitter| emitter.at() == (x as u8, y as u8, z as u8))
-                .map(|emitter| color::Emitter {
-                    level: emitter.level(),
-                    material: emitter.material(),
-                });
+        // An emissive voxel holds its own light, even a translucent one.
+        let emitter = light
+            .inputs
+            .emissive
+            .iter()
+            .find(|emitter| emitter.at() == (x as u8, y as u8, z as u8))
+            .map(|emitter| color::Emitter {
+                level: emitter.level(),
+                material: emitter.material(),
+            });
+        if emitter.is_some() || light.inputs.opaque().holds(x, y, z) {
             return Some(solver::emitted(&self.task.emission, emitter));
         }
         Some(light.open_levels_at(x, y, z))
