@@ -14,7 +14,7 @@ use super::enclosure::{
 use crate::prelude::*;
 use crate::test::light::edits::settle;
 use crate::test::light::filters::{translucent, DIM_GLASS, GLASS};
-use crate::test::light::voxel_light::{app, LampWorld, LAMP, STONE};
+use crate::test::light::voxel_light::{app, Hold, LampWorld, LAMP, STONE};
 
 /// Glass that passes only red light, and drops none of it.
 pub(super) const PURE_RED_GLASS: u8 = 10;
@@ -270,6 +270,59 @@ fn making_glass_opaque_reruns_the_sub_grid_chunks_holding_it_and_their_light_fol
         grid_sky(&mut app, entity, &[IN_LINE]),
         vec![15.0],
         "translucent glass opens it again"
+    );
+}
+
+/// A closed box lit by a lamp, with a wall of [`DIM_GLASS`] across it.
+fn lamp_behind_dimming_glass() -> HashMap<IVec3, u8> {
+    let (min, max) = (IVec3::ZERO, IVec3::new(12, 8, 8));
+    let wall: Vec<IVec3> = (1..=7)
+        .flat_map(|y| (1..=7).map(move |z| IVec3::new(6, y, z)))
+        .collect();
+    let mut voxels = with_panes(hollow(min, max), &wall, DIM_GLASS);
+    voxels.insert(IVec3::new(3, 4, 4), LAMP);
+    voxels
+}
+
+/// The voxel past the wall of [`lamp_behind_dimming_glass`].
+const PAST_THE_WALL: IVec3 = IVec3::new(9, 4, 4);
+
+#[test]
+fn a_sub_grid_chunk_task_running_through_a_filter_change_lands_with_the_new_filter() {
+    let _holding = Hold::exclusive();
+    let mut dark = glass_sky();
+    dark.light.as_mut().unwrap().sky = Sky::Off;
+    let at = Transform::from_xyz(-6.0, 4.0, -4.0);
+
+    let mut reference = app(dark.clone());
+    set_filter(&mut reference, DIM_GLASS, LightFilter::dim(5.0));
+    settle(&mut reference, "the reference world to settle");
+    let entity = spawn_voxels(&mut reference, at, lamp_behind_dimming_glass());
+    settle_light(&mut reference, "the reference box to settle");
+    let expected = grid_light(&mut reference, entity, &[PAST_THE_WALL])[0].voxel;
+
+    let mut app = app(dark);
+    settle(&mut app, "the world to settle");
+    // The only chunk of the sub-grid is at the origin of its grid, and its
+    // chunk task waits there until the hold is released.
+    let hold = Hold::new(IVec3::ZERO);
+    app.world_mut().resource_mut::<LampWorld>().mesh_hold = Some(hold.clone());
+    let entity = spawn_voxels(&mut app, at, lamp_behind_dimming_glass());
+    for _ in 0..5 {
+        app.update();
+    }
+    assert!(
+        hold.waited.load(std::sync::atomic::Ordering::Acquire) > 0,
+        "the chunk task of the sub-grid waits"
+    );
+    set_filter(&mut app, DIM_GLASS, LightFilter::dim(5.0));
+    app.update();
+    hold.release();
+    settle_light(&mut app, "the held chunk to land");
+    assert_eq!(
+        grid_light(&mut app, entity, &[PAST_THE_WALL])[0].voxel,
+        expected,
+        "past the wall after the change to dim(5)"
     );
 }
 
