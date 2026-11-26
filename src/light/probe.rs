@@ -271,7 +271,7 @@ impl<C: VoxelWorldConfig> SkyProbes<C> {
         }
 
         if fresh && edits.edit_stamp(position) == found.own_edits {
-            let mask = inputs.opaque().columns_along_y();
+            let mask = inputs.blocks_direct_sky().columns_along_y();
             let open = record.keeps_cells().then(|| open_cells(inputs.solid()));
             record.insert(position, &mask, open, found.own_edits);
             self.learned(position, &mask, view);
@@ -720,7 +720,7 @@ pub(crate) fn answer_loaded_again<C: VoxelWorldConfig>(
             let open = record.keeps_cells().then(|| open_cells(inputs.solid()));
             record.insert(
                 position,
-                &inputs.opaque().columns_along_y(),
+                &inputs.blocks_direct_sky().columns_along_y(),
                 open,
                 edits.edit_stamp(position),
             );

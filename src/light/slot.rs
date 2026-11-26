@@ -8,14 +8,20 @@
 //! those faces, as [`across`], whenever the light of either chunk changes. A
 //! neighbour that isn't loaded shows them nothing.
 //!
-//! The faces of a chunk read light from the open voxels in front of them.
-//! Those are the voxels of the chunk itself, and, through the shell of its
-//! slot, the border voxels of its six face neighbours. A chunk needs a slot
-//! unless every open voxel touching one of its solid voxels by a face, an
-//! edge or a corner holds one sky light level, one voxel light level and one
-//! light colour. Edges and corners count because a face off the voxel grid,
-//! from a mesher other than cubes, reads the voxels around it and not only
-//! the one in front.
+//! The faces of a chunk read light from the voxels in front of them. Those
+//! are the voxels of the chunk itself, and, through the shell of its slot,
+//! the border voxels of its six face neighbours. A chunk needs a slot unless
+//! every voxel that isn't opaque, touching one of its solid voxels by a face,
+//! an edge or a corner, holds one sky light level, one voxel light level and
+//! one light colour. Edges and corners count because a face off the voxel
+//! grid, from a mesher other than cubes, reads the voxels around it and not
+//! only the one in front.
+//!
+//! A translucent voxel holds the light leaving it, as an open voxel does. So
+//! an opaque face behind glass reads the light that passed the glass, and a
+//! face of the glass reads the air in front of it. Only an opaque voxel
+//! writes 0 to its texel, and the shader reads a cell holding light as it
+//! reads air.
 //!
 //! A chunk with an emissive voxel touching an open voxel always needs a slot.
 //! Only a slot holds the cell of the emissive voxel itself, which makes its
@@ -252,18 +258,20 @@ impl FacesSee {
 
 /// What a chunk's faces read from its own open voxels, given its `light`.
 pub(crate) fn own_faces_see(light: &ChunkLight) -> FacesSee {
-    let Occupancy::Mixed(solid) = light.inputs.solid() else {
+    let Some(touching) = in_front_of_faces(&light.inputs) else {
         return FacesSee::default();
     };
-    let touching = touching_open(solid);
     FacesSee {
         sky: seen_over(&light.sky, &touching),
         voxel: seen_over(&light.voxel, &touching),
-        lamp: light
-            .inputs
-            .emissive
-            .iter()
-            .any(|lamp| touches_open(solid, lamp)),
+        lamp: match light.inputs.opaque() {
+            Occupancy::Mixed(opaque) => light
+                .inputs
+                .emissive
+                .iter()
+                .any(|lamp| touches_open(opaque, lamp)),
+            _ => false,
+        },
         color: Seen::Nothing,
     }
 }
@@ -442,11 +450,14 @@ pub(crate) fn own_colors_seen(
     light: &ChunkLight,
     lamp_color: impl Fn(u16) -> u16,
 ) -> Seen<u16> {
-    let Occupancy::Mixed(solid) = light.inputs.solid() else {
+    let Some(touching) = in_front_of_faces(&light.inputs) else {
         return Seen::Nothing;
     };
-    let seen = colors_seen(light, &touching_open(solid));
-    lamps_seen(light, solid, seen, lamp_color)
+    let seen = colors_seen(light, &touching);
+    match light.inputs.opaque() {
+        Occupancy::Mixed(opaque) => lamps_seen(light, opaque, seen, lamp_color),
+        _ => seen,
+    }
 }
 
 /// Returns the packed light colours of the voxel light of every open voxel
@@ -462,18 +473,18 @@ pub(crate) fn open_colors_seen(
         return Seen::Nothing;
     };
     let seen = colors_seen(light, &open);
-    match light.inputs.solid() {
-        Occupancy::Mixed(solid) => lamps_seen(light, solid, seen, lamp_color),
+    match light.inputs.opaque() {
+        Occupancy::Mixed(opaque) => lamps_seen(light, opaque, seen, lamp_color),
         _ => seen,
     }
 }
 
 /// Returns `seen` joined with the packed light colour of each emissive voxel
-/// touching an open voxel, in the chunk lit by `light` whose solid voxels are
-/// `solid`.
+/// touching an open voxel, in the chunk lit by `light` whose opaque voxels
+/// are `opaque`.
 fn lamps_seen(
     light: &ChunkLight,
-    solid: &Plane,
+    opaque: &Plane,
     mut seen: Seen<u16>,
     lamp_color: impl Fn(u16) -> u16,
 ) -> Seen<u16> {
@@ -481,7 +492,7 @@ fn lamps_seen(
         if seen == Seen::Mixed {
             break;
         }
-        if touches_open(solid, lamp) {
+        if touches_open(opaque, lamp) {
             seen = seen.join(Seen::One(lamp_color(lamp.material())));
         }
     }
@@ -592,9 +603,25 @@ fn lit_voxels(levels: &ChunkLevels, voxels: &Plane, level: Option<u8>) -> Box<Pl
     lit
 }
 
-/// The open voxels of a chunk touching one of its `solid` voxels by a face,
-/// an edge or a corner, as columns along z like `solid`'s.
-pub(crate) fn touching_open(solid: &Plane) -> Box<Plane> {
+/// Returns the voxels in front of the faces of the chunk with `inputs`, as
+/// columns along z like a [`Plane`]: those that aren't opaque and touch a
+/// solid voxel by a face, an edge or a corner. A translucent voxel beside an
+/// opaque one counts, since the face of the opaque voxel reads it. Returns
+/// `None` for a chunk with no such voxel.
+pub(crate) fn in_front_of_faces(inputs: &LightInputs) -> Option<Box<Plane>> {
+    let opaque = inputs.opaque();
+    match inputs.solid() {
+        Occupancy::Open => None,
+        _ if matches!(opaque, Occupancy::Full) => None,
+        Occupancy::Mixed(solid) => Some(touching_open(solid, opaque)),
+        Occupancy::Full => Some(touching_open(&[!0; CHUNK * CHUNK], opaque)),
+    }
+}
+
+/// Returns the voxels of a chunk outside `opaque` touching one of its
+/// `solid` voxels by a face, an edge or a corner, as columns along z like
+/// `solid`.
+fn touching_open(solid: &Plane, opaque: &Occupancy) -> Box<Plane> {
     let mut along_z: Box<Plane> = Box::new([0; CHUNK * CHUNK]);
     for (spread, column) in along_z.iter_mut().zip(solid.iter()) {
         *spread = column | column << 1 | column >> 1;
@@ -608,19 +635,20 @@ pub(crate) fn touching_open(solid: &Plane) -> Box<Plane> {
                     near |= along_z[nx + ny * CHUNK];
                 }
             }
-            touching[x + y * CHUNK] = near & !solid[x + y * CHUNK];
+            touching[x + y * CHUNK] = near & !opaque.column(x, y);
         }
     }
     touching
 }
 
-/// Whether the emissive voxel `lamp` touches an open voxel of its own chunk.
-fn touches_open(solid: &Plane, lamp: &EmissiveVoxel) -> bool {
+/// Whether the emissive voxel `lamp` touches a voxel outside `opaque` in its
+/// own chunk.
+fn touches_open(opaque: &Plane, lamp: &EmissiveVoxel) -> bool {
     let (x, y, z) = (lamp.x() as usize, lamp.y() as usize, lamp.z() as usize);
     let around = ((0b111u64 << z) >> 1) as u32;
     (y.saturating_sub(1)..(y + 2).min(CHUNK)).any(|ny| {
         (x.saturating_sub(1)..(x + 2).min(CHUNK))
-            .any(|nx| !solid[nx + ny * CHUNK] & around != 0)
+            .any(|nx| !opaque[nx + ny * CHUNK] & around != 0)
     })
 }
 
@@ -1190,10 +1218,7 @@ fn across_levels(
 /// open voxels touching a solid voxel of the chunk lit by `light`. Both are
 /// in steps of the precision of the light.
 pub(crate) fn most_common(light: &ChunkLight) -> (u8, u8) {
-    let touching = match light.inputs.solid() {
-        Occupancy::Mixed(solid) => Some(touching_open(solid)),
-        _ => None,
-    };
+    let touching = in_front_of_faces(&light.inputs);
     let level = |levels| most_common_over(levels, touching.as_deref(), light.precision);
     (level(&light.sky), level(&light.voxel))
 }
@@ -1359,6 +1384,7 @@ mod tests {
         let precision = LightPrecision::default();
         let light = |occupancy: Occupancy, sky: u8, voxel: u8| ChunkLight {
             inputs: Arc::new(LightInputs {
+                filters: None,
                 occupancy,
                 emissive: Default::default(),
                 columns: crate::light::sky::ColumnAnswer::none(),
@@ -1418,6 +1444,7 @@ mod tests {
     fn light(occupancy: Occupancy, sky: ChunkLevels, voxel: u8) -> ChunkLight {
         ChunkLight {
             inputs: Arc::new(LightInputs {
+                filters: None,
                 occupancy,
                 emissive: Default::default(),
                 columns: ColumnAnswer::none(),
@@ -1492,6 +1519,7 @@ mod tests {
             .collect();
         ChunkLight {
             inputs: Arc::new(LightInputs {
+                filters: None,
                 occupancy,
                 emissive: emissive.into(),
                 columns: ColumnAnswer::none(),

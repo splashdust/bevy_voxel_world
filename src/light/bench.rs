@@ -342,6 +342,7 @@ impl SlotBox {
             }
             ChunkLight {
                 inputs: Arc::new(LightInputs {
+                    filters: None,
                     occupancy: Occupancy::Mixed(solid),
                     emissive: Default::default(),
                     columns: ColumnAnswer::none(),
@@ -390,7 +391,7 @@ pub fn emissive_scan<I: Copy + PartialEq + std::hash::Hash>(
     chunk.fill_type = FillType::Mixed;
     chunk.voxels = Some(voxels.clone());
     let emission = super::color::EmissionTable::white(emission);
-    LightInputs::of(&chunk, &emission, ColumnAnswer::none())
+    LightInputs::of(&chunk, &emission, &Default::default(), ColumnAnswer::none())
         .0
         .emissive
         .len()

@@ -35,6 +35,26 @@
 //! A run also hashes, for each of the six faces of the chunk, when light
 //! reached each voxel on that face: see [`FaceHashes`](super::faces::FaceHashes).
 //!
+//! # Light filters
+//!
+//! A translucent voxel delays light by the rounds of its light filter: see
+//! [`rounds`](super::filter::rounds). It is closed in the open rows, so no
+//! step reaches it. When a step first touches it in round `d`, it goes on a
+//! waiting list to join the light at the end of round `d + k`, for a delay of
+//! `k` rounds, the way sky fill seeds join. It then holds the level of round
+//! `d + k`, and from the next round it spreads as an open voxel. So each
+//! filter voxel on a path adds its own delay, and a wall of glass two voxels
+//! thick delays light twice as long as one. A filter of no rounds is open.
+//!
+//! [`LightBox::spread_filtered`] runs a box holding a filter that delays.
+//! After each step it scans the rows holding a waiting voxel for the voxels
+//! the step touched, and drops a row once every voxel of it is touched or it
+//! lies outside the rows of the round. Only those rows do extra work, and a
+//! run stops early only once the waiting list is empty. Marking touches
+//! inside the step loops would cost every row of every round instead. A box
+//! with no filter runs [`LightBox::spread`], whose loop never looks at a
+//! waiting list.
+//!
 //! # References
 //!
 //! - [Atrufulgium, "SIMD flood fill"](https://atrufulgium.net/2024/08/21/simd-flood-fill)
@@ -355,6 +375,53 @@ impl<R: Row> LightBox<R> {
         planes: &mut [Plane],
         faces: &mut [u64; 6],
     ) {
+        self.run::<false>(seeds, lit, fill, shape, scale, planes, faces, None);
+    }
+
+    /// Spreads light as [`spread`](Self::spread) does, through the light
+    /// filters of `waiting`, whose voxels must be closed in the open rows.
+    ///
+    /// When a step first touches a voxel of `waiting` in round `d`, the voxel
+    /// joins the light at the end of round `d + k`, for the `k` rounds of its
+    /// delay. It holds the level of that round, and from the next round it
+    /// spreads as an open voxel. A voxel that would join past the reach never
+    /// does.
+    #[allow(clippy::too_many_arguments)]
+    pub fn spread_filtered(
+        &mut self,
+        seeds: &[Seed],
+        lit: bool,
+        fill: &[(usize, Vec<R>)],
+        shape: LightShape,
+        scale: &LevelScale,
+        planes: &mut [Plane],
+        faces: &mut [u64; 6],
+        waiting: &mut Waiting<R>,
+    ) {
+        waiting.joins.resize_with(self.reach + 1, Vec::new);
+        for joins in waiting.joins.iter_mut() {
+            joins.clear();
+        }
+        waiting.left = 0;
+        self.run::<true>(seeds, lit, fill, shape, scale, planes, faces, Some(waiting));
+    }
+
+    /// Runs the rounds of [`spread`](Self::spread), and with `FILTERS` those
+    /// of [`spread_filtered`](Self::spread_filtered). The const generic keeps
+    /// a box with no light filter in a loop that never looks at `waiting`.
+    #[allow(clippy::too_many_arguments)]
+    #[inline(always)]
+    fn run<const FILTERS: bool>(
+        &mut self,
+        seeds: &[Seed],
+        lit: bool,
+        fill: &[(usize, Vec<R>)],
+        shape: LightShape,
+        scale: &LevelScale,
+        planes: &mut [Plane],
+        faces: &mut [u64; 6],
+        mut waiting: Option<&mut Waiting<R>>,
+    ) {
         debug_assert!(seeds.windows(2).all(|pair| pair[0].start <= pair[1].start));
         debug_assert_eq!(scale.reach() as usize, self.reach);
         debug_assert_eq!(planes.len(), scale.precision().bits());
@@ -394,13 +461,27 @@ impl<R: Row> LightBox<R> {
             let high = side - round;
             let z_mask = ones::<R>(low, high - low);
             let mut changed = if shape == LightShape::Round && round % 2 == 0 {
-                self.three_passes(low, high, z_mask, round, faces)
+                self.three_passes::<FILTERS>(
+                    low,
+                    high,
+                    z_mask,
+                    round,
+                    faces,
+                    waiting.as_deref_mut(),
+                )
             } else {
-                self.face_step(low, high, z_mask)
+                let changed = self.face_step(low, high, z_mask);
+                if let (true, Some(waiting)) = (FILTERS, waiting.as_deref_mut()) {
+                    self.touch::<false>(waiting, round, low, high, z_mask);
+                }
+                changed
             };
             while next_fill < fill.len() && fill[next_fill].0 == round {
                 changed |= self.join(&fill[next_fill].1, low, high, z_mask);
                 next_fill += 1;
+            }
+            if let (true, Some(waiting)) = (FILTERS, waiting.as_deref_mut()) {
+                changed |= self.join_waiting(waiting, round, low, high, z_mask);
             }
 
             for seed in round_seeds {
@@ -426,10 +507,116 @@ impl<R: Row> LightBox<R> {
                 self.capture_shell_round(level);
             }
             std::mem::swap(&mut self.reached, &mut self.next);
-            if changed == R::ZERO && next_seed == seeds.len() && next_fill == fill.len() {
+            // A voxel still waiting to join can start light moving again.
+            let waits =
+                FILTERS && waiting.as_ref().is_some_and(|waiting| waiting.left > 0);
+            if changed == R::ZERO
+                && next_seed == seeds.len()
+                && next_fill == fill.len()
+                && !waits
+            {
                 break;
             }
         }
+    }
+
+    /// Puts each voxel of `waiting` that the step of `round` touched on the
+    /// waiting list, to join at the end of the round its delay names, and
+    /// drops the rows left with nothing to watch.
+    ///
+    /// After a face step it reads the step from the reached rows. With
+    /// `THREE` it runs between the passes along y and z of three passes, and
+    /// reads each pass from the rows that pass started from.
+    ///
+    /// A row is dropped once every voxel of it is touched or lies outside the
+    /// rows of the round, since the rows of each later round lie within
+    /// those of this one. Scanning only the rows holding a filter, after the
+    /// step, costs less than marking touches inside the step loops, which
+    /// would cost every row of every round.
+    fn touch<const THREE: bool>(
+        &self,
+        waiting: &mut Waiting<R>,
+        round: usize,
+        low: usize,
+        high: usize,
+        z_mask: R,
+    ) {
+        let side = self.side;
+        let (reached, after_x, after_y) = (&self.reached, &self.pass, &self.next);
+        let Waiting {
+            watch, joins, left, ..
+        } = waiting;
+        let mut kept = 0;
+        for index in 0..watch.len() {
+            let (row, delay, mut untouched) = watch[index];
+            let i = row as usize;
+            let (x, y) = (i % side, i / side);
+            if x < low || x >= high || y < low || y >= high {
+                continue;
+            }
+            let step = if THREE {
+                let c = after_y[i];
+                reached[i - 1]
+                    | reached[i + 1]
+                    | after_x[i - side]
+                    | after_x[i + side]
+                    | c << 1
+                    | c >> 1
+            } else {
+                let c = reached[i];
+                c | c << 1
+                    | c >> 1
+                    | reached[i - 1]
+                    | reached[i + 1]
+                    | reached[i - side]
+                    | reached[i + side]
+            };
+            untouched &= z_mask;
+            let hit = step & untouched;
+            if hit != R::ZERO {
+                untouched &= !hit;
+                let at = round + delay as usize;
+                if at <= self.reach {
+                    joins[at].push((row, hit));
+                    *left += 1;
+                }
+            }
+            if untouched != R::ZERO {
+                watch[kept] = (row, delay, untouched);
+                kept += 1;
+            }
+        }
+        watch.truncate(kept);
+    }
+
+    /// Joins the voxels of `waiting` due at the end of `round`, opening them,
+    /// over rows `low..high` along x and y. Returns the bits newly reached.
+    fn join_waiting(
+        &mut self,
+        waiting: &mut Waiting<R>,
+        round: usize,
+        low: usize,
+        high: usize,
+        z_mask: R,
+    ) -> R {
+        let side = self.side;
+        let mut changed = R::ZERO;
+        let mut due = std::mem::take(&mut waiting.joins[round]);
+        waiting.left -= due.len();
+        for &(row, bits) in &due {
+            let i = row as usize;
+            let (x, y) = (i % side, i / side);
+            if x < low || x >= high || y < low || y >= high {
+                continue;
+            }
+            let bits = bits & z_mask;
+            self.open[i] |= bits;
+            self.next[i] |= bits;
+            changed |= bits & !self.reached[i];
+        }
+        due.clear();
+        waiting.joins[round] = due;
+        changed
     }
 
     /// Sets the entry of `reaching` for each light colour whose light lights
@@ -894,13 +1081,14 @@ impl<R: Row> LightBox<R> {
     /// A step along x, then along y, then along z, each from everything the
     /// step before reached, over rows `low..high` along x and y. Returns the
     /// bits newly reached.
-    fn three_passes(
+    fn three_passes<const FILTERS: bool>(
         &mut self,
         low: usize,
         high: usize,
         z_mask: R,
         round: usize,
         faces: &mut [u64; 6],
+        waiting: Option<&mut Waiting<R>>,
     ) -> R {
         let side = self.side;
         let width = high - low;
@@ -935,6 +1123,9 @@ impl<R: Row> LightBox<R> {
             }
         }
         self.hash_z_faces_after_y(round, faces);
+        if let (true, Some(waiting)) = (FILTERS, waiting) {
+            self.touch::<true>(waiting, round, low, high, z_mask);
+        }
         // Along z, in place.
         let mut changed = R::ZERO;
         for y in low..high {
@@ -951,6 +1142,29 @@ impl<R: Row> LightBox<R> {
             }
         }
         changed
+    }
+}
+
+/// The voxels of light filters in a box that delay light, and the waiting
+/// list of a run through them. It is kept between runs so a run allocates
+/// little.
+pub(crate) struct Waiting<R> {
+    /// The filter voxels no step has touched yet, as rows of the box: the
+    /// index of the row, the rounds of delay of its voxels, and their bits.
+    pub watch: Vec<(u32, u32, R)>,
+    /// By round, the voxels that join the light at its end, as rows.
+    joins: Vec<Vec<(u32, R)>>,
+    /// How many entries of `joins` are still to join.
+    left: usize,
+}
+
+impl<R> Default for Waiting<R> {
+    fn default() -> Self {
+        Self {
+            watch: Vec::new(),
+            joins: Vec::new(),
+            left: 0,
+        }
     }
 }
 

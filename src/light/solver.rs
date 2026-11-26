@@ -12,8 +12,8 @@
 //!
 //! # Why a solve reads only voxels
 //!
-//! The light of a chunk is a pure function of the occupancy, direct sky and
-//! emissive voxels of the 3×3×3 chunks around it. A solve reads them into a
+//! The light of a chunk is a pure function of the occupancy, light filters,
+//! direct sky and emissive voxels of the 3×3×3 chunks around it. A solve reads them into a
 //! light box for sky light and one for voxel light, each reaching the light
 //! reach of that light past each face of the chunk. It never reads the light
 //! of a neighbour. So the order chunks arrive in can't change the light of a
@@ -49,6 +49,12 @@
 //!
 //! Where no emissive voxel joins, voxel light isn't spread at all. This check,
 //! the cull, costs a few additions per emissive voxel in the light box.
+//!
+//! The cull and the reach run below only decide whether to do work, so they
+//! count a translucent voxel as open with no delay. Near light filters they
+//! can keep an emissive voxel or a light colour whose light the filters hold
+//! back, and the run then finds that it lights nothing. The runs themselves
+//! delay light at every filter: see [`kernel`](super::kernel).
 //!
 //! # Light colours
 //!
@@ -115,8 +121,9 @@ use super::config::LightShape;
 use super::faces::{could_reach_sooner, run_hashes, BorderLevels, Face, FaceHashes};
 use super::fill::seed::{CellsAround, FillSeeds, Seeding};
 use super::fill::{FillCells, CELL};
+use super::filter::{rounds, FilterTable};
 use super::inputs::{is_opaque, EmissiveVoxel, LightInputs, Occupancy, Rescan};
-use super::kernel::{LightBox, Plane, Row, Seed, TwoWords, MAX_ONE_WORD_REACH};
+use super::kernel::{LightBox, Plane, Row, Seed, TwoWords, Waiting, MAX_ONE_WORD_REACH};
 use super::levels::{LevelScale, LightLevels};
 use super::sky::{ColumnAnswer, SkyFound, SkyWalk, WalkCounters};
 use super::slot::{
@@ -125,6 +132,7 @@ use super::slot::{
 use super::view::{world_position, LightView, Missing, Snapshot};
 use crate::chunk::{ChunkData, CHUNK_SIZE_I, CHUNK_SIZE_U};
 use crate::grid::{GridId, GridKey};
+use crate::translucency::LightFilter;
 use crate::voxel::WorldVoxel;
 
 const CHUNK: usize = CHUNK_SIZE_U as usize;
@@ -195,15 +203,20 @@ impl ChunkLight {
 
     /// Returns the light at the voxel `local` of the chunk, which holds
     /// `voxel`. An opaque voxel holds no light, except an emissive one,
-    /// which holds its own level and light colour.
+    /// which holds its own level and light colour. A translucent voxel, of a
+    /// material in `filters`, holds the light leaving it, as an open voxel
+    /// does.
     pub fn levels_at<I: Copy + PartialEq>(
         &self,
         local: UVec3,
         voxel: WorldVoxel<I>,
         emission: &EmissionTable<I>,
+        filters: &FilterTable<I>,
     ) -> LightLevels {
         match voxel {
-            WorldVoxel::Solid(material) if is_opaque(&voxel) => {
+            WorldVoxel::Solid(material)
+                if is_opaque(&voxel) && filters.get(material).is_none() =>
+            {
                 emitted(emission, emission.get(material))
             }
             _ => {
@@ -250,6 +263,9 @@ pub(crate) struct LightTaskSettings<I> {
     pub routed: bool,
     /// Each emissive material, its level and its light colour.
     pub emission: EmissionTable<I>,
+    /// The light filter of each translucent material, which world chunks
+    /// read as they build their inputs.
+    pub filters: FilterTable<I>,
     pub counters: Arc<LightCounters>,
     /// Counts the world's changes to these settings, so light solved under
     /// older settings can be told apart as it lands.
@@ -531,7 +547,16 @@ impl<I: Copy + PartialEq> LightTask<I> {
             }
             None => (ColumnAnswer::none(), None),
         };
-        let (inputs, scanned) = LightInputs::of(chunk, &settings.emission, columns);
+        // The chunks of a sub-grid treat every solid voxel as opaque, as the
+        // inputs their edits build do.
+        let no_filters = FilterTable::default();
+        let filters = if self.grid == GridId::WORLD {
+            &settings.filters
+        } else {
+            &no_filters
+        };
+        let (inputs, scanned) =
+            LightInputs::of(chunk, &settings.emission, filters, columns);
         if scanned {
             settings
                 .counters
@@ -1265,6 +1290,15 @@ fn spread_in<R: Row>(
                 Some(lit[index].as_ref()?[x + y * CHUNK])
             });
         }
+        // Sky fill sees no light filter, so its seeds run with every filter
+        // voxel closed. Filters that delay light by no rounds open again
+        // after that, and the others stay closed for the waiting list.
+        let filters = filter_rows::<R>(neighbours, reach);
+        for (_, rows) in &filters {
+            for (open, filter) in light_box.open_rows_mut().iter_mut().zip(rows) {
+                *open &= !*filter;
+            }
+        }
         let fill_rows = match fill {
             Some((seeds, finding, counters)) => {
                 let started = Instant::now();
@@ -1278,19 +1312,79 @@ fn spread_in<R: Row>(
             }
             None => Vec::new(),
         };
+        let mut waiting = Waiting::default();
+        for (delay, rows) in filters {
+            if delay == 0 {
+                for (open, filter) in light_box.open_rows_mut().iter_mut().zip(&rows) {
+                    *open |= *filter;
+                }
+                continue;
+            }
+            let held = rows.into_iter().enumerate();
+            waiting.watch.extend(
+                held.filter(|(_, bits)| *bits != R::ZERO)
+                    .map(|(row, bits)| (row as u32, delay, bits)),
+            );
+        }
         let mut planes = empty_planes(scale.precision());
         let mut faces = [0; 6];
-        light_box.spread(
-            seeds,
-            lit.is_some(),
-            &fill_rows,
-            shape,
-            scale,
-            &mut planes,
-            &mut faces,
-        );
+        if waiting.watch.is_empty() {
+            light_box.spread(
+                seeds,
+                lit.is_some(),
+                &fill_rows,
+                shape,
+                scale,
+                &mut planes,
+                &mut faces,
+            );
+        } else {
+            light_box.spread_filtered(
+                seeds,
+                lit.is_some(),
+                &fill_rows,
+                shape,
+                scale,
+                &mut planes,
+                &mut faces,
+                &mut waiting,
+            );
+        }
         (planes, faces)
     })
+}
+
+/// Returns the voxels of the light filters of the chunks of `neighbours` as
+/// rows of a box of light of `reach`, by the rounds each delays that light,
+/// one box of rows per number of rounds. A box with no filter returns none.
+fn filter_rows<R: Row>(neighbours: &Neighbourhood, reach: usize) -> Vec<(u32, Vec<R>)> {
+    let delay = |filter: &LightFilter| rounds(filter.dim_levels(), reach as u32);
+    let mut delays: Vec<u32> = Vec::new();
+    for inputs in neighbours.iter().flatten() {
+        for (filter, _) in inputs.filters.iter().flat_map(|filters| filters.filters()) {
+            if !delays.contains(&delay(filter)) {
+                delays.push(delay(filter));
+            }
+        }
+    }
+    let side = CHUNK + 2 * reach;
+    delays
+        .into_iter()
+        .map(|rounds| {
+            let mut rows = vec![R::ZERO; side * side];
+            fill_rows(&mut rows, reach, |index, x, y| {
+                let filters = neighbours[index].as_ref()?.filters.as_ref()?;
+                Some(
+                    filters
+                        .filters()
+                        .iter()
+                        .filter(|(filter, _)| delay(filter) == rounds)
+                        .fold(0, |held, (_, voxels)| held | voxels.column(x, y)),
+                )
+            });
+            (rounds, rows)
+        })
+        .collect()
 }
 
 /// Returns the box of the thread in `cached` for light at the reach of
@@ -1550,6 +1644,7 @@ mod tests {
         columns: ColumnAnswer,
     ) -> Arc<LightInputs> {
         Arc::new(LightInputs {
+            filters: None,
             occupancy,
             emissive: emissive.into(),
             columns,
@@ -1759,6 +1854,7 @@ mod tests {
             shape: LightShape::Round,
             routed: false,
             emission: EmissionTable::default(),
+            filters: FilterTable::default(),
             counters: Arc::new(LightCounters::default()),
             generation: 0,
             sky_generation: 0,

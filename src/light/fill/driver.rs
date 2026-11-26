@@ -161,7 +161,12 @@ impl<C: VoxelWorldConfig> SkyFillWork<C> {
             let count = edits.edit_stamp(position);
             if chunk.edits == count {
                 let open = Some(open_cells(inputs.solid()));
-                record.insert(position, &inputs.opaque().columns_along_y(), open, count);
+                record.insert(
+                    position,
+                    &inputs.blocks_direct_sky().columns_along_y(),
+                    open,
+                    count,
+                );
             }
             self.dirty.insert(position);
         }

@@ -661,6 +661,7 @@ pub(super) fn chunk_voxel_light(
                             local.as_uvec3(),
                             voxel,
                             &settings.task.emission,
+                            &settings.task.filters,
                         );
                         Some((p, levels.voxel))
                     })

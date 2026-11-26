@@ -435,7 +435,8 @@ struct FrontLight {
 //
 // A level of zero reads as a wall and weighs 0. The diagonal also weighs 0
 // when both cells beside it are zero, so no light passes through a corner
-// between two solids.
+// between two opaque voxels. A translucent voxel holds the light leaving it,
+// so its cell counts as air does.
 fn blend_weights(levels: vec4<f32>, du: f32, dv: f32) -> vec4<f32> {
     let w_front = step(0.01, levels.x) * (1.0 - du) * (1.0 - dv);
     let w_u = step(0.01, levels.y) * du * (1.0 - dv);
@@ -698,8 +699,8 @@ fn unit_normal(normal: vec3<f32>) -> vec3<f32> {
 // A face on the grid has its normal on an axis and its position on a plane
 // between cells. It reads the cell in front of it, at `local + n / 2`, and
 // with smoothed light also the three nearest neighbours of that cell in the
-// plane of the face. Any other face, such as a slope, may cut into a solid
-// voxel, so the cell at `local + n / 2` may be solid. Such a face reads the 8
+// plane of the face. Any other face, such as a slope, may cut into an opaque
+// voxel, so the cell at `local + n / 2` may be opaque. Such a face reads the 8
 // cells around that point instead, leaving out those with no light and those
 // not joined to the nearest of the 8. On a cube face that would read the same
 // as the read on the grid, which costs less.

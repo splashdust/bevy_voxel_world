@@ -27,6 +27,7 @@ pub(crate) mod config;
 mod edit;
 mod faces;
 pub(crate) mod fill;
+pub(crate) mod filter;
 pub(crate) mod hinted;
 mod inputs;
 mod kernel;
@@ -324,7 +325,8 @@ impl<C: VoxelWorldConfig> LightSettings<C> {
         let light = self.view.read().get(&key.position)?.light.clone();
         let voxel = chunk.get_voxel_at_world_position(position)?;
         let local = (position - key.min_voxel()).as_uvec3();
-        let levels = light.levels_at(local, voxel, &self.task.emission);
+        let levels =
+            light.levels_at(local, voxel, &self.task.emission, &self.task.filters);
         // A chunk of air whose open voxels all have direct sky reads 15
         // anyway, so the larger of the two needs no check for it.
         if light.inputs.reads_fill_cells() {
@@ -561,9 +563,16 @@ pub(crate) fn build<C: VoxelWorldConfig>(app: &mut App, world: &C) {
     let routed = app.world().contains_resource::<route::LightRoute<C>>();
     let fill_cells = FillCells::default();
     let field = fill::driver::field_of(&config);
+    // Light keeps the light filters the world declares at plugin build.
+    let filters = app
+        .world()
+        .resource::<crate::material_table::WorldMaterials<C>>()
+        .table
+        .light_filters();
     let task = Arc::new(task_settings::<C>(
         &config,
         &emissive_materials,
+        filter::FilterTable::new(filters),
         routed,
         field.as_ref().map(|_| fill_cells.clone()),
     ));
@@ -857,6 +866,7 @@ pub(crate) fn follow_config<C: VoxelWorldConfig>(
         ..task_settings::<C>(
             &settings.config,
             &settings.emissive_materials,
+            old.filters.clone(),
             old.routed,
             field.as_ref().map(|_| settings.fill_cells.clone()),
         )
@@ -1048,6 +1058,7 @@ fn recolor<C: VoxelWorldConfig>(
         shape: old.shape,
         routed: old.routed,
         emission: table,
+        filters: old.filters.clone(),
         counters: old.counters.clone(),
         generation: old.generation,
         sky_generation: old.sky_generation,
@@ -1119,7 +1130,9 @@ fn holding_materials(view: &LightView, materials: &[u16]) -> Vec<GridKey> {
 /// chunk of air has one exactly when a solid lies in its padding. A chunk of
 /// air with no solid in its padding keeps its light, which may then lag a
 /// setting behind. No face reads that light, and a change to its direct sky
-/// relights it. A solid chunk has no open voxel. It relights only when
+/// relights it. A chunk holding a translucent voxel and no opaque one
+/// relights too, since its translucent voxels hold light. A chunk of opaque
+/// voxels has no open voxel. It relights only when
 /// `emission_changed`, to find its emissive voxels again for the solves of
 /// its neighbours.
 ///
@@ -1144,9 +1157,14 @@ fn relight_settings<C: VoxelWorldConfig>(
                 || match chunk.light.inputs.opaque() {
                     Occupancy::Mixed(_) => true,
                     Occupancy::Full => emission_changed,
-                    Occupancy::Open => chunk_map
-                        .get(&ChunkKey::new(*position, 0))
-                        .is_some_and(|data| matches!(data.fill_type, FillType::Mixed)),
+                    // A chunk of translucent voxels holds light, though no
+                    // voxel of it is opaque.
+                    Occupancy::Open => {
+                        chunk.light.inputs.filters.is_some()
+                            || chunk_map.get(&ChunkKey::new(*position, 0)).is_some_and(
+                                |data| matches!(data.fill_type, FillType::Mixed),
+                            )
+                    }
                 }
         })
         .map(|(position, _)| position)
@@ -1227,6 +1245,7 @@ pub(crate) fn placeholder_sky(config: &LightPropagation) -> u8 {
 fn task_settings<C: VoxelWorldConfig>(
     config: &LightPropagation,
     emissive_materials: &[(C::MaterialIndex, Emission)],
+    filters: filter::FilterTable<C::MaterialIndex>,
     routed: bool,
     fill: Option<FillCells>,
 ) -> LightTaskSettings<C::MaterialIndex> {
@@ -1239,6 +1258,7 @@ fn task_settings<C: VoxelWorldConfig>(
         shape: config.shape,
         routed,
         emission: color::EmissionTable::new(emissive_materials),
+        filters,
         counters: Arc::new(LightCounters::default()),
         generation: 0,
         sky_generation: 0,

@@ -205,6 +205,24 @@ impl<I: Copy + Eq + std::hash::Hash> MaterialTable<I> {
             .unwrap_or(MaterialProperties::OPAQUE)
     }
 
+    /// Returns each translucent material with its light filter, the list
+    /// that light reads.
+    ///
+    /// A translucent material that is also emissive is left out, so light
+    /// treats its voxels as opaque, as it treats every emissive voxel.
+    #[cfg(feature = "light_propagation")]
+    pub fn light_filters(&self) -> Vec<(I, LightFilter)> {
+        self.materials
+            .iter()
+            .filter_map(|(material, properties)| match properties.seen {
+                Seen::Through(filter) if properties.emission.is_none() => {
+                    Some((*material, filter))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
     /// Returns a lookup that reads runs of voxels from this table.
     pub fn lookup(&self) -> MaterialLookup<'_, I> {
         MaterialLookup {

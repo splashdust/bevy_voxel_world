@@ -442,6 +442,7 @@ mod tests {
         }
         occupancy.normalize();
         Arc::new(LightInputs {
+            filters: None,
             occupancy,
             emissive: Default::default(),
             columns: ColumnAnswer::none(),

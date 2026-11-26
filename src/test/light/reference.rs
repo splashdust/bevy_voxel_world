@@ -13,6 +13,14 @@
 //!
 //! Levels are held in steps, from 0 to `top`. Direct sky holds `top`, which is
 //! 15 at 16 steps and 255 at 256 steps.
+//!
+//! A voxel of a translucent material holds light, and light passes it late.
+//! Its light filter drops light by some levels, which each kind of light
+//! turns into `round(levels × (reach + 1) / 15)` rounds of its own reach. A
+//! voxel that light first reaches in round `d` holds no light until the end
+//! of round `d` plus those rounds, and light spreads from it after that. A
+//! filter of no rounds passes light as air does. Direct sky stops at
+//! translucent voxels as at any solid voxel.
 
 use bevy::prelude::*;
 
@@ -20,7 +28,9 @@ use crate::prelude::{LightShape, Sky, WorldVoxel};
 
 mod fill;
 
-pub(super) use fill::{fill_reference_everywhere, fill_reference_in_steps};
+pub(super) use fill::{
+    fill_reference_everywhere, fill_reference_in_steps, fill_reference_through,
+};
 
 /// Not reached by any source.
 const UNREACHED: u32 = u32::MAX;
@@ -29,7 +39,13 @@ const UNREACHED: u32 = u32::MAX;
 pub(super) struct Reference {
     min: IVec3,
     size: IVec3,
+    /// Whether each voxel holds light: it isn't solid, or it is translucent.
     open: Vec<bool>,
+    /// Whether each voxel holds a material, translucent or not.
+    solid: Vec<bool>,
+    /// The rounds by which each translucent voxel delays light, 0 for every
+    /// other voxel.
+    delay: Vec<u32>,
     /// The declared level of each emissive voxel, rounded to a whole level.
     emissive: Vec<Option<u8>>,
     reach: u32,
@@ -143,16 +159,75 @@ impl Reference {
         voxel_at: impl Fn(IVec3) -> WorldVoxel<I>,
         emission: impl Fn(I) -> Option<(f32, [f32; 3])>,
     ) -> Self {
+        Self::filtered_voxel_light(
+            top,
+            min,
+            max,
+            reach,
+            shape,
+            voxel_at,
+            emission,
+            |_| None,
+        )
+    }
+
+    /// Works as [`voxel_light_in_steps`](Self::voxel_light_in_steps) through
+    /// light filters. `filter` gives the levels a translucent material drops
+    /// light by, for each voxel of it crossed.
+    #[allow(clippy::too_many_arguments)]
+    pub fn voxel_light_through<I: Copy + PartialEq>(
+        top: u32,
+        min: IVec3,
+        max: IVec3,
+        reach: u32,
+        shape: LightShape,
+        voxel_at: impl Fn(IVec3) -> WorldVoxel<I>,
+        emission: impl Fn(I) -> Option<f32>,
+        filter: impl Fn(I) -> Option<f32>,
+    ) -> Self {
+        Self::filtered_voxel_light(
+            top,
+            min,
+            max,
+            reach,
+            shape,
+            voxel_at,
+            |material| emission(material).map(|level| (level, [1.0; 3])),
+            filter,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn filtered_voxel_light<I: Copy + PartialEq>(
+        top: u32,
+        min: IVec3,
+        max: IVec3,
+        reach: u32,
+        shape: LightShape,
+        voxel_at: impl Fn(IVec3) -> WorldVoxel<I>,
+        emission: impl Fn(I) -> Option<(f32, [f32; 3])>,
+        filter: impl Fn(I) -> Option<f32>,
+    ) -> Self {
         let size = max - min;
         let count = (size.x * size.y * size.z) as usize;
         let mut open = Vec::with_capacity(count);
+        let mut solid = Vec::with_capacity(count);
+        let mut delay = Vec::with_capacity(count);
         let mut emissive = Vec::with_capacity(count);
         let mut own_color = Vec::with_capacity(count);
         for z in 0..size.z {
             for y in 0..size.y {
                 for x in 0..size.x {
                     let voxel = voxel_at(min + IVec3::new(x, y, z));
-                    open.push(!voxel.is_solid());
+                    let drop = match voxel {
+                        WorldVoxel::Solid(material) => filter(material),
+                        _ => None,
+                    };
+                    open.push(!voxel.is_solid() || drop.is_some());
+                    solid.push(voxel.is_solid());
+                    delay.push(drop.map_or(0, |levels| {
+                        (levels * (reach + 1) as f32 / 15.0).round() as u32
+                    }));
                     let declared = match voxel {
                         WorldVoxel::Solid(material) => emission(material),
                         _ => None,
@@ -173,6 +248,8 @@ impl Reference {
             min,
             size,
             open,
+            solid,
+            delay,
             emissive,
             reach,
             shape,
@@ -274,10 +351,33 @@ impl Reference {
         sky: &Sky,
         voxel_at: impl Fn(IVec3) -> WorldVoxel<I>,
     ) -> Self {
-        let mut reference =
-            Self::voxel_light_in_steps(steps, min, max, reach, shape, &voxel_at, |_| {
-                None
-            });
+        Self::sky_light_through(steps, min, max, reach, shape, sky, voxel_at, |_| None)
+    }
+
+    /// Works as [`sky_light_in_steps`](Self::sky_light_in_steps) through
+    /// light filters. `filter` gives the levels a translucent material drops
+    /// light by, for each voxel of it crossed.
+    #[allow(clippy::too_many_arguments)]
+    pub fn sky_light_through<I: Copy + PartialEq>(
+        steps: u32,
+        min: IVec3,
+        max: IVec3,
+        reach: u32,
+        shape: LightShape,
+        sky: &Sky,
+        voxel_at: impl Fn(IVec3) -> WorldVoxel<I>,
+        filter: impl Fn(I) -> Option<f32>,
+    ) -> Self {
+        let mut reference = Self::voxel_light_through(
+            steps,
+            min,
+            max,
+            reach,
+            shape,
+            &voxel_at,
+            |_| None,
+            filter,
+        );
         let size = reference.size;
         // The highest voxel each chunk's column must be clear up to.
         let top = |y: i32| -> Option<i32> {
@@ -296,11 +396,11 @@ impl Reference {
                     let mut solid_from = i32::MAX;
                     for y in (min.y..=highest).rev() {
                         let p = IVec3::new(min.x + x, y, min.z + z);
-                        let open = match reference.index(p) {
-                            Some(i) => reference.open[i],
-                            None => !voxel_at(p).is_solid(),
+                        let solid = match reference.index(p) {
+                            Some(i) => reference.solid[i],
+                            None => voxel_at(p).is_solid(),
                         };
-                        if !open {
+                        if solid {
                             solid_from = y;
                             continue;
                         }
@@ -443,6 +543,10 @@ impl Reference {
     /// at a time into open voxels. A diamond round is one face step. A round
     /// shape makes every second round three passes instead, along x, then y,
     /// then z, each spreading one step from everything reached so far.
+    ///
+    /// A translucent voxel that delays light is reached at the end of the
+    /// round its delay names, counted from the round a pass first spread
+    /// into it, and spreads from the next round on.
     fn flood(&self, sources: &[(usize, u32)]) -> Vec<u32> {
         let count = self.open.len();
         let mut distance = vec![UNREACHED; count];
@@ -452,6 +556,9 @@ impl Reference {
         // When each voxel was reached, as a count of passes, so a pass spreads
         // only from voxels reached before it began.
         let mut reached_at = vec![UNREACHED; count];
+        // The round at whose end each delaying voxel is reached, once light
+        // has spread into it.
+        let mut joins_at = vec![UNREACHED; count];
         let mut pass = 0;
         for round in 1..=self.reach {
             for &(i, start) in sources {
@@ -470,14 +577,28 @@ impl Reference {
                     if !self.open[i] || reached_at[i] != UNREACHED {
                         continue;
                     }
+                    if joins_at[i] != UNREACHED {
+                        continue;
+                    }
                     let from_before =
                         self.neighbours(i, axis).any(|n| reached_at[n] < pass);
-                    if from_before {
+                    if !from_before {
+                        continue;
+                    }
+                    if self.delay[i] > 0 {
+                        joins_at[i] = round + self.delay[i];
+                    } else {
                         reached_at[i] = pass;
                         distance[i] = round;
                     }
                 }
                 pass += 1;
+            }
+            for i in 0..count {
+                if joins_at[i] == round && reached_at[i] == UNREACHED {
+                    reached_at[i] = pass;
+                    distance[i] = round;
+                }
             }
         }
         distance

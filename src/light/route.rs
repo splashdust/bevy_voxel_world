@@ -261,15 +261,14 @@ use super::color::{color_slot_entry, tag_cut, unpack, MAX_COLOR_SLOTS, WHITE};
 use super::config::{LightPrecision, LightPropagation};
 use super::faces::Face;
 use super::fill::{cell_level, CellFill, FillCells, CELL};
-use super::inputs::Occupancy;
 use super::kernel::Plane;
 use super::levels::LightLevels;
 use super::slot::{
     across, across_voxels, border_colors, border_plane, border_sees, border_voxels,
     cell_index, color_slot_bytes, color_texel_at, colors_seen, convert_texels,
-    count_colors, most_common, most_common_open, open_colors_seen, open_voxels,
-    open_voxels_see, own_colors_seen, shell_cell, slot_bytes, texel_at, texel_bytes,
-    texel_levels, texture_format, touching_open, write_shell, BorderPlane, ChunkBorders,
+    count_colors, in_front_of_faces, most_common, most_common_open, open_colors_seen,
+    open_voxels, open_voxels_see, own_colors_seen, shell_cell, slot_bytes, texel_at,
+    texel_bytes, texel_levels, texture_format, write_shell, BorderPlane, ChunkBorders,
     FacesSee, Seen, ShellPlane, SlotParts, COLOR_TEXEL_BYTES, PLANE_TEXELS,
 };
 use super::slot_pool::{Holders, SlotPool};
@@ -2104,10 +2103,10 @@ impl<C: VoxelWorldConfig> LightRoute<C> {
     ) -> u16 {
         let chunk = &self.chunks[&id];
         let mut counts = Vec::new();
-        let own = match light.inputs.solid() {
-            _ if chunk.kept => open_voxels(light.inputs.opaque()),
-            Occupancy::Mixed(solid) => Some(touching_open(solid)),
-            _ => None,
+        let own = if chunk.kept {
+            open_voxels(light.inputs.opaque())
+        } else {
+            in_front_of_faces(&light.inputs)
         };
         if let Some(own) = own {
             count_colors(light, &own, level, &mut counts);
@@ -3409,6 +3408,7 @@ mod tests {
         let above: Plane = [!0 << 16; 32 * 32];
         let light = ChunkLight {
             inputs: Arc::new(LightInputs {
+                filters: None,
                 occupancy,
                 emissive: Default::default(),
                 columns: ColumnAnswer::none(),
@@ -3438,6 +3438,7 @@ mod tests {
         let precision = LightPropagation::default().precision;
         let light = ChunkLight {
             inputs: Arc::new(LightInputs {
+                filters: None,
                 occupancy: Occupancy::Open,
                 emissive: Default::default(),
                 columns: ColumnAnswer::none(),
@@ -3630,6 +3631,7 @@ mod tests {
         occupancy.normalize();
         Arc::new(ChunkLight {
             inputs: Arc::new(LightInputs {
+                filters: None,
                 occupancy,
                 emissive: Default::default(),
                 columns: ColumnAnswer::none(),
@@ -3789,6 +3791,7 @@ mod tests {
         }
         Arc::new(ChunkLight {
             inputs: Arc::new(LightInputs {
+                filters: None,
                 occupancy: Occupancy::Open,
                 emissive: Default::default(),
                 columns: ColumnAnswer::none(),
@@ -3914,6 +3917,7 @@ mod tests {
         occupancy.normalize();
         let light = Arc::new(ChunkLight {
             inputs: Arc::new(LightInputs {
+                filters: None,
                 occupancy,
                 emissive: Default::default(),
                 columns: ColumnAnswer::none(),
@@ -4004,6 +4008,7 @@ mod tests {
             .collect();
         let light = ChunkLight {
             inputs: Arc::new(LightInputs {
+                filters: None,
                 occupancy,
                 emissive: Default::default(),
                 columns: ColumnAnswer::none(),
@@ -4128,6 +4133,7 @@ mod tests {
             material: 0,
         };
         let inputs = LightInputs {
+            filters: None,
             occupancy: light.inputs.occupancy.clone(),
             emissive: vec![EmissiveVoxel::new(16, 16, 16, emitter)].into(),
             columns: ColumnAnswer::none(),

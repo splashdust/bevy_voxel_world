@@ -353,6 +353,16 @@ impl LightFilter {
         Self { color, ..self }
     }
 
+    /// Returns how many levels light drops for each voxel of this filter
+    /// crossed, by its dim alone, whatever its colour.
+    #[cfg_attr(
+        not(feature = "light_propagation"),
+        allow(dead_code, reason = "only light reads filters")
+    )]
+    pub(crate) fn dim_levels(&self) -> f32 {
+        self.dim
+    }
+
     /// Returns how many levels the red, green and blue components of light
     /// drop for each voxel of this filter crossed. A component the filter
     /// blocks drops by infinity.

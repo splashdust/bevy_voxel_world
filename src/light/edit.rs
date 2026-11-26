@@ -23,6 +23,10 @@
 //!
 //! - A placed solid relights only if its voxel held light.
 //! - A dug solid relights only if a voxel beside it held light.
+//! - Placing, removing or swapping a translucent voxel relights if that
+//!   voxel or a voxel beside it held light, since light passes it late. So a
+//!   swap of stone for glass in a lit wall relights, where a swap of stone
+//!   for brick doesn't.
 //! - Placing or removing an emissive voxel always relights.
 //! - In a world with light colours, swapping one emissive material for
 //!   another always relights. The ripple goes on past the chunk because face
@@ -97,6 +101,7 @@ use bevy::platform::time::Instant;
 use bevy::prelude::*;
 
 use super::fill::{cell_bit, open_cells, CELL};
+use super::filter::FilterPlanes;
 use super::hinted::air_inputs;
 use super::inputs::{is_opaque, uniform_emission, EmissiveVoxel, LightInputs};
 use super::probe::SkyProbes;
@@ -229,6 +234,7 @@ pub(crate) fn relight_edits<C: VoxelWorldConfig>(
         _ => generated.get(&p).copied().unwrap_or(WorldVoxel::Unset),
     };
     let emission = &settings.task.emission;
+    let filters = &settings.task.filters;
     let emitter_of =
         |voxel: WorldVoxel<C::MaterialIndex>| uniform_emission(voxel, emission);
     let reach = reach_of(&settings.task);
@@ -261,7 +267,16 @@ pub(crate) fn relight_edits<C: VoxelWorldConfig>(
         }
         for p in voxels {
             if quiet {
-                if touches_light(&view, *p, voxel(*p).is_solid()) {
+                let translucent = match voxel(*p) {
+                    WorldVoxel::Solid(material) => filters.get(material).is_some(),
+                    _ => false,
+                } || was_translucent(&view, *p);
+                let touches = if translucent {
+                    translucent_touches_light(&view, *p)
+                } else {
+                    touches_light(&view, *p, voxel(*p).is_solid())
+                };
+                if touches {
                     relight.insert(*position);
                 }
             } else {
@@ -310,10 +325,11 @@ pub(crate) fn relight_edits<C: VoxelWorldConfig>(
         }
     }
 
-    // The edited chunks' inputs, and the columns whose opaque voxels changed.
+    // The edited chunks' inputs, and the columns whose voxels that block
+    // direct sky changed.
     let mut current: HashSet<IVec3> = HashSet::new();
     let mut columns: Vec<(IVec3, usize, usize)> = Vec::new();
-    let mut old_opaque = HashMap::new();
+    let mut old_blocked = HashMap::new();
     for (position, voxels) in &by_chunk {
         let count = edits.edit_stamp(*position);
         let before = sequence_before(*position);
@@ -323,12 +339,12 @@ pub(crate) fn relight_edits<C: VoxelWorldConfig>(
             let air = air_inputs(*position, &edits, emission, old.columns.clone());
             for p in voxels {
                 let local = local(*p);
-                if old.opaque().holds(local.x, local.y, local.z) != is_opaque(&voxel(*p))
-                {
+                let blocked = old.blocks_direct_sky().holds(local.x, local.y, local.z);
+                if blocked != is_opaque(&voxel(*p)) {
                     columns.push((*position, local.x, local.z));
                 }
             }
-            old_opaque.insert(*position, old.opaque().columns_along_y());
+            old_blocked.insert(*position, old.blocks_direct_sky().columns_along_y());
             view.air.insert(in_world(*position), air);
             relight.insert(*position);
             current.insert(*position);
@@ -354,13 +370,28 @@ pub(crate) fn relight_edits<C: VoxelWorldConfig>(
         };
         let old = &chunk.light.inputs;
         let mut occupancy = old.occupancy.clone();
+        // A world with no translucent material leaves the filters alone, so
+        // its edits cost what they cost before.
+        let mut planes =
+            (!filters.is_empty()).then(|| FilterPlanes::of(old.filters.as_deref()));
         let mut emissive = old.emissive.to_vec();
         for p in voxels {
             let local = local(*p);
             let new = voxel(*p);
-            if occupancy.holds(local.x, local.y, local.z) != is_opaque(&new) {
-                occupancy.set(local.x, local.y, local.z, is_opaque(&new));
+            let filter = match new {
+                WorldVoxel::Solid(material) => filters.get(material),
+                _ => None,
+            };
+            let blocked_before = old.blocks_direct_sky().holds(local.x, local.y, local.z);
+            if blocked_before != new.is_solid() {
                 columns.push((*position, local.x, local.z));
+            }
+            let opaque = is_opaque(&new) && filter.is_none();
+            if occupancy.holds(local.x, local.y, local.z) != opaque {
+                occupancy.set(local.x, local.y, local.z, opaque);
+            }
+            if let Some(planes) = planes.as_mut() {
+                planes.set(local.x, local.y, local.z, filter);
             }
             let (x, y, z) = (local.x as u8, local.y as u8, local.z as u8);
             let was = emissive
@@ -388,9 +419,13 @@ pub(crate) fn relight_edits<C: VoxelWorldConfig>(
             }
         }
         occupancy.normalize();
-        old_opaque.insert(*position, old.opaque().columns_along_y());
+        old_blocked.insert(*position, old.blocks_direct_sky().columns_along_y());
+        let filters = planes
+            .and_then(|planes| planes.finish(&occupancy))
+            .map(std::sync::Arc::new);
         let inputs = LightInputs {
             occupancy,
+            filters,
             emissive: emissive.into(),
             columns: old.columns.clone(),
             ring: old.ring,
@@ -427,7 +462,7 @@ pub(crate) fn relight_edits<C: VoxelWorldConfig>(
         let mut flips = Vec::new();
         for (position, x, z) in &columns {
             let mask = masks.entry(*position).or_insert_with(|| {
-                if let Some(old) = old_opaque.get(position) {
+                if let Some(old) = old_blocked.get(position) {
                     return Some(*old);
                 }
                 sequence_before(*position)
@@ -473,7 +508,8 @@ pub(crate) fn relight_edits<C: VoxelWorldConfig>(
             if current.contains(position) {
                 let inputs = view.inputs(in_world(*position)).unwrap();
                 let open = record.keeps_cells().then(|| open_cells(inputs.solid()));
-                record.insert(*position, &inputs.opaque().columns_along_y(), open, count);
+                let blocked = inputs.blocks_direct_sky().columns_along_y();
+                record.insert(*position, &blocked, open, count);
             } else if let Some(mask) = mask {
                 // A placed solid closes its cell. A dug voxel may open its
                 // cell, which only reading the rest of the cell can tell, so
@@ -674,6 +710,46 @@ fn open_light(view: &View, p: IVec3) -> Option<bool> {
     )
 }
 
+/// Whether the world view holds the voxel at `p` as translucent: solid and
+/// not opaque.
+fn was_translucent(view: &View, p: IVec3) -> bool {
+    let local = local(p);
+    view.get(&chunk_containing(p)).is_some_and(|chunk| {
+        let inputs = &chunk.light.inputs;
+        inputs.solid().holds(local.x, local.y, local.z)
+            && !inputs.opaque().holds(local.x, local.y, local.z)
+    })
+}
+
+/// Whether an edit that places, removes or swaps a translucent voxel at `p`
+/// could change light: the voxel or a voxel beside it holds light.
+///
+/// A translucent voxel lets light through late, so swapping one for an
+/// opaque voxel, for air or for another translucent voxel can change light
+/// on either side of it, unlike a swap between two opaque voxels.
+fn translucent_touches_light(view: &View, p: IVec3) -> bool {
+    std::iter::once(p)
+        .chain(STEPS.iter().map(|step| p + *step))
+        .any(|at| holds_light(view, at) || emits(view, at))
+}
+
+/// Whether the voxel at `p` holds sky light or voxel light, opaque voxels
+/// holding none. A voxel of hinted air holding no light entry counts as
+/// holding light, as in [`open_light`].
+fn holds_light(view: &View, p: IVec3) -> bool {
+    let local = local(p);
+    let Some(chunk) = view.get(&chunk_containing(p)) else {
+        return view
+            .air
+            .get(&in_world(chunk_containing(p)))
+            .is_some_and(|air| !air.inputs.solid().holds(local.x, local.y, local.z));
+    };
+    let light = &chunk.light;
+    !light.inputs.opaque().holds(local.x, local.y, local.z)
+        && (light.sky.at(local.x, local.y, local.z) > 0
+            || light.voxel.at(local.x, local.y, local.z) > 0)
+}
+
 /// Whether the voxel at `p` is emissive.
 fn emits(view: &View, p: IVec3) -> bool {
     let Some(inputs) = view.inputs(in_world(chunk_containing(p))) else {
@@ -686,10 +762,10 @@ fn emits(view: &View, p: IVec3) -> bool {
         .any(|emitter| emitter.at() == (local.x as u8, local.y as u8, local.z as u8))
 }
 
-/// Whether the column at `x`, `z` of the chunk with `inputs` holds an opaque
-/// voxel.
+/// Whether the column at `x`, `z` of the chunk with `inputs` holds a voxel
+/// that blocks direct sky.
 fn column_blocked_in(inputs: &LightInputs, x: usize, z: usize) -> bool {
-    (0..CHUNK).any(|y| inputs.opaque().holds(x, y, z))
+    (0..CHUNK).any(|y| inputs.blocks_direct_sky().holds(x, y, z))
 }
 
 /// The voxel lookups in `lookups`, made from `world`'s delegate if there are

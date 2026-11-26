@@ -1999,7 +1999,7 @@ impl<C: VoxelWorldConfig> Relights<C> {
                                     .then(|| open_cells(inputs.solid()));
                                 record.insert(
                                     position,
-                                    &inputs.opaque().columns_along_y(),
+                                    &inputs.blocks_direct_sky().columns_along_y(),
                                     open,
                                     own,
                                 );

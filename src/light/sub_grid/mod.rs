@@ -405,6 +405,7 @@ fn inputs_of<I: Copy + PartialEq>(
     }
     occupancy.normalize();
     LightInputs {
+        filters: None,
         occupancy,
         emissive: emissive.into(),
         columns: ColumnAnswer::none(),
@@ -459,6 +460,7 @@ fn inputs_updated<I: Copy + PartialEq>(
         }
     }
     LightInputs {
+        filters: None,
         occupancy,
         emissive: emissive.into(),
         columns: ColumnAnswer::none(),

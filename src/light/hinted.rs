@@ -91,6 +91,7 @@ pub(crate) fn air_inputs<C: VoxelWorldConfig>(
     }
     AirInputs {
         inputs: Arc::new(LightInputs {
+            filters: None,
             occupancy,
             emissive: emissive.into(),
             columns,
