@@ -707,7 +707,7 @@ fn origin_mesh(app: &mut App, parent: Option<Entity>) -> Option<Handle<Mesh>> {
             chunk.key() == level_0([0, 0, 0])
                 && (of == parent || (parent.is_none() && of == root))
         })
-        .map(|(_, mesh, _)| (*mesh.0).clone())
+        .and_then(|(_, mesh, _)| mesh.0.get(crate::meshing::FaceGroup::OPAQUE).cloned())
 }
 
 #[test]

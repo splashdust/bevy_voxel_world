@@ -26,7 +26,7 @@ use crate::{
     configuration::{FillHint, LodLevel, VoxelLookupFn, VoxelWorldConfig},
     grid::{GridId, GridKey, GridTable, PerGrid},
     material_table::{MaterialTable, WorldMaterials},
-    mesh_cache::{MeshCache, MeshCacheInsertBuffer, MeshRef},
+    mesh_cache::{GroupMeshes, MeshCache, MeshCacheInsertBuffer, MeshRef},
     meshing::{MeshingMaterials, MAX_BINARY_MESH_EXTENT},
     pool_budget::{JobKind, PendingChunks, PoolBudget},
     prelude::default_chunk_meshing_delegate,
@@ -1001,6 +1001,11 @@ impl<C: VoxelWorldConfig> ChunkLifecycle<C> {
             }
         }
         budget.set_finished_last_frame(JobKind::Chunk, finished.len());
+        // The meshes made this frame, by the place of their entry in the
+        // insert buffer. Tasks of chunks holding the same voxels that finish
+        // in one frame share the meshes of the first, as they would share
+        // the cached ones a frame later.
+        let mut made: HashMap<u64, usize> = HashMap::new();
 
         for (entity, mut chunk_task) in finished {
             let Ok((chunk, mut state, transform)) = chunks.get_mut(entity) else {
@@ -1034,14 +1039,24 @@ impl<C: VoxelWorldConfig> ChunkLifecycle<C> {
                     } else if let Some(mesh_handle) = mesh_cache.get_mesh_handle(&hash) {
                         user_bundle = mesh_cache.get_user_bundle(&hash);
                         Some(mesh_handle)
-                    } else if let Some(mesh) = chunk_task.mesh.take() {
-                        // Bevy 0.19 mesh slab allocator can emit use-after-free
-                        // errors if zero-vertex meshes are uploaded.
-                        if mesh.count_vertices() == 0 {
+                    } else if let Some(&at) = made.get(&hash) {
+                        let (_, mesh_ref, made_bundle) = &mesh_cache_insert_buffer[at];
+                        user_bundle = made_bundle.clone();
+                        Some(mesh_ref.clone())
+                    } else if let Some(meshes) = chunk_task.meshes.take() {
+                        // The task dropped the meshes with no vertices, since
+                        // the mesh slab allocator of Bevy can emit
+                        // use-after-free errors when one is uploaded.
+                        if meshes.is_empty() {
                             None
                         } else {
-                            let mesh_ref = Arc::new(mesh_assets.add(mesh));
+                            let meshes = meshes
+                                .into_iter()
+                                .map(|(group, mesh)| (group, mesh_assets.add(mesh)))
+                                .collect();
+                            let mesh_ref = Arc::new(GroupMeshes::new(meshes));
                             user_bundle = chunk_task.user_bundle.take();
+                            made.insert(hash, mesh_cache_insert_buffer.len());
                             mesh_cache_insert_buffer.push((
                                 hash,
                                 mesh_ref.clone(),
@@ -1292,13 +1307,13 @@ impl GridLevels {
 pub(crate) enum MeshDecision {
     /// The world spawns no meshes, so the chunk's components stay as they are.
     Unchanged,
-    /// The chunk shows no mesh: its voxels are all air or all solid, or they
-    /// meshed to no vertices.
+    /// The chunk shows no mesh: its voxels are all air or all opaque, or they
+    /// meshed to no vertices in any face group.
     Hidden,
-    /// The chunk shows `mesh` at `transform` once the world's material is
-    /// ready.
+    /// The chunk shows the meshes of its face groups at `transform` once the
+    /// material of the world is ready.
     Shown {
-        mesh: Arc<Handle<Mesh>>,
+        mesh: Arc<GroupMeshes>,
         transform: Transform,
     },
 }
@@ -1525,6 +1540,7 @@ impl<C: VoxelWorldConfig> TaskStarter<'_, C> {
 
         let mesh_map = self.mesh_cache.get_mesh_map();
         let materials = Arc::clone(self.materials);
+        let meshing_materials = MeshingMaterials::of_table(Arc::clone(self.materials));
 
         let task = self.thread_pool.spawn(async move {
             #[cfg(feature = "trace")]
@@ -1541,7 +1557,7 @@ impl<C: VoxelWorldConfig> TaskStarter<'_, C> {
                 chunk_task.mesh(
                     chunk_meshing_fn,
                     texture_index_mapper,
-                    MeshingMaterials::all_opaque(),
+                    meshing_materials,
                 );
             }
 

@@ -101,6 +101,7 @@ impl<I> Clone for MeshingMaterials<I> {
 
 impl<I> MeshingMaterials<I> {
     /// The face rules of a world whose materials are all opaque.
+    #[cfg(test)]
     pub(crate) fn all_opaque() -> Self {
         Self { table: None }
     }
@@ -108,10 +109,6 @@ impl<I> MeshingMaterials<I> {
 
 impl<I: Copy + Eq + Hash> MeshingMaterials<I> {
     /// The face rules of a world with the material table `table`.
-    #[cfg_attr(
-        not(test),
-        allow(dead_code, reason = "chunk tasks pass the table once face groups draw")
-    )]
     pub(crate) fn of_table(table: Arc<MaterialTable<I>>) -> Self {
         Self {
             table: (!table.all_opaque()).then_some(table),
@@ -207,8 +204,18 @@ impl FaceGroup {
     pub(crate) const BLENDED: Self = Self(2);
     /// The faces of multiplied materials.
     pub(crate) const MULTIPLIED: Self = Self(3);
+    /// The groups other than the opaque one, each drawn by a child entity of
+    /// the chunk. [`FaceGroup::child_index`] is the place of a group here.
+    pub(crate) const OF_CHILDREN: [Self; 3] =
+        [Self::CUTOUT, Self::BLENDED, Self::MULTIPLIED];
     /// The number of groups the built-in mesher fills.
     const COUNT: usize = 4;
+
+    /// Returns the place of the group in [`FaceGroup::OF_CHILDREN`], or `None`
+    /// for the opaque group.
+    pub(crate) fn child_index(self) -> Option<usize> {
+        (self != Self::OPAQUE).then(|| self.0 as usize - 1)
+    }
 
     /// Returns the group of the faces of a material that draws as `drawn`
     /// says, or the opaque group for `None`.
@@ -257,9 +264,15 @@ impl ChunkMeshes {
     }
 
     /// Removes the mesh of `group` and returns it.
+    #[cfg(test)]
     pub(crate) fn take(&mut self, group: FaceGroup) -> Option<Mesh> {
         let at = self.meshes.iter().position(|(held, _)| *held == group)?;
         Some(self.meshes.swap_remove(at).1)
+    }
+
+    /// Returns the groups that have a mesh, with their meshes.
+    pub(crate) fn into_groups(self) -> Vec<(FaceGroup, Mesh)> {
+        self.meshes
     }
 
     /// Returns the groups that have a mesh, with their meshes.

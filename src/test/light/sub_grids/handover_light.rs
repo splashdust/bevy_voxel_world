@@ -117,7 +117,11 @@ fn record_shown(
             let shown = Shown {
                 tag,
                 bytes,
-                mesh: mesh.map(|mesh| mesh.0.id()),
+                mesh: mesh.and_then(|mesh| {
+                    mesh.0
+                        .get(crate::meshing::FaceGroup::OPAQUE)
+                        .map(Handle::id)
+                }),
             };
             (child_of.parent(), chunk.key().position, shown)
         })

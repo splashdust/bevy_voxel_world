@@ -2,7 +2,7 @@
 /// Voxel World internals
 /// This module contains the internal systems and resources used to implement bevy_voxel_world.
 ///
-use bevy::{ecs::system::SystemParam, prelude::*};
+use bevy::{ecs::system::SystemParam, mesh::MeshTag, prelude::*};
 use std::marker::PhantomData;
 
 use crate::{
@@ -14,6 +14,7 @@ use crate::{
     grid::{GridId, GridKey},
     material_table::WorldMaterials,
     mesh_cache::*,
+    meshing::FaceGroup,
     plugin::WorldMaterial,
     pool_budget::PoolBudget,
     streaming_policy::{self, CameraSnapshot, ChunkLookup, Occupancy},
@@ -81,6 +82,15 @@ pub struct CameraInfo<'w, 's, C: VoxelWorldConfig>(
 
 #[derive(Component)]
 pub(crate) struct NeedsMaterial<C>(PhantomData<C>);
+
+/// The child entities of a chunk that draw its face groups of translucent
+/// faces, in the order of [`FaceGroup::OF_CHILDREN`].
+///
+/// Only a chunk with translucent faces has it. Each child sits at the origin
+/// of the chunk and inherits its visibility, so it moves and hides with the
+/// chunk. The children despawn with the chunk.
+#[derive(Component, Clone, Copy, PartialEq, Debug)]
+pub(crate) struct GroupChildren([Option<Entity>; 3]);
 
 impl<C> NeedsMaterial<C> {
     pub fn new() -> Self {
@@ -283,32 +293,133 @@ where
         requests.edited.extend(sets);
     }
 
-    /// Shows the meshes of chunks once this world's material is ready.
+    /// Shows the meshes of chunks once the material of this world is ready.
     ///
-    /// Chunks get the handle in `WorldMaterial<C, M>`, and the components its
-    /// `insert_chunk_components` inserts. A world with the default material
-    /// waits for its voxel texture to load.
+    /// A chunk entity gets the opaque mesh, the handle in `WorldMaterial<C,
+    /// M>`, and the components its `insert_chunk_components` inserts. Each
+    /// other face group with faces gets a child entity carrying its mesh and
+    /// the variant of the material for that group:
+    ///
+    /// - a child appears when its group gains faces, and goes when the group
+    ///   loses them;
+    /// - a chunk with no opaque faces carries no `Mesh3d`, but still the
+    ///   material and components, which its children read the tag from;
+    /// - a chunk hidden since the last frame loses every child at once,
+    ///   without waiting for the material.
+    ///
+    /// A world with the default material waits for its voxel texture to load.
+    #[allow(clippy::type_complexity)]
     pub(crate) fn assign_material<M: Material>(
         mut commands: Commands,
-        mut needs_material: Query<(Entity, &MeshRef, &Transform), With<NeedsMaterial<C>>>,
-        world_material: Res<WorldMaterial<C, M>>,
+        needs_material: Query<
+            (Entity, &MeshRef, &Transform, Option<&GroupChildren>),
+            With<NeedsMaterial<C>>,
+        >,
+        hidden: Query<(Entity, &GroupChildren), (With<Chunk<C>>, Without<MeshRef>)>,
+        mut world_material: ResMut<WorldMaterial<C, M>>,
+        mut materials: Option<ResMut<Assets<M>>>,
         loading_texture: Option<Res<LoadingTexture<C>>>,
     ) {
-        let Some(material_handle) = &world_material.handle else {
+        for (entity, children) in &hidden {
+            for child in children.0.into_iter().flatten() {
+                commands.entity(child).try_despawn();
+            }
+            commands.entity(entity).remove::<GroupChildren>();
+        }
+
+        let Some(material_handle) = world_material.handle.clone() else {
             return;
         };
         if loading_texture.is_some_and(|texture| !texture.is_loaded) {
             return;
         }
 
-        for (entity, mesh_ref, transform) in needs_material.iter_mut() {
+        for (entity, mesh_ref, transform, children) in needs_material.iter() {
+            let meshes = &mesh_ref.0;
+            // The material of each group with faces. A variant of a material
+            // added by hand waits until that material has loaded, and the
+            // chunk tries again next frame.
+            let mut drawn = [None, None, None];
+            for (at, group) in FaceGroup::OF_CHILDREN.into_iter().enumerate() {
+                if let Some(mesh) = meshes.get(group) {
+                    let material =
+                        world_material.of_group(group, materials.as_deref_mut());
+                    drawn[at] = Some((mesh.clone(), material));
+                }
+            }
+            if drawn
+                .iter()
+                .flatten()
+                .any(|(_, material)| material.is_none())
+            {
+                continue;
+            }
+
+            let had = children.map_or([None; 3], |children| children.0);
+            let mut kept = had;
+            for (at, drawn) in drawn.into_iter().enumerate() {
+                let Some((mesh, Some(material))) = drawn else {
+                    if let Some(child) = kept[at].take() {
+                        commands.entity(child).try_despawn();
+                    }
+                    continue;
+                };
+                let drawn = (Mesh3d(mesh), MeshMaterial3d(material));
+                match kept[at] {
+                    Some(child) => {
+                        commands.entity(child).insert(drawn);
+                    }
+                    None => {
+                        let child = commands
+                            .spawn((drawn, Transform::IDENTITY, ChildOf(entity)))
+                            .id();
+                        kept[at] = Some(child);
+                    }
+                }
+            }
+
             let mut chunk = commands.entity(entity);
+            match meshes.get(FaceGroup::OPAQUE) {
+                Some(mesh) => chunk.insert(Mesh3d(mesh.clone())),
+                None => chunk.remove::<Mesh3d>(),
+            };
             chunk
-                .insert(Mesh3d((*mesh_ref.0).clone()))
                 .insert(MeshMaterial3d(material_handle.clone()))
                 .insert(*transform)
                 .remove::<NeedsMaterial<C>>();
+            if kept != had {
+                if kept.iter().any(Option::is_some) {
+                    chunk.insert(GroupChildren(kept));
+                } else {
+                    chunk.remove::<GroupChildren>();
+                }
+            }
             (world_material.insert_chunk_components)(&mut chunk);
+        }
+    }
+
+    /// Copies the `MeshTag` of each chunk of this world to the children that
+    /// draw its face groups, when the tag or the children change.
+    ///
+    /// The tag is set in several places: as a chunk shows its mesh, as its
+    /// light lands, as light settings change and as the tag map of sub-grids
+    /// changes. Copying it here, once every other schedule has run, keeps
+    /// those places unaware of the children.
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn mirror_mesh_tags(
+        mut commands: Commands,
+        chunks: Query<
+            (&MeshTag, &GroupChildren),
+            (
+                With<Chunk<C>>,
+                Or<(Changed<MeshTag>, Changed<GroupChildren>)>,
+            ),
+        >,
+    ) {
+        for (tag, children) in &chunks {
+            for child in children.0.into_iter().flatten() {
+                commands.entity(child).try_insert(MeshTag::new(tag.value));
+            }
         }
     }
 }

@@ -230,7 +230,7 @@ fn mesh_of(app: &mut App, parent: Entity, key: ChunkKey) -> Option<Handle<Mesh>>
     chunks
         .iter(app.world())
         .find(|(chunk, _, child_of)| chunk.key() == key && child_of.parent() == parent)
-        .and_then(|(_, mesh, _)| mesh.map(|mesh| (*mesh.0).clone()))
+        .and_then(|(_, mesh, _)| mesh?.0.get(crate::meshing::FaceGroup::OPAQUE).cloned())
 }
 
 fn root(app: &mut App) -> Entity {

@@ -205,6 +205,7 @@
 
 use std::any::TypeId;
 use std::marker::PhantomData;
+use std::sync::Arc;
 
 use bevy::{
     asset::{uuid_handle, AssetEventSystems, UntypedAssetId},
@@ -234,7 +235,9 @@ use super::config::{
 use super::route::{self, LightRoute};
 use super::LightSettings;
 use crate::configuration::VoxelWorldConfig;
-use crate::plugin::{add_material_path, VoxelWorldMaterialHandle, WorldMaterial};
+use crate::plugin::{
+    add_material_path, VariantFn, VoxelWorldMaterialHandle, WorldMaterial,
+};
 use crate::voxel_world_internal::Internals;
 
 /// The material of a lit world showing its light: the world's material `M`
@@ -559,9 +562,15 @@ pub(crate) fn add_light_shader(shaders: &mut Assets<Shader>) {
 /// `VoxelWorldMaterialHandle<M>` names another material, the world wraps a
 /// copy of it. Returns the handle of the wrapped material when there is a
 /// `base`.
+///
+/// `make_variant` makes the material of a face group of translucent faces
+/// from `base`. The variant of the wrapped material is a copy of it whose
+/// `base` is the variant, so it binds the same textures and look, and the
+/// systems that keep those up to date reach it too.
 pub(crate) fn add_lit_material_path<C: VoxelWorldConfig, M: Material>(
     app: &mut App,
     base: Option<M>,
+    make_variant: Option<VariantFn<M>>,
     world: &C,
     config: &LightPropagation,
 ) -> Option<Handle<VoxelWorldMaterial<M>>>
@@ -608,7 +617,22 @@ where
 
     // A hand-added material is wrapped by `wrap_hand_added_material`, not
     // followed: the wrapped handle names one world's copy only.
-    add_material_path::<C, VoxelWorldMaterial<M>>(app, handle.clone(), false);
+    let make_variant = make_variant.map(|make_variant| {
+        let wrapped: VariantFn<VoxelWorldMaterial<M>> =
+            Arc::new(move |material: &VoxelWorldMaterial<M>, alpha_mode| {
+                ExtendedMaterial {
+                    base: make_variant(&material.base, alpha_mode),
+                    extension: material.extension.clone(),
+                }
+            });
+        wrapped
+    });
+    add_material_path::<C, VoxelWorldMaterial<M>>(
+        app,
+        handle.clone(),
+        make_variant,
+        false,
+    );
     if handle.is_none() {
         app.insert_resource(HandAddedMaterial::<C, M> {
             wrapped_from: None,

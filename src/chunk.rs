@@ -1,7 +1,4 @@
-use bevy::{
-    asset::RenderAssetUsages, mesh::VertexAttributeValues, platform::hash::FixedHasher,
-    prelude::*, render::render_resource::PrimitiveTopology,
-};
+use bevy::{mesh::VertexAttributeValues, platform::hash::FixedHasher, prelude::*};
 use ndshape::{ConstShape3u32, RuntimeShape, Shape};
 use std::{
     fmt,
@@ -316,6 +313,18 @@ impl<I: Hash + Copy + PartialEq> ChunkData<I> {
         } else {
             self.voxels_hash = 0;
         }
+    }
+
+    /// Returns the hash of a chunk of one voxel throughout, which keys the
+    /// mesh cache for such a chunk that is meshed. It covers the voxel, so
+    /// every chunk of one material throughout at one level shares a mesh.
+    fn uniform_hash(&self) -> u64 {
+        let mut hasher = FixedHasher.build_hasher();
+        self.key.lod_level.hash(&mut hasher);
+        self.data_shape.to_array().hash(&mut hasher);
+        self.mesh_shape.to_array().hash(&mut hasher);
+        self.fill_voxel().hash(&mut hasher);
+        hasher.finish()
     }
 
     /// Get the voxel at the given position in the chunk.
@@ -797,7 +806,12 @@ where
     /// checked against in debug builds.
     pub hint: FillHint<I>,
     pub disagrees_with_hint: bool,
-    pub mesh: Option<Mesh>,
+    /// The meshes of the face groups that have faces, once the chunk is
+    /// meshed. An empty list means the chunk meshed to no faces.
+    pub meshes: Option<Vec<(FaceGroup, Mesh)>>,
+    /// Whether the chunk is one translucent material throughout and shows the
+    /// faces between its voxels, so it is meshed although it keeps no voxels.
+    meshes_uniform: bool,
     pub user_bundle: Option<C::ChunkUserBundle>,
     /// What the task needs to solve the chunk's light, in a world with light
     /// propagation.
@@ -829,7 +843,8 @@ impl<C: VoxelWorldConfig + Send + Sync + 'static, I: Hash + Copy + Eq> ChunkTask
             edits,
             hint,
             disagrees_with_hint: false,
-            mesh: None,
+            meshes: None,
+            meshes_uniform: false,
             user_bundle: None,
             #[cfg(feature = "light_propagation")]
             light: None,
@@ -923,10 +938,14 @@ impl<C: VoxelWorldConfig + Send + Sync + 'static, I: Hash + Copy + Eq> ChunkTask
         self.chunk_data.no_opaque = opaque_count == 0;
         self.chunk_data.all_opaque = opaque_count == voxels.len();
 
+        self.meshes_uniform = false;
         match first_solid {
             Some(voxel) if self.chunk_data.is_full && one_material => {
                 self.chunk_data.fill_type = FillType::Uniform(voxel);
                 self.chunk_data.voxels = None;
+                self.meshes_uniform = !self.chunk_data.all_opaque
+                    && matches!(voxel, WorldVoxel::Solid(material)
+                        if !materials.get(material).hides_inner_faces());
             }
             Some(_) => {
                 self.chunk_data.fill_type = FillType::Mixed;
@@ -939,6 +958,9 @@ impl<C: VoxelWorldConfig + Send + Sync + 'static, I: Hash + Copy + Eq> ChunkTask
         }
 
         self.chunk_data.generate_hash();
+        if self.meshes_uniform {
+            self.chunk_data.voxels_hash = self.chunk_data.uniform_hash();
+        }
     }
 
     /// Works out what the chunk needs from its finished voxels. Runs for every
@@ -970,9 +992,12 @@ impl<C: VoxelWorldConfig + Send + Sync + 'static, I: Hash + Copy + Eq> ChunkTask
         .contains_key(&self.voxels_hash())
     }
 
-    /// Meshes the chunk from its voxels with `chunk_meshing_fn`, unless it has a
-    /// mesh already or no voxels. Keeps the mesh of the opaque group, or an
-    /// empty mesh when the mesher made none.
+    /// Meshes the chunk from its voxels with `chunk_meshing_fn`, unless it has
+    /// meshes already or nothing to mesh. Keeps the mesh of each face group
+    /// that has vertices, scaled to the extent of the chunk.
+    ///
+    /// A chunk of one translucent material throughout keeps no voxels, so
+    /// the task fills an array for the mesher and drops it afterwards.
     pub fn mesh(
         &mut self,
         mut chunk_meshing_fn: ChunkMeshingFn<I, C::ChunkUserBundle>,
@@ -981,27 +1006,38 @@ impl<C: VoxelWorldConfig + Send + Sync + 'static, I: Hash + Copy + Eq> ChunkTask
     ) {
         #[cfg(feature = "trace")]
         let _span = bevy::log::info_span!("mesh_chunk").entered();
-        if self.mesh.is_none() {
-            if let Some(voxels) = self.chunk_data.voxels.as_ref() {
-                let (mut meshes, user_bundle) = chunk_meshing_fn(MeshingInput {
-                    voxels: Arc::clone(voxels),
-                    data_shape: self.chunk_data.data_shape,
-                    mesh_shape: self.chunk_data.mesh_shape,
-                    lod_level: self.key.lod_level,
-                    texture_index_mapper,
-                    materials,
-                });
-                let mut mesh = meshes.take(FaceGroup::OPAQUE).unwrap_or_else(|| {
-                    Mesh::new(
-                        PrimitiveTopology::TriangleList,
-                        RenderAssetUsages::default(),
-                    )
-                });
-                scale_mesh_to_level(&mut mesh, self.key.lod_level);
-                self.mesh = Some(mesh);
-                self.user_bundle = user_bundle;
-            }
+        if self.meshes.is_some() {
+            return;
         }
+        let voxels = match (&self.chunk_data.voxels, self.meshes_uniform) {
+            (Some(voxels), _) => Arc::clone(voxels),
+            (None, true) => {
+                let count = self.chunk_data.data_shape.element_product() as usize;
+                Arc::from(vec![self.chunk_data.fill_voxel(); count])
+            }
+            (None, false) => return,
+        };
+        let (meshes, user_bundle) = chunk_meshing_fn(MeshingInput {
+            voxels,
+            data_shape: self.chunk_data.data_shape,
+            mesh_shape: self.chunk_data.mesh_shape,
+            lod_level: self.key.lod_level,
+            texture_index_mapper,
+            materials,
+        });
+        let lod_level = self.key.lod_level;
+        self.meshes = Some(
+            meshes
+                .into_groups()
+                .into_iter()
+                .filter(|(_, mesh)| mesh.count_vertices() > 0)
+                .map(|(group, mut mesh)| {
+                    scale_mesh_to_level(&mut mesh, lod_level);
+                    (group, mesh)
+                })
+                .collect(),
+        );
+        self.user_bundle = user_bundle;
     }
 
     /// Whether the chunk has no faces to mesh, so the mesher is skipped.
@@ -1010,14 +1046,15 @@ impl<C: VoxelWorldConfig + Send + Sync + 'static, I: Hash + Copy + Eq> ChunkTask
     ///
     /// - the chunk is empty;
     /// - every voxel is opaque, padding included, so every face is hidden;
-    /// - the chunk keeps no voxels, as a chunk of one translucent material
-    ///   throughout does.
+    /// - the chunk keeps no voxels and isn't one translucent material
+    ///   throughout that shows the faces between its voxels. A chunk of water
+    ///   throughout, whose inner faces are hidden, has no faces.
     ///
     /// A full chunk with translucent voxels among opaque ones is meshed.
     pub fn skips_mesh(&self) -> bool {
         self.chunk_data.is_empty
             || self.chunk_data.all_opaque
-            || self.chunk_data.voxels.is_none()
+            || (self.chunk_data.voxels.is_none() && !self.meshes_uniform)
     }
 
     pub fn voxels_hash(&self) -> u64 {

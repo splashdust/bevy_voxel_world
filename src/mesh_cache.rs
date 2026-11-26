@@ -6,14 +6,35 @@ use std::{
 use bevy::{platform::collections::HashMap, prelude::*};
 use weak_table::WeakValueHashMap;
 
-use crate::prelude::VoxelWorldConfig;
+use crate::{meshing::FaceGroup, prelude::VoxelWorldConfig};
 
-/// This is used to keep a reference to a mesh handle in each chunk entity. This ensures that the WeakMap
-/// we use to look up mesh handles can drop handles that no chunks are using anymore.
+/// The mesh handles of one chunk, one for each face group that has faces.
+///
+/// Every chunk holding the same voxels shares one `GroupMeshes`, so its
+/// chunks draw the same handles in every face group.
+#[derive(Debug)]
+pub(crate) struct GroupMeshes(Vec<(FaceGroup, Handle<Mesh>)>);
+
+impl GroupMeshes {
+    pub fn new(meshes: Vec<(FaceGroup, Handle<Mesh>)>) -> Self {
+        Self(meshes)
+    }
+
+    /// Returns the mesh of `group`, or `None` when the chunk has no faces in
+    /// it.
+    pub fn get(&self, group: FaceGroup) -> Option<&Handle<Mesh>> {
+        self.0
+            .iter()
+            .find_map(|(held, mesh)| (*held == group).then_some(mesh))
+    }
+}
+
+/// Keeps the meshes of a chunk alive while the chunk entity shows them. The
+/// weak map that looks up cached meshes drops the meshes no chunk holds.
 #[derive(Component)]
-pub(crate) struct MeshRef(pub Arc<Handle<Mesh>>);
+pub(crate) struct MeshRef(pub Arc<GroupMeshes>);
 
-pub(crate) type WeakMeshMap = WeakValueHashMap<u64, Weak<Handle<Mesh>>>;
+pub(crate) type WeakMeshMap = WeakValueHashMap<u64, Weak<GroupMeshes>>;
 
 // TODO: Refactor this out of MeshCache. This is a bit of an afterthough, since user bundles are added via
 // the meshing delegate function, which only runs if there's no chached mesh for the chunk. Hence the need
@@ -50,7 +71,7 @@ impl<C: VoxelWorldConfig> MeshCache<C> {
         }
     }
 
-    pub fn get_mesh_handle(&self, voxels_hash: &u64) -> Option<Arc<Handle<Mesh>>> {
+    pub fn get_mesh_handle(&self, voxels_hash: &u64) -> Option<Arc<GroupMeshes>> {
         #[cfg(feature = "trace")]
         let _span = bevy::log::info_span!("wait_mesh_cache_read").entered();
         self.mesh_handles.read().unwrap().get(voxels_hash)
@@ -80,7 +101,7 @@ impl<C: VoxelWorldConfig> Default for MeshCache<C> {
     }
 }
 
-type MeshHandleRef = Arc<Handle<Mesh>>;
+type MeshHandleRef = Arc<GroupMeshes>;
 
 #[derive(Resource, Deref, DerefMut)]
 pub(crate) struct MeshCacheInsertBuffer<C: VoxelWorldConfig>(
