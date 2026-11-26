@@ -282,11 +282,26 @@ fn a_change_of_how_a_material_draws_remeshes_the_sub_grid_chunks_holding_it() {
     let mut app = settled(HullWorld::default());
     let sub_grid =
         spawn_holding(&mut app, Transform::from_xyz(2.0, 4.0, 2.0), windscreen());
+    record_chunk_messages::<ChunkPublished<HullWorld>>(&mut app);
+    app.update();
+    app.update();
+    let published = |app: &App| {
+        recorded::<ChunkPublished<HullWorld>>(app)
+            .messages
+            .iter()
+            .filter(|(_, message)| message.grid == Grid::SubGrid(sub_grid))
+            .count()
+    };
+    let before = published(&app);
 
     app.world_mut().resource_mut::<HullWorld>().glass = Some(Translucency::cutout());
     update_until(&mut app, "the window to draw cutout", |app| {
         groups_of(app, Some(sub_grid)) == ["Mask(0.5)", "Multiply"]
     });
+    for _ in 0..3 {
+        app.update();
+    }
+    assert_eq!(published(&app), before, "a remesh published voxel data");
 }
 
 /// The entities whose `Mesh3d` changed in the last frame, as a renderer
