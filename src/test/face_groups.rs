@@ -832,6 +832,45 @@ fn a_change_of_mips_builds_a_new_image_that_every_instance_draws() {
     assert_eq!(image.data, holed_texture().data);
 }
 
+/// The mips that [`set_mips_once`] gives the world, taken when it does.
+#[derive(Resource)]
+struct MipsToSet(Option<Option<Mips>>);
+
+fn set_mips_once(mut to_set: ResMut<MipsToSet>, mut world: ResMut<FaceWorld>) {
+    if let Some(mips) = to_set.0.take() {
+        world.look.mips = mips;
+    }
+}
+
+/// A game changes the config in `Update`, where the look of the world
+/// follows it only in `PostUpdate`.
+#[test]
+fn mips_set_by_a_system_in_update_land_at_once() {
+    let mut app = settled(FaceWorld::default());
+    let loaded = app
+        .world()
+        .resource::<LoadingTexture<FaceWorld>>()
+        .handle
+        .clone();
+    app.insert_resource(MipsToSet(Some(Some(Mips::Box))))
+        .add_systems(Update, set_mips_once);
+    for _ in 0..3 {
+        app.update();
+    }
+
+    let drawn = drawn_textures(&mut app, default_texture);
+    assert_eq!(
+        drawn.len(),
+        1,
+        "the instances draw {} textures",
+        drawn.len()
+    );
+    let drawn = drawn.into_iter().next().unwrap();
+    assert_ne!(drawn, loaded, "the instances still draw the loaded texture");
+    let image = app.world().resource::<Assets<Image>>().get(&drawn).unwrap();
+    assert_eq!(image.texture_descriptor.mip_level_count, 5);
+}
+
 /// Counts the remeshes that world [`FaceWorld`] announces.
 #[derive(Resource, Default)]
 struct Remeshes(usize);

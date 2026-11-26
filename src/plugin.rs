@@ -408,13 +408,22 @@ fn add_default_material_path<C: VoxelWorldConfig>(app: &mut App, config: &C) {
 ///
 /// The mips land in the frame the texture loads, before chunks first get
 /// their material, so a world with mips on never draws without them.
+///
+/// The system runs when the config, the look or the texture changes. The
+/// look lives in `WorldMaterials<C>`, which follows a config that a system
+/// changed in `Update` only in `PostUpdate`. So a change of the config alone
+/// would run the system while it still reads the old look.
 fn add_mips<C: VoxelWorldConfig, M: VoxelTextureMaterial>(app: &mut App) {
     app.add_systems(
         Update,
         follow_mips::<C, M>
-            .run_if(|config: Res<C>, texture: Res<LoadingTexture<C>>| {
-                config.is_changed() || texture.is_changed()
-            })
+            .run_if(
+                |config: Res<C>,
+                 materials: Res<WorldMaterials<C>>,
+                 texture: Res<LoadingTexture<C>>| {
+                    config.is_changed() || materials.is_changed() || texture.is_changed()
+                },
+            )
             .after(prepare_texture::<C>)
             .before(Internals::<C>::assign_material::<M>),
     );
