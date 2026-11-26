@@ -832,6 +832,7 @@ impl<C: VoxelWorldConfig> ChunkLifecycle<C> {
         #[cfg(feature = "sub_grids")] mut handovers: ResMut<
             crate::sub_grid::handover::Handovers<C>,
         >,
+        update_buffer: Res<ChunkMapUpdateBuffer<C, C::MaterialIndex>>,
     ) {
         #[cfg(feature = "trace")]
         let _span = bevy::log::info_span!("apply_requests").entered();
@@ -869,14 +870,13 @@ impl<C: VoxelWorldConfig> ChunkLifecycle<C> {
             ev_update,
         );
         if let Some(kind) = requests.redo.take() {
-            redo_requested(
-                kind,
-                &mut index,
-                &mut chunks,
-                &chunk_map.get_read_lock(),
-                &stale,
-                ev_update,
-            );
+            let newest = NewestData {
+                chunk_map: &chunk_map.get_read_lock(),
+                update_buffer: &update_buffer,
+                #[cfg(feature = "sub_grids")]
+                handovers: &handovers,
+            };
+            redo_requested(kind, &mut index, &mut chunks, &newest, &stale, ev_update);
         }
         for key in stale {
             let Some(entity) = index.get_in(key) else {
@@ -987,6 +987,10 @@ impl<C: VoxelWorldConfig> ChunkLifecycle<C> {
         #[cfg(feature = "light_propagation")] light: Option<
             Res<crate::light::LightSettings<C>>,
         >,
+        update_buffer: Res<ChunkMapUpdateBuffer<C, C::MaterialIndex>>,
+        #[cfg(feature = "sub_grids")] handovers: Res<
+            crate::sub_grid::handover::Handovers<C>,
+        >,
     ) {
         #[cfg(feature = "trace")]
         let _span = bevy::log::info_span!("start_chunk_tasks").entered();
@@ -1019,6 +1023,12 @@ impl<C: VoxelWorldConfig> ChunkLifecycle<C> {
                 mesh_cache: mesh_cache.as_ref(),
                 voxel_edits: voxel_edits.as_ref(),
                 chunk_map: &chunk_map_read_lock,
+                newest: NewestData {
+                    chunk_map: &chunk_map_read_lock,
+                    update_buffer: &update_buffer,
+                    #[cfg(feature = "sub_grids")]
+                    handovers: &handovers,
+                },
                 materials: &materials.table,
                 #[cfg(feature = "light_propagation")]
                 light: light.as_deref(),
@@ -1391,13 +1401,16 @@ fn regenerate_requested<C: VoxelWorldConfig>(
 /// yet, so every Generating chunk is asked too. A Pending chunk with no
 /// published voxels needn't be: its first task reads the new declaration.
 ///
+/// The voxels a chunk holds are those of its newest finished task, which
+/// may still wait to be published: see [`NewestData`].
+///
 /// Each chunk keeps its meshes until its task publishes. A Ready chunk waits
 /// in start order, nearest a camera first.
 fn redo_requested<C: VoxelWorldConfig>(
     kind: TaskKind,
     index: &mut ChunkIndex<C>,
     chunks: &mut Query<&mut ChunkStateOf<C>>,
-    chunk_map: &ChunkMapData<C::MaterialIndex>,
+    newest: &NewestData<C>,
     stale: &HashSet<GridKey>,
     ev_update: &mut MessageWriter<ChunkWillUpdate<C>>,
 ) {
@@ -1409,13 +1422,10 @@ fn redo_requested<C: VoxelWorldConfig>(
         let Ok(mut state) = chunks.get_mut(entity) else {
             continue;
         };
-        let holds = chunk_map
-            .get_in(&key)
-            .filter(|data| data.entity == entity)
-            .is_some_and(|data| match kind {
-                TaskKind::Remesh => !data.is_empty && !data.all_opaque,
-                _ => !data.is_empty,
-            });
+        let holds = newest.get(key, entity).is_some_and(|data| match kind {
+            TaskKind::Remesh => !data.is_empty && !data.all_opaque,
+            _ => !data.is_empty,
+        });
         if !holds && state.status() != ChunkStatus::Generating {
             continue;
         }
@@ -1429,6 +1439,68 @@ fn redo_requested<C: VoxelWorldConfig>(
                 ev_update.write(message);
             }
         }
+    }
+}
+
+/// Where the voxel data of the newest finished task of a chunk is.
+///
+/// The chunk map can lag behind the newest task of a chunk: a flush skipped
+/// while another thread reads the chunk map leaves the data in the update
+/// buffer, and a handover keeps the result of a chunk it holds unpublished.
+/// A remesh, or a redo after a change of the declaration, must read that
+/// newest data, or it would show voxels the chunk no longer holds.
+pub(crate) struct NewestData<'a, C: VoxelWorldConfig> {
+    pub chunk_map: &'a ChunkMapData<C::MaterialIndex>,
+    pub update_buffer: &'a ChunkMapUpdateBuffer<C, C::MaterialIndex>,
+    #[cfg(feature = "sub_grids")]
+    pub handovers: &'a crate::sub_grid::handover::Handovers<C>,
+}
+
+impl<C: VoxelWorldConfig> NewestData<'_, C> {
+    /// Returns the voxel data of the newest finished task of the chunk
+    /// `entity` with the key `key`, or `None` if it has none.
+    fn get(&self, key: GridKey, entity: Entity) -> Option<&ChunkData<C::MaterialIndex>> {
+        #[cfg(feature = "sub_grids")]
+        if let Some(data) = self.handovers.kept_data(entity) {
+            return Some(data);
+        }
+        self.unflushed(key, entity).or_else(|| {
+            self.chunk_map
+                .get_in(&key)
+                .filter(|data| data.entity == entity)
+        })
+    }
+
+    /// Returns the data of the newest task of the chunk `entity` with the
+    /// key `key` that waits in the update buffer.
+    fn unflushed(
+        &self,
+        key: GridKey,
+        entity: Entity,
+    ) -> Option<&ChunkData<C::MaterialIndex>> {
+        self.update_buffer
+            .iter()
+            .rev()
+            .find(|(held, _, owner)| *held == key && *owner == entity)
+            .map(|(_, data, _)| data)
+    }
+
+    /// Returns the data a remesh of the chunk `entity` with the key `key`
+    /// meshes, or `None` if the chunk must run a whole task instead.
+    ///
+    /// A chunk that a handover holds runs a whole task, since a remesh
+    /// result carries no voxel data or light, and the handover lands the
+    /// newest result it keeps.
+    fn to_remesh(
+        &self,
+        key: GridKey,
+        entity: Entity,
+    ) -> Option<&ChunkData<C::MaterialIndex>> {
+        #[cfg(feature = "sub_grids")]
+        if self.handovers.holds(entity) {
+            return None;
+        }
+        self.get(key, entity)
     }
 }
 
@@ -1603,6 +1675,8 @@ struct TaskStarter<'a, C: VoxelWorldConfig> {
     mesh_cache: &'a MeshCache<C>,
     voxel_edits: &'a VoxelEdits<C, C::MaterialIndex>,
     chunk_map: &'a RwLockReadGuard<'a, ChunkMapData<C::MaterialIndex>>,
+    /// Where the newest voxels of each chunk are, which a remesh meshes.
+    newest: NewestData<'a, C>,
     /// The material table each task keeps while it runs, so a newer table
     /// never changes the opacity of a chunk midway.
     materials: &'a Arc<MaterialTable<C::MaterialIndex>>,
@@ -1655,12 +1729,11 @@ impl<C: VoxelWorldConfig> TaskStarter<'_, C> {
 
         let key = chunk.key;
         let grid_key = chunk.grid_key();
-        // A remesh meshes the published voxels of the chunk. A chunk with no
-        // published data of its own has nothing to remesh, so it updates.
+        // A remesh meshes the newest voxels of the chunk. A chunk with no
+        // data of its own has nothing to remesh, so it updates.
         let published = (kind == TaskKind::Remesh)
-            .then(|| self.chunk_map.get_in(&grid_key))
+            .then(|| self.newest.to_remesh(grid_key, entity))
             .flatten()
-            .filter(|data| data.entity == entity)
             .cloned();
         // A world chunk's voxels come from the world's voxel lookup over its
         // published data. A sub-grid has no generator: its chunk's voxels are

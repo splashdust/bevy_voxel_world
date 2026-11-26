@@ -532,6 +532,91 @@ fn making_a_material_opaque_regenerates_it_as_stone() {
     assert!(app.world().get::<Mesh3d>(chunk).is_some());
 }
 
+/// Holds the chunk map of `app` for reading, so the data of finished tasks
+/// waits in its buffer until the guard drops.
+fn hold_chunk_map(
+    app: &App,
+) -> Arc<std::sync::RwLock<crate::chunk_map::ChunkMapData<u8>>> {
+    app.world()
+        .resource::<crate::chunk_map::ChunkMap<DrawWorld, u8>>()
+        .get_map()
+}
+
+#[test]
+fn a_remesh_of_a_chunk_whose_newest_voxels_wait_to_publish_meshes_those_voxels() {
+    let mut app = settled(DrawWorld::default());
+    let chunk = chunk_entity(&mut app, SURFACE);
+    let map = hold_chunk_map(&app);
+    let reading = map.read().unwrap();
+    app.world_mut()
+        .run_system_once(|mut voxel_world: VoxelWorld<DrawWorld>| {
+            voxel_world.set_voxel(TINT_AT, WorldVoxel::Air);
+        })
+        .unwrap();
+    update_until(&mut app, "the tint to go", |app| {
+        child_alpha_modes(app, chunk) == names(&[AlphaMode::Mask(0.5), AlphaMode::Blend])
+    });
+    let start = frame(&app);
+    change(&mut app, |world| {
+        world.leaves = Some(Translucency::blended())
+    });
+    update_until(&mut app, "the surface to remesh", |app| {
+        arrived_after::<ChunkWillRemesh<DrawWorld>>(app, SURFACE, start)
+            && chunk_status_of::<DrawWorld>(app, ChunkKey::new(SURFACE, 0))
+                == Some(ChunkStatus::Ready)
+    });
+    drop(reading);
+    settle(&mut app);
+
+    // Had the remesh read the voxels of the chunk map, the tint would show
+    // again.
+    assert_eq!(
+        child_alpha_modes(&mut app, chunk),
+        names(&[AlphaMode::Blend])
+    );
+}
+
+#[test]
+fn a_change_of_kind_remeshes_chunks_whose_first_voxels_wait_to_publish() {
+    let mut app = meshing_app();
+    app.add_plugins(VoxelWorldPlugin::with_config(DrawWorld::default()))
+        .add_systems(Startup, spawn_camera);
+    // The chunk map exists from the first frame, whose chunk tasks have only
+    // just started.
+    app.update();
+    let map = hold_chunk_map(&app);
+    let reading = map.read().unwrap();
+    assert!(reading.is_empty(), "a chunk published in the first frame");
+    let mut chunk = None;
+    update_until(&mut app, "the surface to show", |app| {
+        let found = app
+            .world_mut()
+            .query::<(Entity, &Chunk<DrawWorld>)>()
+            .iter(app.world())
+            .find(|(_, held)| held.key() == ChunkKey::new(SURFACE, 0))
+            .map(|(entity, _)| entity);
+        chunk = found;
+        found.is_some_and(|found| {
+            child_alpha_modes(app, found)
+                == names(&[AlphaMode::Mask(0.5), AlphaMode::Blend, AlphaMode::Multiply])
+        })
+    });
+    let chunk = chunk.unwrap();
+    change(&mut app, |world| {
+        world.leaves = Some(Translucency::blended())
+    });
+    for _ in 0..10 {
+        app.update();
+    }
+    drop(reading);
+    settle(&mut app);
+
+    assert_eq!(
+        child_alpha_modes(&mut app, chunk),
+        names(&[AlphaMode::Blend, AlphaMode::Multiply])
+    );
+}
+
 #[cfg(feature = "light_propagation")]
 mod lit {
     use bevy::mesh::MeshTag;
