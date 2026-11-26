@@ -272,3 +272,45 @@ fn making_glass_opaque_reruns_the_sub_grid_chunks_holding_it_and_their_light_fol
         "translucent glass opens it again"
     );
 }
+
+#[test]
+fn an_emissive_translucent_voxel_of_a_sub_grid_reads_its_own_glow_and_no_sky() {
+    const CRYSTAL: u8 = 13;
+    let mut world = glass_sky();
+    world.translucent.push((CRYSTAL, Translucency::blended()));
+    world.emissive.push((CRYSTAL, Emission::level(9.0)));
+    let mut app = app(world);
+    settle(&mut app, "the world to settle");
+    let crystal = IVec3::new(2, 1, 2);
+    let entity = spawn_voxels(
+        &mut app,
+        Transform::from_xyz(-2.0, 4.0, -2.0),
+        HashMap::from([(IVec3::ZERO, STONE), (crystal, CRYSTAL)]),
+    );
+    settle_light(&mut app, "the sub-grid to settle");
+    let read = grid_light(&mut app, entity, &[crystal])[0];
+    assert_eq!((read.sky, read.voxel), (0.0, 9.0), "{read:?}");
+}
+
+#[test]
+fn enclosure_closes_in_a_glass_voxel_of_a_closed_cabin_as_it_does_the_air_beside_it() {
+    let mut app = app(glass_sky());
+    settle(&mut app, "the world to settle");
+    // A closed cabin of stone, split by a wall of glass at x = 5.
+    let (min, max) = (IVec3::ZERO, IVec3::new(10, 8, 10));
+    let wall: Vec<IVec3> = (1..=7)
+        .flat_map(|y| (1..=9).map(move |z| IVec3::new(5, y, z)))
+        .collect();
+    let entity = spawn_voxels(
+        &mut app,
+        Transform::from_xyz(-5.0, 4.0, -5.0),
+        with_panes(hollow(min, max), &wall, GLASS),
+    );
+    settle_light(&mut app, "the cabin to settle");
+    let read = grid_sky(
+        &mut app,
+        entity,
+        &[IVec3::new(5, 4, 5), IVec3::new(4, 4, 5)],
+    );
+    assert_eq!(read, vec![0.0, 0.0], "in the glass and beside it");
+}

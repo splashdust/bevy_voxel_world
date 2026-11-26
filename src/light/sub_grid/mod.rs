@@ -528,10 +528,12 @@ impl<C: VoxelWorldConfig> LightSettings<C> {
     /// sub-grid `grid` holds, from the light of its chunk in the world view, or
     /// `None` where the sub-grid has no chunk there.
     ///
-    /// - A solid voxel holds no light, except an emissive voxel, which holds
-    ///   its level and its light colour as voxel light.
-    /// - An open voxel holds the levels its chunk holds for it, and its voxel
-    ///   light has the light colour the chunk holds for it.
+    /// - An emissive voxel, opaque or translucent, holds its level and its
+    ///   light colour as voxel light, and no sky light.
+    /// - Any other opaque voxel holds no light.
+    /// - An open voxel, translucent voxels included, holds the levels its
+    ///   chunk holds for it, and its voxel light has the light colour the
+    ///   chunk holds for it.
     pub fn own_light_at(&self, grid: GridId, position: IVec3) -> Option<LightLevels> {
         let chunk = chunk_containing(position);
         let light = self
@@ -544,17 +546,20 @@ impl<C: VoxelWorldConfig> LightSettings<C> {
         let local = (position - chunk * CHUNK_SIZE_I).as_uvec3();
         let (x, y, z) = (local.x as usize, local.y as usize, local.z as usize);
         let inputs = &light.inputs;
-        if inputs.opaque().holds(x, y, z) {
+        // Only a solid voxel can emit, so air reads its levels at once.
+        if inputs.solid().holds(x, y, z) {
             let emitter = inputs
                 .emissive
                 .iter()
                 .find(|emitter| emitter.at() == (x as u8, y as u8, z as u8));
-            return Some(match emitter {
-                Some(emitter) => LightLevels::new(0, emitter.level()).with_voxel_color(
+            if let Some(emitter) = emitter {
+                return Some(LightLevels::new(0, emitter.level()).with_voxel_color(
                     unpack(self.task.emission.color(emitter.material())),
-                ),
-                None => LightLevels::new(0, 0),
-            });
+                ));
+            }
+            if inputs.opaque().holds(x, y, z) {
+                return Some(LightLevels::new(0, 0));
+            }
         }
         Some(light.open_levels_at(x, y, z))
     }

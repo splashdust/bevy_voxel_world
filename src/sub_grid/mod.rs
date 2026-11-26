@@ -933,8 +933,14 @@ impl<'a, C: VoxelWorldConfig> GridVoxels<'a, C> {
             }
             return Some(world);
         };
+        // Translucent voxels are open, so enclosure caps them as it caps air,
+        // as the shader does for every face.
         let capped = config.sub_grid_sky == crate::light::config::SubGridSky::Enclosed
-            && !self.get_voxel(position).is_solid();
+            && !light
+                .settings
+                .task
+                .filters
+                .is_opaque(&self.get_voxel(position));
         let tints = capped && caps_voxel;
         let (world_voxel, world_color) = if tints {
             let tinted = multiply(world.voxel_color, own.sky_color);
