@@ -1015,7 +1015,9 @@ fn world_light(world_position: vec3<f32>, world_normal: vec3<f32>) -> LightLevel
 // shows the larger of that voxel light and the voxel light of the sub-grid.
 // Under `SKY_COLOR`, the capped voxel light of the world is also tinted by
 // the sky light colour of the sub-grid, since it reaches the face through
-// the same glass. The light colour of the face is the colour the two mix to,
+// the same glass. The tint lowers that light by `log₀.₇` of the brightest
+// component of the product, the part of it the glass passes, as `light_at`
+// does on the CPU. The light colour of the face is the colour the two mix to,
 // each weighing its `mixing_weight` at its level. The sky light colour of the
 // face is the product of the two sky light colours. The glow of the face comes
 // from the sub-grid alone.
@@ -1038,8 +1040,11 @@ fn sample_face_light(
                     world_color *= own.sky_color;
                     // Light of a colour the sky light of the sub-grid
                     // passes none of stays out.
-                    if max(world_color.x, max(world_color.y, world_color.z)) <= 0.0 {
+                    let passed = max(world_color.x, max(world_color.y, world_color.z));
+                    if passed <= 0.0 {
                         world_voxel = 0.0;
+                    } else {
+                        world_voxel = max(world_voxel - log(passed) / log(0.7), 0.0);
                     }
                 }
             }

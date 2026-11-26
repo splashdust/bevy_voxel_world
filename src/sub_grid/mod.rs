@@ -888,7 +888,10 @@ impl<'a, C: VoxelWorldConfig> GridVoxels<'a, C> {
     /// emissive voxels of the world don't light it through its walls. Where
     /// enclosure caps the voxel light of the world, it also tints that light
     /// by the sky light colour of the sub-grid. So a lamp of the world beside
-    /// a car with a red windscreen lights the cabin red. Where
+    /// a car with a red windscreen lights the cabin red. The tint darkens the
+    /// light by the part of it the windscreen passes: green light behind
+    /// glass passing a tenth of green reads about 6.5 levels lower, since
+    /// each level is 0.7 times as bright as the one above it. Where
     /// the sub-grid has no chunk, such as deep inside a hangar, the voxel is
     /// open where a line from it along an axis of the sub-grid leaves the
     /// sub-grid. Elsewhere it is closed in, which reads darker than the truth
@@ -944,10 +947,13 @@ impl<'a, C: VoxelWorldConfig> GridVoxels<'a, C> {
         let tints = capped && caps_voxel;
         let (world_voxel, world_color) = if tints {
             let tinted = multiply(world.voxel_color, own.sky_color);
-            // Light of a colour that the sky of the sub-grid passes none of
+            // The brightest component of the product is the part of the
+            // light the sky of the sub-grid passes, which drops its level by
+            // `log₀.₇` of that part. Light of a colour it passes none of
             // stays out.
-            let voxel = if tinted.red.max(tinted.green).max(tinted.blue) > 0.0 {
-                world.voxel.min(own.sky)
+            let passed = tinted.red.max(tinted.green).max(tinted.blue);
+            let voxel = if passed > 0.0 {
+                (world.voxel.min(own.sky) - passed.log(0.7)).max(0.0)
             } else {
                 0.0
             };

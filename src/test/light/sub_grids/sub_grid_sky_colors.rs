@@ -173,6 +173,57 @@ fn a_world_torch_beside_a_red_windscreen_lights_the_cabin_red_where_enclosure_ca
     }
 }
 
+#[test]
+fn a_world_lamp_behind_a_windscreen_passing_a_tenth_of_its_colour_reads_as_many_levels_darker_as_that_tenth(
+) {
+    const GREEN_LAMP: u8 = 13;
+    const FAINT_RED_GLASS: u8 = 14;
+    let torch = IVec3::new(0, 16, 0);
+    let read = |windscreen: u8| {
+        let mut world = glass_sky();
+        world.translucent.push((
+            FAINT_RED_GLASS,
+            Translucency::blended().with_light_filter(
+                LightFilter::dim(0.0).with_color(Color::linear_rgb(1.0, 0.1, 0.1)),
+            ),
+        ));
+        world.emissive.push((
+            GREEN_LAMP,
+            Emission::level(15.0).with_color(LinearRgba::GREEN),
+        ));
+        world.scene = Arc::new(move |p| match p == torch {
+            true => WorldVoxel::Solid(GREEN_LAMP),
+            false => WorldVoxel::Air,
+        });
+        let mut app = app(world);
+        settle(&mut app, "the world to settle");
+        let entity =
+            spawn_voxels(&mut app, cabin_at(), cabin_with_windscreen(windscreen));
+        settle_light(&mut app, "the cabin to settle");
+        grid_light(&mut app, entity, &under_windscreen())
+    };
+    let (clear, faint) = (read(GLASS), read(FAINT_RED_GLASS));
+    for (clear, faint) in clear.iter().zip(&faint) {
+        // The windscreen passes about a tenth of green light, as its sky
+        // colour shows, which reads as many levels fewer as `log(0.1)` to
+        // the base 0.7.
+        let passed = faint.sky_color.green;
+        assert!((0.09..0.12).contains(&passed), "{faint:?}");
+        let drop = passed.log(0.7);
+        let expected = (clear.voxel - drop).max(0.0);
+        assert!(
+            (faint.voxel - expected).abs() < 1e-4,
+            "{} behind the faint red windscreen, {} behind clear glass",
+            faint.voxel,
+            clear.voxel
+        );
+    }
+    assert!(
+        faint.iter().any(|light| light.voxel > 0.0),
+        "the lamp lights none of the cabin: {faint:?}"
+    );
+}
+
 /// The tag bit of a chunk whose sky light colour isn't white.
 const SKY_COLORED: u32 = 1 << 28;
 
