@@ -343,12 +343,12 @@ pub(crate) fn add_material_path<C: VoxelWorldConfig, M: Material>(
 }
 
 /// Warns once when cutout faces of world `C` should draw with alpha to
-/// coverage, but every camera has MSAA off.
+/// coverage, but every camera of the world has MSAA off.
 ///
 /// Bevy draws alpha to coverage without MSAA as a cutoff at alpha 0.5, so
 /// nothing else needs doing. A world with no camera yet waits for one.
 fn warn_of_alpha_to_coverage_without_msaa<C: VoxelWorldConfig>(
-    cameras: Query<Option<&Msaa>, With<Camera>>,
+    cameras: Query<Option<&Msaa>, With<VoxelWorldCamera<C>>>,
     mut warned: Local<bool>,
 ) {
     if *warned || cameras.is_empty() {

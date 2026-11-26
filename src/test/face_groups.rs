@@ -1039,7 +1039,7 @@ fn the_closure_of_a_custom_material_gets_alpha_to_coverage_for_cutout_faces() {
 }
 
 #[test]
-fn alpha_to_coverage_warns_once_with_every_camera_at_msaa_off() {
+fn alpha_to_coverage_warns_once_with_every_camera_of_the_world_at_msaa_off() {
     super::warnings::warnings();
     let mut app = meshing_app();
     app.add_plugins(VoxelWorldPlugin::with_config(FaceWorld {
@@ -1056,7 +1056,9 @@ fn alpha_to_coverage_warns_once_with_every_camera_at_msaa_off() {
             Transform::from_translation(world.camera).looking_to(Vec3::NEG_Y, Vec3::Z),
             VoxelWorldCamera::<FaceWorld>::default(),
         ));
-        commands.spawn((Camera3d::default(), Msaa::Off));
+        // A camera of another world, such as one that draws a minimap, has
+        // MSAA, which the cutout faces of this world never see.
+        commands.spawn(Camera3d::default());
     });
     settle(&mut app);
     for _ in 0..3 {
