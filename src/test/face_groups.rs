@@ -1027,6 +1027,30 @@ fn alpha_to_coverage_warns_once_with_every_camera_at_msaa_off() {
     assert_eq!(super::warnings::warned("every camera has `Msaa::Off`"), 1);
 }
 
+/// Returns how many sync points Bevy put in `Update` of `app`.
+fn sync_points_of_update(app: &mut App) -> usize {
+    let schedule = app.get_schedule(Update).expect("the app has an `Update`");
+    let sync_point = std::any::TypeId::of::<bevy::ecs::schedule::ApplyDeferred>();
+    schedule
+        .systems()
+        .expect("the app has run a frame")
+        .filter(|(_, system)| system.system_type() == sync_point)
+        .count()
+}
+
+/// A sync point makes the frame wait for every system before it, then apply
+/// the commands they queued alone, which every frame pays. Following the look
+/// changes components in place, so a world adds none.
+#[test]
+fn the_material_of_a_world_adds_no_sync_point_to_update() {
+    let mut app = settled(FaceWorld {
+        declared: false,
+        ..default()
+    });
+
+    assert_eq!(sync_points_of_update(&mut app), 0);
+}
+
 mod shadows;
 
 #[cfg(feature = "light_propagation")]

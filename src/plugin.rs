@@ -222,12 +222,17 @@ impl<C, M: Material> WorldMaterial<C, M> {
     /// multiplied variants stay too. A world whose variants aren't made yet
     /// makes them in the new mode when a chunk first shows translucent
     /// faces.
+    ///
+    /// The system sets the material of each child in place instead of
+    /// through commands. A system with commands that runs before
+    /// `assign_material` makes Bevy put a sync point between them, and every
+    /// frame waits at that point, in every world.
     fn follow_alpha_to_coverage(
-        mut commands: Commands,
         world_materials: Res<WorldMaterials<C>>,
         mut world_material: ResMut<Self>,
         materials: Option<ResMut<Assets<M>>>,
         chunks: Query<&GroupChildren, With<Chunk<C>>>,
+        mut drawn: Query<&mut MeshMaterial3d<M>>,
     ) where
         C: VoxelWorldConfig,
     {
@@ -252,10 +257,10 @@ impl<C, M: Material> WorldMaterial<C, M> {
             variants[at] = cutout.clone();
         }
         for children in &chunks {
-            if let Some(child) = children.of(FaceGroup::CUTOUT) {
-                commands
-                    .entity(child)
-                    .try_insert(MeshMaterial3d(cutout.clone()));
+            let child = children.of(FaceGroup::CUTOUT);
+            if let Some(mut material) = child.and_then(|child| drawn.get_mut(child).ok())
+            {
+                material.0 = cutout.clone();
             }
         }
     }
