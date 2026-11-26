@@ -242,7 +242,8 @@ impl Tree {
 /// The trees and lamps of a scene.
 struct Layout {
     trees: Vec<Tree>,
-    /// The indices of the trees that reach into each chunk column.
+    /// The indices of the trees that reach into each chunk column or the
+    /// voxel of padding around it, which the sampler of a chunk reads too.
     by_column: HashMap<IVec2, Vec<usize>>,
     lamps: HashMap<IVec3, u8>,
 }
@@ -405,7 +406,7 @@ fn build_layout(scene: GlassScene) -> Layout {
     }
     let mut by_column: HashMap<IVec2, Vec<usize>> = HashMap::new();
     for (index, tree) in trees.iter().enumerate() {
-        let (min, max) = (tree.min(), tree.max());
+        let (min, max) = (tree.min() - IVec3::ONE, tree.max() + IVec3::ONE);
         for cx in min.x.div_euclid(C)..=max.x.div_euclid(C) {
             for cz in min.z.div_euclid(C)..=max.z.div_euclid(C) {
                 by_column.entry(IVec2::new(cx, cz)).or_default().push(index);
