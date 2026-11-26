@@ -620,4 +620,42 @@ mod lit {
         assert_eq!(app.world().get::<MeshTag>(chunk).map(|tag| tag.value), tag);
         assert_eq!(light_at(&mut app), light);
     }
+
+    #[test]
+    fn a_change_of_tinted_reflections_relights_nothing_and_remeshes_nothing() {
+        let red = LightFilter::default().with_color(Color::srgb(1.0, 0.5, 0.5));
+        let mut app = settled(DrawWorld {
+            glass: Some(Translucency::blended().with_light_filter(red)),
+            ..lit()
+        });
+        settle_light(&mut app);
+        let relights = |app: &App| {
+            let stats =
+                crate::light_bench::light_stats::<DrawWorld>(app.world()).unwrap();
+            (stats.relights, stats.solves)
+        };
+        let before = relights(&app);
+        let start = frame(&app);
+
+        change(&mut app, |world| {
+            world.light.as_mut().unwrap().look.tinted_reflections = false;
+        });
+        for _ in 0..5 {
+            app.update();
+        }
+
+        assert_eq!(relights(&app), before);
+        assert!(
+            !recorded::<ChunkWillRemesh<DrawWorld>>(&app)
+                .keys()
+                .any(|(at, _)| at >= start),
+            "a change of tinted reflections remeshed"
+        );
+        assert!(app
+            .world_mut()
+            .run_system_once(|voxel_world: VoxelWorld<DrawWorld>| {
+                voxel_world.light_is_settled()
+            })
+            .unwrap());
+    }
 }

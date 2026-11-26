@@ -109,6 +109,7 @@ fn look_rust(look: &LightLook) -> String {
         voxel_brightness => debug,
         emissive_glow => debug,
         tinted_glow => debug,
+        tinted_reflections => debug,
         ao => |ao| format!("LightAo::{ao:?}"),
         minimum_brightness => debug,
     );

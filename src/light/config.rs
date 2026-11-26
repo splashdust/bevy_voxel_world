@@ -930,6 +930,19 @@ pub struct LightLook {
     ///
     /// Shows on the next frame, for one uniform write. Defaults to `false`.
     pub tinted_glow: bool,
+    /// Whether the reflections of an environment map take the colour of the
+    /// sky light on a face, as its diffuse light does.
+    ///
+    /// On, a polished floor under green glass reflects green, and a pane of
+    /// coloured glass keeps its colour under an environment map. Off, the
+    /// reflections of the environment map stay white. Only a world with a
+    /// light filter of some colour, seen by a camera with an
+    /// `EnvironmentMapLight`, pays for the tint. There, each face with a sky
+    /// light colour other than white samples the environment map once more,
+    /// so the cost grows with the pixels of those faces on screen.
+    ///
+    /// Shows on the next frame, for one uniform write. Defaults to `true`.
+    pub tinted_reflections: bool,
     /// What the mesh's ambient occlusion darkens.
     ///
     /// Shows on the next frame, for one uniform write. Defaults to
@@ -953,6 +966,7 @@ impl Default for LightLook {
             voxel_brightness: 1000.0,
             emissive_glow: 6.0,
             tinted_glow: false,
+            tinted_reflections: true,
             ao: LightAo::default(),
             minimum_brightness: 0.0,
         }

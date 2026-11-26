@@ -296,10 +296,26 @@ pub type VoxelWorldMaterial<M> = ExtendedMaterial<M, VoxelWorldBindings<M>>;
 /// A custom shader can test `LIGHT_COLOR` and `SKY_COLOR`. Without
 /// `LIGHT_COLOR`, every light colour in the `LightLevels` of the shader module
 /// is white. Without `SKY_COLOR`, its `sky_color` is white. A shader that
-/// uses Bevy PBR gets sky light colour from `apply_voxel_light`, which colours
-/// ambient and environment diffuse light by it. A shader that doesn't use
-/// Bevy PBR lights a face by sky light as
+/// doesn't use Bevy PBR lights a face by sky light as
 /// `sky_brightness(levels.sky) * levels.sky_color`.
+///
+/// A fragment shader that uses Bevy PBR makes two calls into the shader
+/// module:
+///
+/// - Before `apply_pbr_lighting`, it calls `apply_voxel_light` on its
+///   `PbrInput`. That call colours ambient and environment diffuse light by
+///   the sky light colour.
+/// - On the colour that `apply_pbr_lighting` returns, it calls
+///   `finish_voxel_light`. That call removes the sun where the sun gate
+///   shuts it, and gives the reflections of an environment map the sky light
+///   colour while the `tinted_reflections` of the look is on.
+///
+/// A shader that calls `remove_unshadowed_sun` in place of
+/// `finish_voxel_light` still compiles, and draws white reflections under
+/// coloured glass. The tint of reflections costs one more sample of the
+/// environment map for each pixel of a face whose sky light colour isn't
+/// white. A world with no light filter of some colour, or a camera without an
+/// environment map, compiles none of it.
 ///
 /// When a running world gains its first light colour or coloured filter, or
 /// loses its last one, a def changes. The frame it changes in takes longer
@@ -493,6 +509,9 @@ pub(crate) struct LookUniform {
     /// 1 when the faces of an emissive voxel glow in its light colour, and 0
     /// when they glow white.
     pub tinted_glow: u32,
+    /// 1 when the reflections of an environment map take the sky light
+    /// colour of a face, and 0 when they stay white.
+    pub tinted_reflections: u32,
 }
 
 impl LookUniform {
@@ -527,6 +546,7 @@ impl LookUniform {
             #[cfg(not(feature = "sub_grids"))]
             enclosure_caps_voxel: 0,
             tinted_glow: look.tinted_glow as u32,
+            tinted_reflections: look.tinted_reflections as u32,
         }
     }
 }

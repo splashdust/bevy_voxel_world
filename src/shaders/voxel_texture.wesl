@@ -9,7 +9,7 @@ import bevy_pbr::render::{
 @if(VOXEL_LIGHT)
 import bevy_voxel_world::light::{sample_face_light, apply_voxel_light};
 @if(VOXEL_LIGHT && !PREPASS_PIPELINE)
-import bevy_voxel_world::light::remove_unshadowed_sun;
+import bevy_voxel_world::light::finish_voxel_light;
 
 @if(PREPASS_PIPELINE)
 import bevy_pbr::{
@@ -142,7 +142,7 @@ fn fragment(
 @if(!PREPASS_PIPELINE)
     out.color = apply_pbr_lighting(pbr_input);
 @if(VOXEL_LIGHT && !PREPASS_PIPELINE)
-    out.color = remove_unshadowed_sun(pbr_input, out.color);
+    out.color = finish_voxel_light(pbr_input, out.color);
 @if(!PREPASS_PIPELINE)
     out.color = main_pass_post_lighting_processing(pbr_input, out.color);
 

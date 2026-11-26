@@ -12,7 +12,7 @@
 //
 // The fragment shader is Bevy's forward PBR, with the light
 // `sample_face_light` reads applied by `apply_voxel_light` before Bevy's
-// lighting and `remove_unshadowed_sun` after it. Under `BLEND_MULTIPLY` it
+// lighting and `finish_voxel_light` after it. Under `BLEND_MULTIPLY` it
 // returns the unlit base colour times alpha instead. Vertex colours tint the
 // base colour as in Bevy's own shader. They belong to the mesher, so they
 // are not read as ambient occlusion, and the look's AO setting doesn't apply.
@@ -27,7 +27,7 @@ import bevy_pbr::render::{
     pbr_functions::{alpha_discard, apply_pbr_lighting, main_pass_post_lighting_processing},
     pbr_types::STANDARD_MATERIAL_FLAGS_UNLIT_BIT,
 };
-import bevy_voxel_world::light::{sample_face_light, apply_voxel_light, remove_unshadowed_sun};
+import bevy_voxel_world::light::{sample_face_light, apply_voxel_light, finish_voxel_light};
 
 struct LitVertexOutput {
     @builtin(position) position: vec4<f32>,
@@ -146,7 +146,7 @@ fn fragment(
             1.0,
         );
         out.color = apply_pbr_lighting(pbr_input);
-        out.color = remove_unshadowed_sun(pbr_input, out.color);
+        out.color = finish_voxel_light(pbr_input, out.color);
     } else {
         out.color = pbr_input.material.base_color;
     }

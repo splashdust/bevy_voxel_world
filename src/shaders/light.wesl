@@ -7,8 +7,10 @@
 // output the local position and local normal of each face in every world,
 // and the tag of the chunk under the `VOXEL_LIGHT` shader def. A fragment
 // shader reads the light of a face with `sample_face_light`, and applies it
-// to the PBR input with `apply_voxel_light`, the one place light meets the
-// PBR calculation. A shader without PBR can use `sky_brightness` and
+// to the PBR input with `apply_voxel_light` before the lighting of Bevy. It
+// then calls `finish_voxel_light` on the colour that `apply_pbr_lighting`
+// returns. Those two calls are the only places light meets the PBR
+// calculation. A shader without PBR can use `sky_brightness` and
 // `voxel_brightness` instead.
 //
 // Light is read from the position and normal of a face alone, so it reaches
@@ -87,6 +89,12 @@
 // light colour multiplies only what sky light lights, and never mixes with
 // the light colour of voxel light: see `apply_voxel_light`.
 //
+// Under `SKY_COLOR`, a view with an environment map also tints the
+// reflections of the environment map by the sky light colour, while the
+// `tinted_reflections` of the look is on. Each fragment of a face whose sky
+// light colour isn't white samples the environment map once more for it:
+// see `tint_reflections`.
+//
 // With the `sub_grids` feature of the crate, a lit world sets the `SUB_GRIDS`
 // shader def, and its material holds the tag map of the world at binding
 // 202. The tag map is a hash table from a level-0 world chunk position to the
@@ -128,6 +136,14 @@ import bevy_pbr::render::{
     pbr_lighting::{LAYER_BASE, LAYER_CLEARCOAT},
 };
 
+@if(SKY_COLOR && ENVIRONMENT_MAP && !PREPASS_PIPELINE)
+import bevy_pbr::{
+    light_probe::environment_map,
+    render::clustered_forward as clustering,
+};
+@if(SKY_COLOR && ENVIRONMENT_MAP && !PREPASS_PIPELINE && STANDARD_MATERIAL_ANISOTROPY)
+import bevy_pbr::render::pbr_functions::bend_normal_for_anisotropy;
+
 // How light looks, from the world's `LightLook`. Each table is the brightness
 // of levels 0 to 15, with level 0 at 0.
 struct LightLook {
@@ -150,6 +166,9 @@ struct LightLook {
     // 1 when the faces of an emissive voxel glow tinted by its light colour:
     // see `glow_color`.
     tinted_glow: u32,
+    // 1 when the reflections of an environment map take the sky light colour
+    // of a face: see `tint_reflections`.
+    tinted_reflections: u32,
 }
 
 @group(constants::MATERIAL_BIND_GROUP) @binding(200)
@@ -168,6 +187,14 @@ var tag_map: texture_2d<u32>;
 @if(LIGHT_COLOR)
 @group(constants::MATERIAL_BIND_GROUP) @binding(203)
 var light_colors: texture_3d<u32>;
+
+// The sky light colour of the face that `apply_voxel_light` lit last, under
+// `SKY_COLOR`, which `tint_reflections` reads. It passes from one call to the
+// other this way so that `finish_voxel_light` takes the same arguments as
+// `remove_unshadowed_sun`. The ratio of the occlusion terms can't stand in for
+// it, since Bevy lowers the two terms by different amounts under SSAO.
+@if(SKY_COLOR)
+var<private> face_sky_color: vec3<f32> = vec3<f32>(1.0);
 
 const HAS_SLOT: u32 = 0x80000000u;
 const SLOT_SIDE: u32 = 34u;
@@ -1088,9 +1115,14 @@ fn voxel_brightness(levels: LightLevels) -> vec3<f32> {
 // colours `diffuse_occlusion`, so ambient and environment diffuse light take
 // the colour of the light filters the sky light passed. Specular occlusion
 // and the sun stay scalars from the sky level. The light colour of voxel
-// light tints voxel light alone, so the two colours never mix into one. Bevy applies that factor only to a directional
-// light with a shadow map, so a shader calling this must also call
-// `remove_unshadowed_sun` on the colour that the lighting of Bevy returns.
+// light tints voxel light alone, so the two colours never mix into one.
+//
+// A shader calling this must call `finish_voxel_light` on the colour that
+// the lighting of Bevy returns. Bevy applies `directional_shadow_factor` only
+// to a directional light with a shadow map, and `finish_voxel_light` removes
+// the rest of the sun. It also gives the reflections of an environment map
+// the sky light colour, which a scalar `specular_occlusion` can't carry.
+//
 // Voxel light, in its light colour, and the glow of an emissive voxel add
 // through the emissive output, in the forward pass only, so no other pass
 // counts them twice. The glow takes the light colour of the emissive voxel
@@ -1114,6 +1146,7 @@ fn apply_voxel_light(pbr_input: ptr<function, PbrInput>, levels: LightLevels, fa
     (*pbr_input).diffuse_occlusion *= sky * ao;
     @if(SKY_COLOR) {
         (*pbr_input).diffuse_occlusion *= levels.sky_color;
+        face_sky_color = levels.sky_color;
     }
     (*pbr_input).specular_occlusion *= sky * ao;
     (*pbr_input).directional_shadow_factor *= sun_brightness(levels.sky);
@@ -1137,31 +1170,36 @@ fn apply_voxel_light(pbr_input: ptr<function, PbrInput>, levels: LightLevels, fa
     }
 }
 
-// Removes from `color`, the colour Bevy's lighting returned for `pbr_input`,
-// the part of each directional light that `directional_shadow_factor` should
-// have dimmed and Bevy didn't. Call it on the result of `apply_pbr_lighting`
+// Finishes the light of a face on `color`, the colour that the lighting of
+// Bevy returned for `pbr_input`. Call it on the result of `apply_pbr_lighting`
 // after `apply_voxel_light`.
 //
-// It exists because Bevy multiplies a directional light by
-// `directional_shadow_factor` only for a light with a shadow map, on a mesh
-// that receives shadows. Without it, a sun with no shadow map would light
-// sealed caves that the sun gate keeps dark. For each other directional light
-// it subtracts `(1 - factor) × exposure × directional_light(..)`, the light
-// Bevy added and the factor would have taken away.
+// It does two things:
 //
-// It rebuilds Bevy's lighting input as `apply_pbr_lighting` in Bevy's
-// `pbr_functions` builds it, so it has to follow that function through Bevy
-// upgrades. A one-line fix upstream, applying the factor to every directional
-// light, would retire it.
+// - It removes the part of each directional light that the sun gate should
+//   have dimmed and Bevy didn't: see `remove_unshadowed_sun`.
+// - Under `SKY_COLOR`, with an environment map, it gives the reflections of
+//   the environment map the sky light colour of the face: see
+//   `tint_reflections`.
+//
+// Every change to the light of a face after the lighting of Bevy lands here,
+// so a custom shader that calls it needs no edit when one is added. A shader
+// that still calls `remove_unshadowed_sun` compiles, and draws white
+// reflections under coloured glass.
 @if(!PREPASS_PIPELINE)
-fn remove_unshadowed_sun(pbr_input: PbrInput, color: vec4<f32>) -> vec4<f32> {
-    let factor = pbr_input.directional_shadow_factor;
-    let n_directional_lights = view_bindings::lights.n_directional_lights;
-    if factor >= 1.0 || n_directional_lights == 0u {
-        return color;
+fn finish_voxel_light(pbr_input: PbrInput, color: vec4<f32>) -> vec4<f32> {
+    var finished = remove_unshadowed_sun(pbr_input, color);
+    @if(SKY_COLOR && ENVIRONMENT_MAP) {
+        finished = tint_reflections(pbr_input, finished);
     }
-    let receives_shadows = (pbr_input.flags & MESH_FLAGS_SHADOW_RECEIVER_BIT) != 0u;
+    return finished;
+}
 
+// Returns the lighting input that `apply_pbr_lighting` in the `pbr_functions`
+// of Bevy builds for `pbr_input`, so that a term of the lighting of Bevy can
+// be computed again. It has to follow that function through Bevy upgrades.
+@if(!PREPASS_PIPELINE)
+fn bevy_lighting_input(pbr_input: PbrInput) -> lighting::LightingInput {
     let material = pbr_input.material;
     let base_color = material.base_color.rgb;
     let perceptual_roughness = material.perceptual_roughness;
@@ -1202,6 +1240,34 @@ fn remove_unshadowed_sun(pbr_input: PbrInput, color: vec4<f32>) -> vec4<f32> {
         input.Ta = pbr_input.anisotropy_T;
         input.Ba = pbr_input.anisotropy_B;
     }
+    return input;
+}
+
+// Removes from `color`, the colour that the lighting of Bevy returned for
+// `pbr_input`, the part of each directional light that
+// `directional_shadow_factor` should have dimmed and Bevy didn't.
+// `finish_voxel_light` calls it, and a shader written before
+// `finish_voxel_light` existed may still call it in its place.
+//
+// It exists because Bevy multiplies a directional light by
+// `directional_shadow_factor` only for a light with a shadow map, on a mesh
+// that receives shadows. Without it, a sun with no shadow map would light
+// sealed caves that the sun gate keeps dark. For each other directional light
+// it subtracts `(1 - factor) × exposure × directional_light(..)`, the light
+// Bevy added and the factor would have taken away.
+//
+// It computes the directional lights again from `bevy_lighting_input`. A
+// one-line fix upstream, applying the factor to every directional light,
+// would retire it.
+@if(!PREPASS_PIPELINE)
+fn remove_unshadowed_sun(pbr_input: PbrInput, color: vec4<f32>) -> vec4<f32> {
+    let factor = pbr_input.directional_shadow_factor;
+    let n_directional_lights = view_bindings::lights.n_directional_lights;
+    if factor >= 1.0 || n_directional_lights == 0u {
+        return color;
+    }
+    let receives_shadows = (pbr_input.flags & MESH_FLAGS_SHADOW_RECEIVER_BIT) != 0u;
+    var input = bevy_lighting_input(pbr_input);
 
     var added = vec3<f32>(0.0);
     for (var i: u32 = 0u; i < n_directional_lights; i = i + 1u) {
@@ -1219,5 +1285,66 @@ fn remove_unshadowed_sun(pbr_input: PbrInput, color: vec4<f32>) -> vec4<f32> {
         added += lighting::directional_light(i, &input, enable_diffuse);
     }
     let removed = (1.0 - factor) * view_bindings::view.exposure * added;
+    return vec4<f32>(max(color.rgb - removed, vec3<f32>(0.0)), color.a);
+}
+
+// Gives the reflections of the environment map in `color` the sky light
+// colour of the face, as its diffuse light has, when the
+// `tinted_reflections` of the look is on.
+//
+// Bevy scales the reflections of an environment map by `specular_occlusion`,
+// a scalar, so they stay white under coloured glass. This function computes
+// those reflections again, as `apply_pbr_lighting` in the `pbr_functions` of
+// Bevy does, and takes away the part the sky light colour would have
+// removed: `exposure × specular × specular_occlusion × (1 - sky_color)`.
+// Bevy leaves the reflections to its screen-space reflections on a material
+// whose roughness they cover, and those aren't tinted.
+//
+// It returns early, at the cost of a few comparisons, on a face whose sky
+// light colour is white and when the setting is off. Otherwise it costs one
+// sample of the environment map, or one per reflection probe the face lies
+// in. It has to follow the environment map code of Bevy through upgrades. A
+// `vec3` `specular_occlusion` upstream would retire it, since
+// `apply_voxel_light` could then colour reflections as it colours diffuse
+// light.
+@if(SKY_COLOR && ENVIRONMENT_MAP && !PREPASS_PIPELINE)
+fn tint_reflections(pbr_input: PbrInput, color: vec4<f32>) -> vec4<f32> {
+    let tint = face_sky_color;
+    if light_look.tinted_reflections == 0u || all(tint >= vec3<f32>(0.9999)) {
+        return color;
+    }
+    @if(SCREEN_SPACE_REFLECTIONS) {
+        let roughness = pbr_input.material.perceptual_roughness;
+        let settings = view_bindings::ssr_settings;
+        if roughness <= settings.max_perceptual_roughness
+            && roughness >= settings.min_perceptual_roughness {
+            return color;
+        }
+    }
+    var input = bevy_lighting_input(pbr_input);
+    @if(STANDARD_MATERIAL_ANISOTROPY) {
+        bend_normal_for_anisotropy(&input);
+    }
+    let view = view_bindings::view;
+    let view_z = dot(
+        vec4<f32>(
+            view.view_from_world[0].z,
+            view.view_from_world[1].z,
+            view.view_from_world[2].z,
+            view.view_from_world[3].z,
+        ),
+        pbr_input.world_position,
+    );
+    let cluster_index = clustering::view_fragment_cluster_index(
+        pbr_input.frag_coord.xy,
+        view_z,
+        pbr_input.is_orthographic,
+    );
+    var ranges = clustering::unpack_clusterable_object_index_ranges(cluster_index);
+    // With `found_diffuse_indirect` set, Bevy skips the diffuse sample, which
+    // the tint doesn't need.
+    let light = environment_map::environment_map_light(&input, &ranges, true);
+    let removed =
+        view.exposure * light.specular * pbr_input.specular_occlusion * (1.0 - tint);
     return vec4<f32>(max(color.rgb - removed, vec3<f32>(0.0)), color.a);
 }
