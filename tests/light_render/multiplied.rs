@@ -134,18 +134,14 @@ fn run_pane_check(
     mut check: ResMut<PaneCheck>,
     mut suns: Query<&mut DirectionalLight>,
     mut ambient: ResMut<GlobalAmbientLight>,
-    chunks: Query<&Chunk<PaneWorld>>,
+    drawn: Drawn<PaneWorld>,
     voxel_world: VoxelWorld<PaneWorld>,
-    renderer_ready: Res<RendererReady>,
     mut exit: MessageWriter<AppExit>,
 ) {
     check.frame += 1;
     let frame = check.frame;
-    let busy = !renderer_ready.0.load(Ordering::Relaxed)
-        || chunks.is_empty()
-        || chunks.iter().any(|chunk| {
-            voxel_world.chunk_state(chunk.key()) != Some(ChunkStatus::Ready)
-        })
+    let busy = !drawn
+        .all(|chunk| voxel_world.chunk_state(chunk.key()) == Some(ChunkStatus::Ready))
         || !voxel_world.light_is_settled();
     if busy {
         check.last_busy_frame = frame;

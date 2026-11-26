@@ -1404,6 +1404,24 @@ fn switch_lamps(voxel_world: &mut VoxelWorld<CaveWorld>, lit_room: bool) {
 #[derive(Resource, Clone, Default)]
 struct RendererReady(Arc<AtomicBool>);
 
+/// What a check reads to tell whether world `C` is drawn: whether the
+/// renderer is ready, and the chunks of the world.
+#[derive(bevy::ecs::system::SystemParam)]
+struct Drawn<'w, 's, C: VoxelWorldConfig> {
+    renderer_ready: Res<'w, RendererReady>,
+    chunks: Query<'w, 's, &'static Chunk<C>>,
+}
+
+impl<C: VoxelWorldConfig> Drawn<'_, '_, C> {
+    /// Returns whether the renderer is ready and the world has chunks, each of
+    /// them `ready`.
+    fn all(&self, ready: impl Fn(&Chunk<C>) -> bool) -> bool {
+        self.renderer_ready.0.load(Ordering::Relaxed)
+            && !self.chunks.is_empty()
+            && self.chunks.iter().all(ready)
+    }
+}
+
 /// Sets [`RendererReady`] once every pipeline but those Bevy specialized for
 /// a material's meshes has compiled.
 fn follow_renderer_ready(
@@ -1814,18 +1832,14 @@ fn run_checks(
         With<VoxelWorldCamera<CaveWorld>>,
     >,
     mut suns: Query<&mut DirectionalLight>,
-    chunks: Query<&Chunk<CaveWorld>>,
+    drawn: Drawn<CaveWorld>,
     mut voxel_world: VoxelWorld<CaveWorld>,
-    renderer_ready: Res<RendererReady>,
     mut exit: MessageWriter<AppExit>,
 ) {
     plan.frame += 1;
     let frame = plan.frame;
-    let unready = !renderer_ready.0.load(Ordering::Relaxed)
-        || chunks.is_empty()
-        || chunks
-            .iter()
-            .any(|chunk| chunk_status(&voxel_world, chunk) != Some(ChunkStatus::Ready));
+    let unready =
+        !drawn.all(|chunk| chunk_status(&voxel_world, chunk) == Some(ChunkStatus::Ready));
     if unready {
         plan.last_unready_frame = frame;
     }
