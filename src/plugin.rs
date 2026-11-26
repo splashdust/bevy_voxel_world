@@ -83,6 +83,9 @@ pub(crate) struct WorldMaterial<C, M: Material> {
     /// They are made the first time a chunk shows translucent faces, so a
     /// world without them holds only its opaque material.
     variants: Option<(AssetId<M>, [Handle<M>; 3])>,
+    /// Whether the world has warned that its translucent faces draw with the
+    /// opaque material, for want of `make_variant`.
+    warned_of_no_variants: bool,
     /// Inserts extra components on a chunk entity alongside its `Mesh3d` and
     /// `MeshMaterial3d`. It inserts nothing unless something sets it for this
     /// world.
@@ -96,6 +99,7 @@ impl<C, M: Material> WorldMaterial<C, M> {
             handle,
             make_variant,
             variants: None,
+            warned_of_no_variants: false,
             insert_chunk_components: |_| {},
             _world: PhantomData,
         }
@@ -104,14 +108,30 @@ impl<C, M: Material> WorldMaterial<C, M> {
     /// Returns the material the faces of `group` draw with, making the
     /// variants of the opaque material if they aren't made from it yet.
     /// Returns `None` while the opaque material is still loading.
+    ///
+    /// Without `make_variant`, translucent faces draw with the opaque
+    /// material, and the first of them logs a warning.
     pub(crate) fn of_group(
         &mut self,
         group: FaceGroup,
         materials: Option<&mut Assets<M>>,
     ) -> Option<Handle<M>> {
         let handle = self.handle.as_ref()?;
-        let (Some(at), Some(make_variant)) = (group.child_index(), &self.make_variant)
-        else {
+        let Some(at) = group.child_index() else {
+            return Some(handle.clone());
+        };
+        let Some(make_variant) = &self.make_variant else {
+            if !self.warned_of_no_variants {
+                self.warned_of_no_variants = true;
+                warn!(
+                    "The material {} of world {} has no translucent variants, so \
+                     its cutout, blended and multiplied faces draw as opaque. \
+                     Give `VoxelWorldPlugin::with_translucent_variants` a closure \
+                     that makes the material in an alpha mode.",
+                    std::any::type_name::<M>(),
+                    std::any::type_name::<C>(),
+                );
+            }
             return Some(handle.clone());
         };
         let materials = materials?;
@@ -128,6 +148,44 @@ impl<C, M: Material> WorldMaterial<C, M> {
         self.variants
             .as_ref()
             .map(|(_, variants)| variants[at].clone())
+    }
+
+    /// Makes the variants again when the opaque material they were made from
+    /// changes, so that edits to it reach translucent faces too.
+    ///
+    /// Each variant keeps its handle, so the children that draw it need no
+    /// change. In a lit world the crate also edits the opaque material as the
+    /// light textures change. The variants then get the same edit twice,
+    /// which costs one more preparation of their bind groups.
+    fn follow_opaque_material(
+        world_material: Res<Self>,
+        mut changes: MessageReader<AssetEvent<M>>,
+        mut materials: ResMut<Assets<M>>,
+    ) where
+        C: Send + Sync + 'static,
+    {
+        let (Some((made_from, variants)), Some(make_variant)) =
+            (&world_material.variants, &world_material.make_variant)
+        else {
+            changes.clear();
+            return;
+        };
+        let changed = changes
+            .read()
+            .filter(|change| change.is_modified(*made_from))
+            .count()
+            > 0;
+        if !changed {
+            return;
+        }
+        let Some(opaque) = materials.get(*made_from).cloned() else {
+            return;
+        };
+        for (variant, alpha_mode) in variants.iter().zip(VARIANT_ALPHA_MODES) {
+            if let Some(mut material) = materials.get_mut(variant) {
+                *material = make_variant(&opaque, alpha_mode);
+            }
+        }
     }
 
     /// Takes the handle of `VoxelWorldMaterialHandle<M>`, for a world whose
@@ -171,6 +229,12 @@ pub(crate) fn add_material_path<C: VoxelWorldConfig, M: Material>(
                 .chain(),
         );
     }
+    app.add_systems(
+        Update,
+        WorldMaterial::<C, M>::follow_opaque_material
+            .run_if(resource_exists::<Assets<M>>)
+            .before(assign_material),
+    );
     app.insert_resource(WorldMaterial::<C, M>::new(handle, make_variant));
     app.add_systems(Last, Internals::<C>::mirror_mesh_tags);
 }
@@ -226,6 +290,7 @@ fn add_custom_material_path<C: VoxelWorldConfig, M: Material>(
     app: &mut App,
     config: &C,
     material: &M,
+    make_variant: Option<VariantFn<M>>,
 ) {
     let handle = config.init_custom_materials().then(|| {
         let handle = app
@@ -237,7 +302,8 @@ fn add_custom_material_path<C: VoxelWorldConfig, M: Material>(
         });
         handle
     });
-    add_material_path::<C, M>(app, handle, standard_material_variant(), true);
+    let make_variant = make_variant.or_else(standard_material_variant);
+    add_material_path::<C, M>(app, handle, make_variant, true);
 }
 
 /// [`add_custom_material_path`], wrapping the material in the crate's light
@@ -247,19 +313,20 @@ fn add_custom_material_path_or_lit<C: VoxelWorldConfig, M: Material>(
     app: &mut App,
     config: &C,
     material: &M,
+    make_variant: Option<VariantFn<M>>,
 ) where
     <crate::light::material::VoxelWorldMaterial<M> as AsBindGroup>::Data:
         PartialEq + Eq + std::hash::Hash + Clone,
 {
     let Some(light) = config.light_propagation().filter(|light| light.shown) else {
-        add_custom_material_path(app, config, material);
+        add_custom_material_path(app, config, material, make_variant);
         return;
     };
     let base = config.init_custom_materials().then(|| material.clone());
     let handle = crate::light::material::add_lit_material_path::<C, M>(
         app,
         base,
-        standard_material_variant(),
+        make_variant.or_else(standard_material_variant),
         config,
         &light,
     );
@@ -279,6 +346,7 @@ where
     use_custom_material: bool,
     config: C,
     material: M,
+    translucent_variants: Option<VariantFn<M>>,
 }
 
 impl<C> VoxelWorldPlugin<C, StandardMaterial>
@@ -291,6 +359,7 @@ where
             spawn_meshes: true,
             use_custom_material: false,
             material: StandardMaterial::default(),
+            translucent_variants: None,
         }
     }
 
@@ -300,6 +369,7 @@ where
             use_custom_material: false,
             config: C::default(),
             material: StandardMaterial::default(),
+            translucent_variants: None,
         }
     }
 
@@ -333,7 +403,66 @@ where
             use_custom_material: true,
             config: self.config,
             material,
+            translucent_variants: None,
         }
+    }
+
+    /// Gives the crate a closure that makes the custom material of the world
+    /// in an alpha mode, so that translucent faces draw with your shader.
+    ///
+    /// The faces of cutout, blended and multiplied materials draw from meshes
+    /// of their own, and each kind needs a material in its own alpha mode. The
+    /// closure gets the material of [`with_material`](Self::with_material)
+    /// and one of these modes:
+    ///
+    /// - `AlphaMode::Mask(0.5)` for cutout faces;
+    /// - `AlphaMode::Blend` for blended faces;
+    /// - `AlphaMode::Multiply` for multiplied faces.
+    ///
+    /// The closure returns the material those faces draw with, usually a copy
+    /// of your material whose `Material::alpha_mode` returns the mode. The
+    /// crate calls it the first time a chunk shows translucent faces. It calls
+    /// it again each time the material of the world changes, so the variants
+    /// follow your edits, for a material added by hand through
+    /// [`VoxelWorldMaterialHandle`] too.
+    ///
+    /// A world whose material is `StandardMaterial` needs no closure, since
+    /// the crate copies the material and sets its `alpha_mode`. Any other
+    /// material without a closure draws translucent faces as opaque faces,
+    /// and the world logs a warning once. A world with the default material
+    /// ignores the closure. The `rendering` module says what the crate
+    /// shaders do in each alpha mode, which your shader can follow.
+    ///
+    /// ```
+    /// # use bevy::prelude::*;
+    /// # use bevy::render::render_resource::AsBindGroup;
+    /// # use bevy_voxel_world::prelude::*;
+    /// #[derive(Asset, AsBindGroup, TypePath, Clone)]
+    /// struct MyMaterial {
+    ///     alpha_mode: AlphaMode,
+    /// }
+    ///
+    /// impl Material for MyMaterial {
+    ///     fn alpha_mode(&self) -> AlphaMode {
+    ///         self.alpha_mode
+    ///     }
+    /// }
+    ///
+    /// let plugin = VoxelWorldPlugin::default()
+    ///     .with_material(MyMaterial {
+    ///         alpha_mode: AlphaMode::Opaque,
+    ///     })
+    ///     .with_translucent_variants(|material, alpha_mode| MyMaterial {
+    ///         alpha_mode,
+    ///         ..material.clone()
+    ///     });
+    /// ```
+    pub fn with_translucent_variants(
+        mut self,
+        make_variant: impl Fn(&M, AlphaMode) -> M + Send + Sync + 'static,
+    ) -> Self {
+        self.translucent_variants = Some(Arc::new(make_variant));
+        self
     }
 }
 
@@ -344,6 +473,7 @@ impl Default for VoxelWorldPlugin<DefaultWorld, StandardMaterial> {
             use_custom_material: false,
             config: DefaultWorld,
             material: StandardMaterial::default(),
+            translucent_variants: None,
         }
     }
 }
@@ -382,7 +512,11 @@ where
 {
     /// Builds the world, setting up a custom material with
     /// `add_custom_material_path` if it has one.
-    fn build_world(&self, app: &mut App, add_custom_material_path: fn(&mut App, &C, &M)) {
+    fn build_world(
+        &self,
+        app: &mut App,
+        add_custom_material_path: fn(&mut App, &C, &M, Option<VariantFn<M>>),
+    ) {
         app.init_resource::<C>()
             .insert_resource(ConfigCopy(Arc::new(self.config.clone())))
             .insert_resource(WorldMaterials::new(&self.config))
@@ -517,7 +651,12 @@ where
             add_shaders(&mut app.world_mut().resource_mut::<Assets<Shader>>());
 
             if self.use_custom_material {
-                add_custom_material_path(app, &self.config, &self.material);
+                add_custom_material_path(
+                    app,
+                    &self.config,
+                    &self.material,
+                    self.translucent_variants.clone(),
+                );
             } else {
                 add_default_material_path(app, &self.config);
             }

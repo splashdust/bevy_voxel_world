@@ -12,8 +12,9 @@
 //
 // The fragment shader is Bevy's forward PBR, with the light
 // `sample_face_light` reads applied by `apply_voxel_light` before Bevy's
-// lighting and `remove_unshadowed_sun` after it. Vertex colours tint the base
-// colour as in Bevy's own shader. They belong to the mesher, so they
+// lighting and `remove_unshadowed_sun` after it. Under `BLEND_MULTIPLY` it
+// returns the unlit base colour times alpha instead. Vertex colours tint the
+// base colour as in Bevy's own shader. They belong to the mesher, so they
 // are not read as ambient occlusion, and the look's AO setting doesn't apply.
 //
 // Chunk meshes are never skinned or morphed, so neither is handled here.
@@ -115,6 +116,17 @@ fn fragment(
         pbr_input.material.alpha_cutoff,
         pbr_input.material.base_color
     );
+
+    // A multiplied face is unlit, and multiplies what is behind it by
+    // `1 - alpha + alpha * colour`. The blend state of Multiply computes that
+    // from the colour times alpha. Lit or tonemapped, the colour would darken
+    // the panes nearly to black.
+@if(BLEND_MULTIPLY) {
+    let color = pbr_input.material.base_color;
+    var multiplied: FragmentOutput;
+    multiplied.color = vec4<f32>(color.rgb * color.a, color.a);
+    return multiplied;
+}
 
     @if(SUB_GRIDS)
     let grid_position = in.world_grid_position;

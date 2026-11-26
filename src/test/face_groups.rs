@@ -4,12 +4,15 @@
 //! `light_propagation`.
 
 use std::collections::HashSet;
+use std::sync::{Arc, Mutex};
 
 use bevy::ecs::system::RunSystemOnce;
 use bevy::prelude::*;
+use bevy::render::render_resource::AsBindGroup;
 
 use super::{chunk_keys, chunk_status, meshing_app, update_until, DefaultVoxelMaterial};
 use crate::prelude::*;
+use crate::rendering::VoxelWorldMaterialHandle;
 
 const STONE: u8 = 1;
 const LEAVES: u8 = 2;
@@ -78,6 +81,9 @@ struct FaceWorld {
     voxels: fn(IVec3) -> WorldVoxel,
     declared: bool,
     camera: Vec3,
+    /// Whether the plugin adds a custom material itself, rather than waiting
+    /// for one added by hand.
+    init_custom_materials: bool,
     #[cfg(feature = "light_propagation")]
     light: Option<LightPropagation>,
 }
@@ -94,6 +100,7 @@ impl FaceWorld {
             voxels,
             declared: true,
             camera: Vec3::splat(10.0),
+            init_custom_materials: true,
             #[cfg(feature = "light_propagation")]
             light: None,
         }
@@ -127,6 +134,10 @@ impl VoxelWorldConfig for FaceWorld {
             (TINT, Translucency::multiplied()),
             (WATER, Translucency::blended()),
         ]
+    }
+
+    fn init_custom_materials(&self) -> bool {
+        self.init_custom_materials
     }
 
     #[cfg(feature = "light_propagation")]
@@ -381,6 +392,261 @@ fn a_standard_material_world_gets_its_variants_with_no_closure() {
     assert_eq!(sorted(modes), the_three_groups());
 }
 
+/// A custom material of a world, with a tint the tests can tell apart and the
+/// alpha mode it draws with.
+#[derive(Asset, AsBindGroup, TypePath, Debug, Clone)]
+struct PaneMaterial {
+    #[uniform(0)]
+    tint: LinearRgba,
+    alpha_mode: AlphaMode,
+}
+
+impl PaneMaterial {
+    fn opaque(tint: LinearRgba) -> Self {
+        Self {
+            tint,
+            alpha_mode: AlphaMode::Opaque,
+        }
+    }
+}
+
+impl Material for PaneMaterial {
+    fn alpha_mode(&self) -> AlphaMode {
+        self.alpha_mode
+    }
+
+    fn enable_prepass() -> bool {
+        false
+    }
+}
+
+/// A custom material that no other test gives a world, so that the warnings
+/// about it come from one test.
+#[derive(Asset, AsBindGroup, TypePath, Debug, Clone)]
+struct UnvariedMaterial {
+    #[uniform(0)]
+    tint: LinearRgba,
+}
+
+impl Material for UnvariedMaterial {
+    fn enable_prepass() -> bool {
+        false
+    }
+}
+
+/// A distinct tint for each alpha mode of a face group.
+fn tint_of(alpha_mode: AlphaMode) -> LinearRgba {
+    match alpha_mode {
+        AlphaMode::Mask(_) => LinearRgba::RED,
+        AlphaMode::Blend => LinearRgba::GREEN,
+        AlphaMode::Multiply => LinearRgba::BLUE,
+        _ => LinearRgba::WHITE,
+    }
+}
+
+/// Makes a variant that keeps the tint of the opaque material.
+fn same_tint(material: &PaneMaterial, alpha_mode: AlphaMode) -> PaneMaterial {
+    PaneMaterial {
+        tint: material.tint,
+        alpha_mode,
+    }
+}
+
+/// The material of each child of `chunk`.
+fn child_materials<M: Material + Clone>(app: &mut App, chunk: Entity) -> Vec<M> {
+    let children = group_children(app, chunk);
+    let materials = app.world().resource::<Assets<M>>();
+    children
+        .into_iter()
+        .map(|child| {
+            let handle = &app.world().get::<MeshMaterial3d<M>>(child).unwrap().0;
+            materials.get(handle).unwrap().clone()
+        })
+        .collect()
+}
+
+/// The tint of the opaque material and of each child of `chunk`, settling
+/// for a few frames first so that a change of the material lands.
+fn tints_after_a_change(app: &mut App, chunk: Entity) -> (LinearRgba, Vec<LinearRgba>) {
+    for _ in 0..3 {
+        app.update();
+    }
+    let handle = app
+        .world()
+        .get::<MeshMaterial3d<PaneMaterial>>(chunk)
+        .unwrap()
+        .0
+        .clone();
+    let opaque = app
+        .world()
+        .resource::<Assets<PaneMaterial>>()
+        .get(&handle)
+        .unwrap()
+        .tint;
+    let children = child_materials::<PaneMaterial>(app, chunk)
+        .into_iter()
+        .map(|material| material.tint)
+        .collect();
+    (opaque, children)
+}
+
+#[test]
+fn the_closure_gets_the_alpha_mode_of_each_group_and_each_child_carries_what_it_returned()
+{
+    let called = Arc::new(Mutex::new(Vec::new()));
+    let calls = called.clone();
+    let mut app = meshing_app();
+    app.init_asset::<PaneMaterial>()
+        .add_plugins(
+            VoxelWorldPlugin::with_config(FaceWorld::default())
+                .with_material(PaneMaterial::opaque(LinearRgba::WHITE))
+                .with_translucent_variants(move |_, alpha_mode| {
+                    calls.lock().unwrap().push(alpha_mode);
+                    PaneMaterial {
+                        tint: tint_of(alpha_mode),
+                        alpha_mode,
+                    }
+                }),
+        )
+        .add_systems(Startup, spawn_camera);
+    settle(&mut app);
+
+    assert_eq!(sorted(called.lock().unwrap().clone()), the_three_groups());
+    let chunk = chunk_entity(&mut app, IVec3::NEG_Y);
+    let children = child_materials::<PaneMaterial>(&mut app, chunk);
+    assert_eq!(
+        sorted(children.iter().map(|child| child.alpha_mode).collect()),
+        the_three_groups()
+    );
+    for child in children {
+        assert_eq!(child.tint, tint_of(child.alpha_mode));
+    }
+}
+
+#[test]
+fn a_custom_material_without_a_closure_draws_with_its_opaque_material_and_warns_once() {
+    super::warnings::warnings();
+    let mut app = meshing_app();
+    app.init_asset::<UnvariedMaterial>()
+        .add_plugins(
+            VoxelWorldPlugin::with_config(FaceWorld::default()).with_material(
+                UnvariedMaterial {
+                    tint: LinearRgba::RED,
+                },
+            ),
+        )
+        .add_systems(Startup, spawn_camera);
+    settle(&mut app);
+    // Glass floating in the chunk beside the camera, which then shows
+    // translucent faces of its own.
+    set_voxel(&mut app, IVec3::new(40, 5, 5), WorldVoxel::Solid(GLASS));
+    let beside = chunk_entity(&mut app, IVec3::X);
+    update_until(&mut app, "the glass to show", |app| {
+        group_children(app, beside).len() == 1
+    });
+    for _ in 0..3 {
+        app.update();
+    }
+
+    let chunk = chunk_entity(&mut app, IVec3::NEG_Y);
+    let opaque = &app
+        .world()
+        .get::<MeshMaterial3d<UnvariedMaterial>>(chunk)
+        .unwrap()
+        .0
+        .clone();
+    let children = group_children(&mut app, chunk);
+    assert_eq!(children.len(), 3);
+    for child in children {
+        let material = &app.world().get::<MeshMaterial3d<UnvariedMaterial>>(child);
+        assert_eq!(material.map(|material| &material.0), Some(opaque));
+    }
+    assert_eq!(app.world().resource::<Assets<UnvariedMaterial>>().len(), 1);
+    assert_eq!(
+        super::warnings::warned("UnvariedMaterial"),
+        1,
+        "the world warns once"
+    );
+}
+
+#[test]
+fn the_variants_follow_the_opaque_material_when_its_asset_changes() {
+    let mut app = meshing_app();
+    app.init_asset::<PaneMaterial>()
+        .add_plugins(
+            VoxelWorldPlugin::with_config(FaceWorld::default())
+                .with_material(PaneMaterial::opaque(LinearRgba::RED))
+                .with_translucent_variants(same_tint),
+        )
+        .add_systems(Startup, spawn_camera);
+    settle(&mut app);
+    let chunk = chunk_entity(&mut app, IVec3::NEG_Y);
+    assert_eq!(
+        tints_after_a_change(&mut app, chunk),
+        (LinearRgba::RED, vec![LinearRgba::RED; 3])
+    );
+
+    let handle = app
+        .world()
+        .resource::<VoxelWorldMaterialHandle<PaneMaterial>>()
+        .handle
+        .clone();
+    app.world_mut()
+        .resource_mut::<Assets<PaneMaterial>>()
+        .get_mut(&handle)
+        .unwrap()
+        .tint = LinearRgba::GREEN;
+
+    assert_eq!(
+        tints_after_a_change(&mut app, chunk),
+        (LinearRgba::GREEN, vec![LinearRgba::GREEN; 3])
+    );
+    let modes = child_materials::<PaneMaterial>(&mut app, chunk)
+        .into_iter()
+        .map(|child| child.alpha_mode)
+        .collect();
+    assert_eq!(sorted(modes), the_three_groups());
+}
+
+#[test]
+fn the_variants_follow_a_material_added_by_hand_when_its_asset_changes() {
+    let mut app = meshing_app();
+    app.init_asset::<PaneMaterial>()
+        .add_plugins(
+            VoxelWorldPlugin::with_config(FaceWorld {
+                init_custom_materials: false,
+                ..default()
+            })
+            .with_material(PaneMaterial::opaque(LinearRgba::WHITE))
+            .with_translucent_variants(same_tint),
+        )
+        .add_systems(Startup, spawn_camera);
+    let handle = app
+        .world_mut()
+        .resource_mut::<Assets<PaneMaterial>>()
+        .add(PaneMaterial::opaque(LinearRgba::RED));
+    app.insert_resource(VoxelWorldMaterialHandle {
+        handle: handle.clone(),
+    });
+    settle(&mut app);
+    let chunk = chunk_entity(&mut app, IVec3::NEG_Y);
+    assert_eq!(
+        tints_after_a_change(&mut app, chunk),
+        (LinearRgba::RED, vec![LinearRgba::RED; 3])
+    );
+
+    app.world_mut()
+        .resource_mut::<Assets<PaneMaterial>>()
+        .get_mut(&handle)
+        .unwrap()
+        .tint = LinearRgba::BLUE;
+
+    assert_eq!(
+        tints_after_a_change(&mut app, chunk),
+        (LinearRgba::BLUE, vec![LinearRgba::BLUE; 3])
+    );
+}
+
 #[cfg(feature = "light_propagation")]
 mod lit {
     use bevy::mesh::MeshTag;
@@ -434,6 +700,45 @@ mod lit {
             |material| material.base.base.alpha_mode,
         );
         assert_eq!(sorted(modes), the_three_groups());
+    }
+
+    #[test]
+    fn the_variants_of_a_lit_custom_material_follow_the_wrapped_material() {
+        let mut app = meshing_app();
+        app.init_asset::<PaneMaterial>()
+            .add_plugins(
+                VoxelWorldPlugin::with_config(lit_world())
+                    .with_material(PaneMaterial::opaque(LinearRgba::RED))
+                    .with_translucent_variants(same_tint),
+            )
+            .add_systems(Startup, spawn_camera);
+        settle(&mut app);
+        let chunk = chunk_entity(&mut app, IVec3::NEG_Y);
+        let tints = |app: &mut App| {
+            for _ in 0..3 {
+                app.update();
+            }
+            child_materials::<VoxelWorldMaterial<PaneMaterial>>(app, chunk)
+                .into_iter()
+                .map(|material| material.base.tint)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(tints(&mut app), vec![LinearRgba::RED; 3]);
+
+        // Edits go through the handle of the wrapped material.
+        let handle = app
+            .world()
+            .resource::<VoxelWorldMaterialHandle<VoxelWorldMaterial<PaneMaterial>>>()
+            .handle
+            .clone();
+        app.world_mut()
+            .resource_mut::<Assets<VoxelWorldMaterial<PaneMaterial>>>()
+            .get_mut(&handle)
+            .unwrap()
+            .base
+            .tint = LinearRgba::GREEN;
+
+        assert_eq!(tints(&mut app), vec![LinearRgba::GREEN; 3]);
     }
 
     #[test]

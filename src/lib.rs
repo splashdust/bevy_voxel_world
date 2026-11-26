@@ -166,6 +166,37 @@ pub mod rendering {
     //! evenly spaced, so a texture whose mip level is chosen from
     //! `local_position` can flicker along triangle edges under MSAA.
     //!
+    //! # Translucent faces
+    //!
+    //! The faces of cutout, blended and multiplied materials draw from child
+    //! entities of the chunk, each with a copy of the material of the world
+    //! in its own alpha mode. A custom material gets those copies from the
+    //! closure of
+    //! [`with_translucent_variants`](crate::prelude::VoxelWorldPlugin::with_translucent_variants),
+    //! which gets one of these alpha modes:
+    //!
+    //! - `AlphaMode::Mask(0.5)` for cutout faces;
+    //! - `AlphaMode::Blend` for blended faces;
+    //! - `AlphaMode::Multiply` for multiplied faces.
+    //!
+    //! The fragment shaders of the crate handle each mode as follows, and a
+    //! shader of your own can do the same:
+    //!
+    //! - Cutout faces call `alpha_discard` of Bevy, which drops the pixels
+    //!   with alpha under the cutoff. Bevy compiles the discard only into
+    //!   pipelines of the `Mask` mode, so opaque faces don't pay for it.
+    //! - Under the `BLEND_MULTIPLY` shader def, the shaders return the base
+    //!   colour times alpha, `vec4(base.rgb * base.a, base.a)`, unlit and not
+    //!   tonemapped. The blend state of Multiply then multiplies what is
+    //!   behind the face by `1 - alpha + alpha * base`. For example, a red
+    //!   pane `(1.0, 0.2, 0.2)` at alpha 1 keeps the red of a white wall
+    //!   behind it, and leaves a fifth of its green and blue. The ambient
+    //!   occlusion of the crate mesher stays in the base colour, so a
+    //!   multiplied material that takes ambient occlusion darkens at its
+    //!   rims. The Multiply mode of Bevy multiplies by the lit colour, which
+    //!   darkens panes in shade nearly to black. A custom material with a
+    //!   fragment shader of its own handles Multiply in that shader.
+    //!
     //! # Custom vertex shaders
     //!
     //! A custom material can keep the crate's vertex shader and

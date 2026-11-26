@@ -454,8 +454,10 @@ pub struct TranslucentLook {
     ///
     /// Alpha to coverage needs MSAA on the camera. With every camera at
     /// `Msaa::Off`, cutout faces draw as with the cutoff, and the world logs a
-    /// warning once. A change makes new material instances for cutout faces,
-    /// with no remesh.
+    /// warning once. A custom material gets `AlphaMode::AlphaToCoverage` from
+    /// its [`with_translucent_variants`](crate::prelude::VoxelWorldPlugin::with_translucent_variants)
+    /// closure. A change makes new material instances for cutout faces, with
+    /// no remesh.
     pub alpha_to_coverage: bool,
 
     /// The order in which blended faces draw, so that a pane behind another

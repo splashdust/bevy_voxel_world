@@ -104,6 +104,20 @@ fn fragment(
         pbr_input.material.base_color
     );
 
+    // A multiplied face is unlit, and multiplies what is behind it by
+    // `1 - alpha + alpha * colour`. The blend state of Multiply computes that
+    // from the colour times alpha. Lit or tonemapped, the colour would darken
+    // the panes nearly to black. Ambient occlusion stays in the colour, so a
+    // material that takes it darkens at its rims.
+@if(BLEND_MULTIPLY && !PREPASS_PIPELINE) {
+    var multiplied: FragmentOutput;
+    var color = pbr_input.material.base_color;
+    @if(VOXEL_LIGHT)
+    color = color * in.color;
+    multiplied.color = vec4<f32>(color.rgb * color.a, color.a);
+    return multiplied;
+}
+
 @if(PREPASS_PIPELINE)
     let out = deferred_output(in, pbr_input);
 @if(VOXEL_LIGHT && !PREPASS_PIPELINE && SUB_GRIDS)
