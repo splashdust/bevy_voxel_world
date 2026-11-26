@@ -208,6 +208,7 @@ impl<C: VoxelWorldConfig> LightSettings<C> {
                         world.chunk_fill_hint(ChunkKey::new(position, 0)),
                         record.get(position, *count),
                         edits,
+                        &self.task.filters,
                     )
                 })
                 .collect();
@@ -248,7 +249,7 @@ impl<C: VoxelWorldConfig> LightSettings<C> {
             position,
             world,
             edits,
-            &self.task.emission,
+            &self.task,
             self.sky_rule,
             record.as_deref_mut(),
         );
@@ -582,7 +583,7 @@ pub(crate) fn build<C: VoxelWorldConfig>(app: &mut App, world: &C) {
     }
     let sky_rule = SkyRule::of(&config.sky);
     if let Some(rule) = sky_rule {
-        let mut probes = SkyProbes::<C>::new(rule);
+        let mut probes = SkyProbes::<C>::new(rule, task.filters.clone());
         probes.reads_cells = field.is_some();
         app.insert_resource(probes);
     }
@@ -929,7 +930,7 @@ pub(crate) fn follow_config<C: VoxelWorldConfig>(
             }
             (Some(rule), None) => {
                 record.clear();
-                let mut probes = SkyProbes::<C>::new(rule);
+                let mut probes = SkyProbes::<C>::new(rule, settings.task.filters.clone());
                 sky_changed_at.extend(probe::answer_loaded_again(
                     &mut probes,
                     &settings.view,

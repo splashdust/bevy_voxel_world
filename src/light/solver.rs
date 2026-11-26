@@ -400,9 +400,11 @@ pub(crate) type DirectCells = [Option<Box<Plane>>; 27];
 
 /// Where a solve finds the voxels of its box that have direct sky.
 pub(crate) enum DirectSky {
-    /// In each chunk's column answer: in each column the answer lets sky
-    /// light into, the open voxels from the chunk's top down to the first
-    /// solid voxel. Sky light only enters going down the grid's -Y.
+    /// In the column answer of each chunk: in each column the answer lets
+    /// sky light into, the voxels from the top of the chunk down to the first
+    /// opaque voxel. Light filters on the way delay it by the rounds their
+    /// summed drops make. Sky light only enters going down the -Y of the
+    /// grid.
     Columns,
     /// In these cells, worked out before the solve, which can give a voxel
     /// direct sky from any side. Every cell set must be open. A column answer
@@ -538,7 +540,8 @@ impl<I: Copy + PartialEq> LightTask<I> {
         let (columns, found) = match self.walk {
             Some(walk) => {
                 let started = Instant::now();
-                let (columns, found) = walk.answer(chunk, &settings.counters.walks);
+                let (columns, found) =
+                    walk.answer(chunk, &settings.filters, &settings.counters.walks);
                 settings
                     .counters
                     .column_nanos
@@ -1170,12 +1173,35 @@ pub(crate) fn solve_sky(
     if !centre.opaque().has_open_voxel() {
         return unlit;
     }
+    // Direct sky that light filters delay joins the light at the end of the
+    // round of its delay, a box of cells for each number of rounds.
+    let mut later: Vec<(u32, Box<DirectCells>)> = Vec::new();
     let mut direct: DirectCells = match direct {
-        DirectSky::Columns => std::array::from_fn(|index| {
-            neighbours[index]
-                .as_ref()
-                .and_then(|inputs| inputs.direct_sky())
-        }),
+        DirectSky::Columns => {
+            let reach = scale.reach();
+            let mut direct: DirectCells = std::array::from_fn(|_| None);
+            for (index, inputs) in neighbours.iter().enumerate() {
+                let Some(inputs) = inputs else {
+                    continue;
+                };
+                for (rounds, plane) in inputs.direct_sky_by_rounds(reach) {
+                    if rounds == 0 {
+                        direct[index] = Some(plane);
+                        continue;
+                    }
+                    let at = match later.iter().position(|(held, _)| *held == rounds) {
+                        Some(at) => at,
+                        None => {
+                            later.push((rounds, Box::new(std::array::from_fn(|_| None))));
+                            later.len() - 1
+                        }
+                    };
+                    later[at].1[index] = Some(plane);
+                }
+            }
+            later.sort_by_key(|(rounds, _)| *rounds);
+            direct
+        }
         DirectSky::Cells(cells) => *cells,
     };
     if let Some(seeding) = fill {
@@ -1192,7 +1218,7 @@ pub(crate) fn solve_sky(
         }
     }
     let seeds = fill.and_then(|seeding| Some((seeding.seeds.as_ref()?, seeding.took)));
-    if direct.iter().all(Option::is_none) && seeds.is_none() {
+    if direct.iter().all(Option::is_none) && later.is_empty() && seeds.is_none() {
         return unlit;
     }
     let (mut planes, faces) = spread(
@@ -1201,7 +1227,7 @@ pub(crate) fn solve_sky(
         scale,
         shape,
         &[],
-        Some(&direct),
+        Some((&direct, &later)),
         seeds.map(|(seeds, took)| (seeds, took, counters)),
     );
     if let Some(own) = own {
@@ -1251,18 +1277,26 @@ fn chunk_levels(planes: Box<[Plane]>, opaque: &Occupancy) -> ChunkLevels {
 /// count the time seeding took.
 type Filling<'a> = (&'a FillSeeds, Duration, &'a LightCounters);
 
+/// Voxels a solve starts lit: those lit from the start, a plane per chunk of
+/// the neighbourhood, and boxes of planes of voxels lit at the end of a
+/// round, by that round.
+type Lit<'a> = (&'a DirectCells, &'a [(u32, Box<DirectCells>)]);
+
 /// Spreads light through the box around the chunk at the centre of
-/// `neighbours`, from `seeds`, from the voxels set in `lit`, a plane per
-/// chunk of the neighbourhood, and from sky fill's seeds in `fill`. The
-/// positions of `neighbours` that hold nothing read as `missing` says.
-/// Returns the chunk's levels and face hashes.
+/// `neighbours`, from `seeds`, from the voxels set in `lit`, and from sky
+/// fill's seeds in `fill`. The positions of `neighbours` that hold nothing
+/// read as `missing` says. Returns the chunk's levels and face hashes.
+///
+/// A voxel `lit` sets at the end of a round joins the light then, as sky
+/// fill's seeds do, even where it holds a light filter. It holds the level
+/// of that round.
 fn spread(
     neighbours: &Neighbourhood,
     missing: Missing,
     scale: &LevelScale,
     shape: LightShape,
     seeds: &[Seed],
-    lit: Option<&DirectCells>,
+    lit: Option<Lit<'_>>,
     fill: Option<Filling<'_>>,
 ) -> (Box<[Plane]>, [u64; 6]) {
     let around = (neighbours, missing);
@@ -1279,12 +1313,16 @@ fn spread_in<R: Row>(
     scale: &LevelScale,
     shape: LightShape,
     seeds: &[Seed],
-    lit: Option<&DirectCells>,
+    lit: Option<Lit<'_>>,
     fill: Option<Filling<'_>>,
 ) -> (Box<[Plane]>, [u64; 6]) {
     cached.with_borrow_mut(|light_box| {
         let light_box = open_box(light_box, (neighbours, missing), scale);
         let reach = light_box.reach();
+        let (lit, later) = match lit {
+            Some((lit, later)) => (Some(lit), later),
+            None => (None, &[][..]),
+        };
         if let Some(lit) = lit {
             fill_rows(light_box.lit_rows_mut(), reach, |index, x, y| {
                 Some(lit[index].as_ref()?[x + y * CHUNK])
@@ -1299,7 +1337,7 @@ fn spread_in<R: Row>(
                 *open &= !*filter;
             }
         }
-        let fill_rows = match fill {
+        let mut joining = match fill {
             Some((seeds, finding, counters)) => {
                 let started = Instant::now();
                 let rows = seeds.rows(light_box.open_rows_mut(), reach);
@@ -1312,6 +1350,17 @@ fn spread_in<R: Row>(
             }
             None => Vec::new(),
         };
+        if !later.is_empty() {
+            let side = CHUNK + 2 * reach;
+            for (rounds, cells) in later {
+                let mut rows = vec![R::ZERO; side * side];
+                fill_rows(&mut rows, reach, |index, x, y| {
+                    Some(cells[index].as_ref()?[x + y * CHUNK])
+                });
+                joining.push((*rounds as usize, rows));
+            }
+            joining.sort_by_key(|(round, _)| *round);
+        }
         let mut waiting = Waiting::default();
         for (delay, rows) in filters {
             if delay == 0 {
@@ -1332,7 +1381,7 @@ fn spread_in<R: Row>(
             light_box.spread(
                 seeds,
                 lit.is_some(),
-                &fill_rows,
+                &joining,
                 shape,
                 scale,
                 &mut planes,
@@ -1342,7 +1391,7 @@ fn spread_in<R: Row>(
             light_box.spread_filtered(
                 seeds,
                 lit.is_some(),
-                &fill_rows,
+                &joining,
                 shape,
                 scale,
                 &mut planes,
@@ -1669,6 +1718,7 @@ mod tests {
         ColumnAnswer {
             sky: [!0; CHUNK],
             provisional: [0; CHUNK],
+            filtered: None,
         }
     }
 

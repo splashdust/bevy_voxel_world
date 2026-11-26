@@ -163,7 +163,8 @@ impl<C: VoxelWorldConfig> SkyFillWork<C> {
                 let open = Some(open_cells(inputs.solid()));
                 record.insert(
                     position,
-                    &inputs.blocks_direct_sky().columns_along_y(),
+                    &inputs.opaque().columns_along_y(),
+                    inputs.column_filters(),
                     open,
                     count,
                 );
@@ -214,7 +215,7 @@ impl<C: VoxelWorldConfig> SkyFillWork<C> {
             };
             let top = match inputs {
                 Some(_) if probes.is_some_and(|probes| probes.is_waiting(position)) => 0,
-                Some(inputs) => sky_top_cells(&inputs.columns.sky),
+                Some(inputs) => sky_top_cells(&inputs.columns.clear_for_fill()),
                 None => top_from_record(position, rule, &view, record, edits, world),
             };
             let direct = direct_cells(open, top);
@@ -305,9 +306,15 @@ impl<C: VoxelWorldConfig> SkyFillWork<C> {
             {
                 continue;
             }
-            record.insert(probe.position, &read.opaque, read.open, probe.edits);
+            record.insert(
+                probe.position,
+                &read.recorded.opaque,
+                read.recorded.filters.clone(),
+                read.open,
+                probe.edits,
+            );
             if let Some(probes) = probes.as_mut() {
-                probes.learned(probe.position, &read.opaque, &settings.view);
+                probes.learned(probe.position, &read.recorded, &settings.view);
             }
         }
         budget.set_finished_last_frame(JobKind::FillProbe, finished);
@@ -437,10 +444,12 @@ impl<C: VoxelWorldConfig> SkyFillWork<C> {
         for position in first_in_start_order(candidates, count) {
             let mut lookup = delegate(position, 0, None);
             let bucket = edits.buckets(std::iter::once(position)).pop().flatten();
+            let filters = settings.task.filters.clone();
             let task = thread_pool.spawn(async move {
                 #[cfg(feature = "trace")]
                 let _span = bevy::log::info_span!("fill_probe").entered();
-                probe_position(position, |at| lookup(at, None), bucket.as_deref(), true)
+                let lookup = |at| lookup(at, None);
+                probe_position(position, lookup, bucket.as_deref(), true, &filters)
             });
             fill.probing.insert(position);
             fill.running.push(FillProbe {
@@ -468,8 +477,10 @@ pub(crate) fn takes_fill(inputs: &LightInputs) -> bool {
 
 /// The top cells of the position `position`, which no chunk holds, whose
 /// columns are all clear through the sky rule's window, as the record and
-/// fill hints tell. A position above that neither tells about blocks every
-/// column.
+/// fill hints tell. A column holding a light filter isn't clear, and a
+/// position above that neither tells about blocks every column. A `Uniform`
+/// hint of a translucent material blocks every column, as an opaque one
+/// does.
 fn top_from_record<C: VoxelWorldConfig>(
     position: IVec3,
     rule: SkyRule,
@@ -490,7 +501,9 @@ fn top_from_record<C: VoxelWorldConfig>(
             Some(chunk) if chunk.edits == count => {
                 Some(chunk.light.inputs.solid().columns_along_y())
             }
-            _ => record.get(above, count),
+            _ => record
+                .get(above, count)
+                .map(|recorded| recorded.closed_for_fill()),
         };
         let solid = match solid {
             Some(solid) => solid,

@@ -131,8 +131,14 @@ impl LightLevels {
         }
     }
 
-    /// Whether sky light falls straight onto the voxel with no solid in the
-    /// way, which is where Bevy's sun shines by default.
+    /// Whether the voxel has direct sky at full strength: sky light falls
+    /// straight onto it at level 15. That is where Bevy's sun shines by
+    /// default.
+    ///
+    /// Sky light falling through clear glass keeps its full strength, so the
+    /// floor under a glass roof has direct sky. Under leaves or other
+    /// translucent materials that dim light, the sky light is dimmer and this
+    /// is false.
     pub fn direct_sky(&self) -> bool {
         self.sky >= 15.0
     }

@@ -10,9 +10,9 @@ use bevy::prelude::*;
 use super::edits::{set_voxels, settle};
 use super::reference::{fill_reference_through, Reference};
 use super::sky_light::{
-    around_origin, chunk_light, settled, settled_but, sky_light, spawned,
+    around_origin, chunk_light, levels, settled, settled_but, sky_light, spawned,
 };
-use super::voxel_light::{app, light_at, lit, Hold, LampWorld, LAMP, STONE};
+use super::voxel_light::{app, light_at, lit, Hints, Hold, LampWorld, LAMP, STONE};
 use crate::light::LightSettings;
 use crate::prelude::*;
 use crate::test::update_until;
@@ -25,6 +25,8 @@ const DIM_GLASS: u8 = 6;
 /// Glass coloured red that drops light by 1 level, which acts by its dim
 /// alone.
 const RED_GLASS: u8 = 7;
+/// Water that drops light by 0.2 levels for each voxel crossed.
+const WATER: u8 = 8;
 
 /// The levels by which each translucent material of these scenes drops light
 /// for each voxel crossed.
@@ -34,6 +36,7 @@ fn drop_of(material: u8) -> Option<f32> {
         GLASS => Some(0.0),
         DIM_GLASS => Some(2.0),
         RED_GLASS => Some(1.0),
+        WATER => Some(0.2),
         _ => None,
     }
 }
@@ -56,6 +59,10 @@ fn translucent() -> Vec<(u8, Translucency)> {
             Translucency::blended().with_light_filter(
                 LightFilter::dim(1.0).with_color(Color::linear_rgb(1.0, 0.3, 0.3)),
             ),
+        ),
+        (
+            WATER,
+            Translucency::blended().with_light_filter(LightFilter::dim(0.2)),
         ),
     ]
 }
@@ -619,5 +626,241 @@ fn placing_glass_and_taking_it_out_again_settles_on_the_reference() {
             precision,
             "after the undo",
         );
+    }
+}
+
+/// A room of stone walls on stone ground, from x and z = 0 to 24 and up to
+/// y = 16, under a roof of clear glass.
+fn glass_roof(p: IVec3) -> WorldVoxel {
+    let room = (0..24).contains(&p.x) && p.y < 17 && (0..24).contains(&p.z);
+    let inside =
+        (1..23).contains(&p.x) && (4..16).contains(&p.y) && (1..23).contains(&p.z);
+    if p.y < 4 {
+        WorldVoxel::Solid(STONE)
+    } else if inside {
+        WorldVoxel::Air
+    } else if room && p.y == 16 {
+        WorldVoxel::Solid(GLASS)
+    } else if room {
+        WorldVoxel::Solid(STONE)
+    } else {
+        WorldVoxel::Air
+    }
+}
+
+/// Stone ground below y = 4 under a canopy of leaves four voxels thick
+/// from y = `low`, over x and z from -8 to 48, on a stone trunk.
+fn canopy_at(p: IVec3, low: i32) -> WorldVoxel {
+    let over = (-8..48).contains(&p.x) && (-8..48).contains(&p.z);
+    let trunk = p.x == 4 && p.z == 4 && (4..low).contains(&p.y);
+    if p.y < 4 || trunk {
+        WorldVoxel::Solid(STONE)
+    } else if over && (low..low + 4).contains(&p.y) {
+        WorldVoxel::Solid(LEAVES)
+    } else {
+        WorldVoxel::Air
+    }
+}
+
+/// [`canopy_at`] with its leaves from y = 20, in the chunk of the ground.
+fn low_canopy(p: IVec3) -> WorldVoxel {
+    canopy_at(p, 20)
+}
+
+/// [`canopy_at`] with its leaves from y = 62, across the top of the chunks
+/// above the ground.
+fn tall_canopy(p: IVec3) -> WorldVoxel {
+    canopy_at(p, 62)
+}
+
+/// [`low_canopy`] without its leaves.
+fn bare_trunk(p: IVec3) -> WorldVoxel {
+    match low_canopy(p) {
+        WorldVoxel::Solid(LEAVES) => WorldVoxel::Air,
+        voxel => voxel,
+    }
+}
+
+/// A lake 50 voxels deep, from y = 4 to 54 over x and z from -40 to 104, on
+/// stone ground.
+fn deep_lake(p: IVec3) -> WorldVoxel {
+    let lake = (-40..104).contains(&p.x) && (-40..104).contains(&p.z);
+    if p.y < 4 {
+        WorldVoxel::Solid(STONE)
+    } else if lake && p.y < 54 {
+        WorldVoxel::Solid(WATER)
+    } else {
+        WorldVoxel::Air
+    }
+}
+
+/// Stone ground below y = 4, under a layer of water filling the chunk
+/// positions at y = 3, from y = 96 to 128.
+fn water_layer(p: IVec3) -> WorldVoxel {
+    if p.y < 4 {
+        WorldVoxel::Solid(STONE)
+    } else if (96..128).contains(&p.y) {
+        WorldVoxel::Solid(WATER)
+    } else {
+        WorldVoxel::Air
+    }
+}
+
+/// Settles `scene` lit by sky light at `reach`, with the translucent
+/// materials of [`translucent`] declared.
+fn settled_sky(scene: SceneFn, reach: u8) -> App {
+    settled(LampWorld {
+        scene: Arc::new(scene),
+        light: Some(light_of(Kind::Sky, reach, LightPrecision::Steps16)),
+        translucent: translucent(),
+        ..default()
+    })
+}
+
+#[test]
+fn a_glass_roof_lights_the_floor_under_it_at_full_strength() {
+    settles_in_every_case(
+        "glass roof",
+        glass_roof,
+        Kind::Sky,
+        &[IVec3::ZERO, IVec3::Y],
+    );
+    for reach in [14, 30] {
+        let mut app = settled_sky(glass_roof, reach);
+        let floor = levels(&mut app, IVec3::new(12, 4, 12));
+        assert_eq!(floor.sky, 15.0, "at reach {reach}");
+        assert!(floor.direct_sky(), "at reach {reach}");
+    }
+}
+
+#[test]
+fn under_four_leaves_the_floor_takes_the_summed_drop_rounded_once_however_tall_the_trees()
+{
+    settles_in_every_case("tall canopy", tall_canopy, Kind::Sky, &[IVec3::Y]);
+    for scene in [low_canopy as SceneFn, tall_canopy] {
+        for reach in [14, 30] {
+            let mut app = settled_sky(scene, reach);
+            // Four levels dropped once: 4 rounds at reach 14, and 8 rounds
+            // at reach 30, each leaving level 11.
+            let floor = levels(&mut app, IVec3::new(24, 4, 24));
+            assert_eq!(floor.sky, 11.0, "at reach {reach}");
+            assert!(!floor.direct_sky(), "at reach {reach}");
+        }
+    }
+}
+
+#[test]
+fn under_50_voxels_of_water_direct_sky_drops_10_levels() {
+    settles_in_every_case("deep lake", deep_lake, Kind::Sky, &[IVec3::ZERO, IVec3::Y]);
+    for reach in [14, 30] {
+        let mut app = settled_sky(deep_lake, reach);
+        // Each voxel drops 0.2 levels, which alone would round to no round
+        // at all. Summed over 50 voxels, the column drops 10 levels.
+        let bed = levels(&mut app, IVec3::new(32, 4, 32));
+        assert_eq!(bed.sky, 5.0, "at reach {reach}");
+        // Two voxels down, 0.4 levels rounds to nothing at reach 14.
+        let near_top = levels(&mut app, IVec3::new(32, 52, 32));
+        assert_eq!(near_top.sky, if reach == 14 { 15.0 } else { 14.0 });
+    }
+}
+
+#[test]
+fn direct_sky_is_false_under_a_dimmed_column_and_true_under_clear_glass() {
+    let mut leaves = settled_sky(low_canopy, 14);
+    assert!(!levels(&mut leaves, IVec3::new(24, 4, 24)).direct_sky());
+    assert!(levels(&mut leaves, IVec3::new(60, 4, 60)).direct_sky());
+    let mut glass = settled_sky(glass_roof, 14);
+    assert!(levels(&mut glass, IVec3::new(12, 4, 12)).direct_sky());
+}
+
+#[test]
+fn a_uniform_translucent_fill_hint_counts_as_32_voxels_of_its_filter_in_each_column() {
+    let hints: Hints = Arc::new(|position: IVec3| {
+        if position.y == 3 {
+            FillHint::Uniform(WorldVoxel::Solid(WATER))
+        } else {
+            FillHint::Unknown
+        }
+    });
+    for reach in [14, 30] {
+        let precision = LightPrecision::Steps16;
+        let mut app = settled(LampWorld {
+            scene: Arc::new(water_layer),
+            light: Some(light_of(Kind::Sky, reach, precision)),
+            translucent: translucent(),
+            hints: Some(hints.clone()),
+            ..default()
+        });
+        let reference = reference(
+            "water layer",
+            water_layer,
+            Kind::Sky,
+            reach,
+            precision,
+            true,
+        );
+        assert_matches(
+            &mut app,
+            &reference,
+            Kind::Sky,
+            precision,
+            "under a hinted layer",
+        );
+        // 32 voxels at 0.2 levels drop 6.4 levels: 6 rounds at reach 14 and
+        // 13 at reach 30, each leaving level 9.
+        assert_eq!(
+            levels(&mut app, IVec3::new(8, 4, 8)).sky,
+            9.0,
+            "at reach {reach}"
+        );
+    }
+}
+
+#[test]
+fn placing_leaves_under_the_sky_flips_columns_by_their_drop_and_its_undo_flips_them_back()
+{
+    let precision = LightPrecision::Steps16;
+    for reach in [14, 30] {
+        let mut app = settled_sky(bare_trunk, reach);
+        set_voxels(&mut app, &edits_between(bare_trunk, low_canopy));
+        settle(&mut app, "the leaves to relight");
+        let leafy =
+            reference("canopy edit", low_canopy, Kind::Sky, reach, precision, true);
+        assert_matches(&mut app, &leafy, Kind::Sky, precision, "with leaves placed");
+        assert_eq!(levels(&mut app, IVec3::new(24, 4, 24)).sky, 11.0);
+
+        set_voxels(&mut app, &edits_between(low_canopy, bare_trunk));
+        settle(&mut app, "the undo to relight");
+        let bare = reference("bare trunk", bare_trunk, Kind::Sky, reach, precision, true);
+        assert_matches(&mut app, &bare, Kind::Sky, precision, "after the undo");
+        assert_eq!(levels(&mut app, IVec3::new(24, 4, 24)).sky, 15.0);
+    }
+}
+
+#[test]
+fn forgetting_the_sky_record_under_light_filters_gives_the_same_light() {
+    for scene in [tall_canopy as SceneFn, water_layer] {
+        let mut normal = settled_sky(scene, 30);
+        // The record is emptied every frame, so nothing a chunk or a probe
+        // adds stays in it.
+        let mut emptied = app(LampWorld {
+            scene: Arc::new(scene),
+            light: Some(light_of(Kind::Sky, 30, LightPrecision::Steps16)),
+            translucent: translucent(),
+            ..default()
+        });
+        emptied.add_systems(Last, |settings: Res<LightSettings<LampWorld>>| {
+            settings.record.lock().unwrap().forget_all();
+        });
+        update_until(&mut emptied, "the world to settle", |app| {
+            settled_but(app, None)
+        });
+        for chunk in fully_loaded(&mut normal) {
+            assert_eq!(
+                chunk_light(&mut emptied, chunk),
+                chunk_light(&mut normal, chunk),
+                "in {chunk}"
+            );
+        }
     }
 }

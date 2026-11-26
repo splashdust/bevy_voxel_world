@@ -16,6 +16,7 @@
 //! acts as a filter without one.
 
 use crate::translucency::LightFilter;
+use crate::voxel::WorldVoxel;
 
 use super::inputs::Occupancy;
 use super::kernel::Plane;
@@ -58,6 +59,25 @@ impl<I: Copy + PartialEq> FilterTable<I> {
             .iter()
             .find(|(declared, _)| *declared == material)
             .map(|(_, filter)| *filter)
+    }
+
+    /// Returns the light filter of `voxel`, or `None` for air and opaque
+    /// voxels.
+    #[inline]
+    pub fn filter_of(&self, voxel: &WorldVoxel<I>) -> Option<LightFilter> {
+        match voxel {
+            WorldVoxel::Solid(material) if !self.filters.is_empty() => {
+                self.get(*material)
+            }
+            _ => None,
+        }
+    }
+
+    /// Returns whether `voxel` blocks light: whether it is solid and holds no
+    /// light filter.
+    #[inline]
+    pub fn is_opaque(&self, voxel: &WorldVoxel<I>) -> bool {
+        voxel.is_solid() && self.filter_of(voxel).is_none()
     }
 }
 

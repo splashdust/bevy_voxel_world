@@ -3,11 +3,12 @@
 //! A chunk whose task couldn't settle every column it lets sky light into waits
 //! here, with the positions above it whose voxels its answer takes in. A sky
 //! probe reads one of the other positions through the world's lookups and keeps
-//! only its mask of columns holding an opaque voxel: it creates no entity, mesh
-//! or voxel data, and doesn't touch the streaming policy. The mask goes into
-//! the [sky record](super::record) and into every waiting chunk below. A chunk
-//! whose direct sky changes relights, and its relight ripples on to the chunks
-//! its light reaches.
+//! only which of its columns hold an opaque voxel, and the light filters in
+//! the others: it creates no entity, mesh or voxel data, and doesn't touch the
+//! streaming policy. What it read goes into the [sky record](super::record)
+//! and into every waiting chunk below, whose columns then sum the drops of
+//! those filters. A chunk whose direct sky changes relights, and its relight
+//! ripples on to the chunks its light reaches.
 //!
 //! Probes start after chunk tasks, with the room left in the world's
 //! [`PoolBudget`]: as many start as the task pool has idle threads, so none
@@ -38,17 +39,19 @@ use futures_lite::future;
 use super::faces::Face;
 use super::fill::driver::{field_of, SkyFillWork};
 use super::fill::open_cells;
-use super::inputs::is_opaque;
-use super::record::SkyRecord;
+use super::filter::FilterTable;
+use super::record::{FilterCounts, Recorded, SkyRecord};
 use super::relight::LightWork;
-use super::sky::{padding_row, proved, provisional, ColumnAnswer, Columns, SkyRule};
+use super::sky::{
+    padding_row, proved, provisional, ColumnAnswer, Columns, Filtered, HintedColumns,
+    SkyRule,
+};
 use super::solver::{ChunkLight, Solved};
 use super::view::{in_world, LightView, ENTRY};
 use super::LightSettings;
 use crate::chunk::{ChunkKey, CHUNK_SIZE_F, CHUNK_SIZE_I, CHUNK_SIZE_U};
 use crate::chunk_map::ChunkMap;
 use crate::configuration::VoxelWorldConfig;
-use crate::level_0_reader::Hinted;
 use crate::pool_budget::{first_in_start_order, JobKind, PoolBudget};
 use crate::voxel_edits::VoxelEdits;
 use crate::voxel_world::VoxelWorldCamera;
@@ -60,6 +63,8 @@ struct Waiting {
     entity: Entity,
     /// The columns it lets sky light into.
     sky: Columns,
+    /// The light filters those columns pass in the positions known so far.
+    filtered: Option<Box<Filtered>>,
     /// By position above the chunk within its sky rule's window that a probe
     /// can reach, lowest first, whether its voxels are taken into `sky`.
     known: Vec<bool>,
@@ -86,9 +91,9 @@ impl Waiting {
 
     fn answer(&self) -> ColumnAnswer {
         if self.is_proved() {
-            proved(self.sky)
+            proved(self.sky, self.filtered.clone())
         } else {
-            provisional(self.sky)
+            provisional(self.sky, self.filtered.clone())
         }
     }
 }
@@ -104,28 +109,32 @@ struct Probe {
 
 /// What a probe read of a position.
 pub(crate) struct ProbeRead {
-    /// The columns holding an opaque voxel.
-    pub opaque: Columns,
+    /// The columns holding an opaque voxel, and the light filters in the
+    /// others.
+    pub recorded: Recorded,
     /// The cells holding no solid voxel, when asked for.
     pub open: Option<u64>,
     pub lookups: u64,
 }
 
 /// Reads the voxels of `position` through `lookup`, voxel edits first, for
-/// which of its columns hold an opaque voxel and, with `cells`, which of its
-/// cells hold no solid voxel.
+/// which of its columns hold an opaque voxel under the light filters
+/// `filters`, the light filters in the others and, with `cells`, which of
+/// its cells hold no solid voxel.
 ///
-/// Each column is read upward to its first opaque voxel. With `cells`, a
-/// column goes on past it, skipping only voxels whose cell already holds a
-/// solid voxel.
+/// Each column is read upward to its first opaque voxel, counting the
+/// filter voxels on the way. With `cells`, a column goes on past it,
+/// skipping only voxels whose cell already holds a solid voxel.
 pub(crate) fn probe_position<I: Copy + PartialEq>(
     position: IVec3,
     mut lookup: impl FnMut(IVec3) -> crate::voxel::WorldVoxel<I>,
     edits: Option<&crate::voxel_edits::Bucket<I>>,
     cells: bool,
+    filters: &FilterTable<I>,
 ) -> ProbeRead {
     let min = position * CHUNK_SIZE_I;
     let mut opaque = [0; CHUNK];
+    let mut counts = FilterCounts::default();
     let mut closed = 0u64;
     let mut lookups = 0;
     for z in 0..CHUNK {
@@ -144,17 +153,25 @@ pub(crate) fn probe_position<I: Copy + PartialEq>(
                 let voxel = edits
                     .and_then(|edits| edits.get(at))
                     .unwrap_or_else(|| lookup(at));
-                if is_opaque(&voxel) {
-                    *opaque |= 1 << z;
-                }
                 if voxel.is_solid() {
                     closed |= cell;
+                }
+                if column_blocked {
+                    continue;
+                }
+                if let Some(filter) = filters.filter_of(&voxel) {
+                    counts.add(x, z, filter, 1);
+                } else if voxel.is_solid() {
+                    *opaque |= 1 << z;
                 }
             }
         }
     }
     ProbeRead {
-        opaque,
+        recorded: Recorded {
+            filters: counts.finish(&opaque),
+            opaque,
+        },
         open: cells.then_some(!closed),
         lookups,
     }
@@ -164,7 +181,7 @@ pub(crate) fn probe_position<I: Copy + PartialEq>(
 /// settle, and the probes running for them. Only a world with sky light on has
 /// one.
 #[derive(Resource)]
-pub(crate) struct SkyProbes<C> {
+pub(crate) struct SkyProbes<C: VoxelWorldConfig> {
     rule: SkyRule,
     waiting: HashMap<IVec3, Waiting>,
     /// The heights of the waiting chunks, by their x and z.
@@ -180,13 +197,16 @@ pub(crate) struct SkyProbes<C> {
     /// Whether probes also read which cells of a position hold no solid, for
     /// sky fill.
     pub reads_cells: bool,
+    /// The light filters of the world.
+    pub filters: FilterTable<C::MaterialIndex>,
     _world: PhantomData<C>,
 }
 
 impl<C: VoxelWorldConfig> SkyProbes<C> {
-    pub fn new(rule: SkyRule) -> Self {
+    pub fn new(rule: SkyRule, filters: FilterTable<C::MaterialIndex>) -> Self {
         Self {
             rule,
+            filters,
             waiting: HashMap::new(),
             columns: HashMap::new(),
             running: Vec::new(),
@@ -247,14 +267,19 @@ impl<C: VoxelWorldConfig> SkyProbes<C> {
                 .iter()
                 .zip(found.edits.iter().zip(&counts))
                 .any(|(known, (noted, now))| *known && noted != now);
-        let (sky, known) = if stale {
-            from_hints(world, edits, position, found.open, &counts)
+        let (sky, filtered, known) = if stale {
+            from_hints(world, edits, position, found.open, &counts, &self.filters)
         } else {
-            (inputs.columns.sky, found.known)
+            (
+                inputs.columns.sky,
+                inputs.columns.filtered.clone(),
+                found.known,
+            )
         };
-        let answer = self.settle(position, entity, sky, known, &counts, record);
+        let answer =
+            self.settle(position, entity, (sky, filtered), known, &counts, record);
         if answer != inputs.columns {
-            if answer.sky != inputs.columns.sky {
+            if !answer.lights_like(&inputs.columns) {
                 self.relight.push(position);
             }
             // Light on other inputs than its seeds were found for.
@@ -271,10 +296,19 @@ impl<C: VoxelWorldConfig> SkyProbes<C> {
         }
 
         if fresh && edits.edit_stamp(position) == found.own_edits {
-            let mask = inputs.blocks_direct_sky().columns_along_y();
+            let recorded = Recorded {
+                opaque: inputs.opaque().columns_along_y(),
+                filters: inputs.column_filters(),
+            };
             let open = record.keeps_cells().then(|| open_cells(inputs.solid()));
-            record.insert(position, &mask, open, found.own_edits);
-            self.learned(position, &mask, view);
+            record.insert(
+                position,
+                &recorded.opaque,
+                recorded.filters.clone(),
+                open,
+                found.own_edits,
+            );
+            self.learned(position, &recorded, view);
         }
     }
 
@@ -336,6 +370,7 @@ impl<C: VoxelWorldConfig> SkyProbes<C> {
         let chunk = Waiting {
             entity,
             sky,
+            filtered: current.filtered.clone(),
             known,
             complete,
         };
@@ -382,15 +417,15 @@ impl<C: VoxelWorldConfig> SkyProbes<C> {
     }
 
     /// Works out the column answer of the chunk `entity` at `position` from
-    /// the columns `sky` and the positions `known` above it, taking in the
-    /// masks the record holds for the others, and keeps the chunk waiting if
-    /// it still has provisional columns. `counts` are the edit stamps of the
-    /// positions above it.
+    /// the columns `sky`, the light filters they pass and the positions
+    /// `known` above it, taking in what the record holds for the others, and
+    /// keeps the chunk waiting if it still has provisional columns. `counts`
+    /// are the edit stamps of the positions above it.
     fn settle(
         &mut self,
         position: IVec3,
         entity: Entity,
-        mut sky: Columns,
+        (mut sky, mut filtered): (Columns, Option<Box<Filtered>>),
         mut known: Vec<bool>,
         counts: &[u64],
         record: &mut SkyRecord,
@@ -401,16 +436,18 @@ impl<C: VoxelWorldConfig> SkyProbes<C> {
                 continue;
             }
             let above = position + IVec3::Y * (index as i32 + 1);
-            if let Some(mask) = record.get(above, counts[index]) {
-                for (sky, solid) in sky.iter_mut().zip(&mask) {
-                    *sky &= !solid;
+            if let Some(recorded) = record.get(above, counts[index]) {
+                for (sky, opaque) in sky.iter_mut().zip(&recorded.opaque) {
+                    *sky &= !opaque;
                 }
+                recorded.filters.add_to(&mut filtered);
                 *known = true;
             }
         }
         let chunk = Waiting {
             entity,
             sky,
+            filtered,
             complete: known.len() as u32 == self.rule.window(position.y),
             known,
         };
@@ -428,10 +465,11 @@ impl<C: VoxelWorldConfig> SkyProbes<C> {
         answer
     }
 
-    /// Takes the mask of `position`, the columns holding an opaque voxel there,
-    /// into every waiting chunk below it. A chunk whose direct sky changes gets
-    /// its new answer in the world view and is queued to relight.
-    pub fn learned(&mut self, position: IVec3, mask: &Columns, view: &LightView) {
+    /// Takes what the record holds for `position`, the columns holding an
+    /// opaque voxel there and the light filters in the others, into every
+    /// waiting chunk below it. A chunk whose direct sky changes gets its new
+    /// answer in the world view and is queued to relight.
+    pub fn learned(&mut self, position: IVec3, recorded: &Recorded, view: &LightView) {
         let Some(heights) = self.columns.get(&position.xz()) else {
             return;
         };
@@ -446,14 +484,15 @@ impl<C: VoxelWorldConfig> SkyProbes<C> {
             if chunk.known.get(index) != Some(&false) {
                 continue;
             }
+            let old = chunk.answer();
             chunk.known[index] = true;
-            let old = chunk.sky;
-            for (sky, solid) in chunk.sky.iter_mut().zip(mask) {
-                *sky &= !solid;
+            for (sky, opaque) in chunk.sky.iter_mut().zip(&recorded.opaque) {
+                *sky &= !opaque;
             }
+            recorded.filters.add_to(&mut chunk.filtered);
             let answer = chunk.answer();
             let entity = chunk.entity;
-            if answer.sky != old {
+            if !answer.lights_like(&old) {
                 replace_columns(view, chunk_position, entity, answer.clone());
                 self.relight.push(chunk_position);
             }
@@ -494,8 +533,9 @@ impl<C: VoxelWorldConfig> SkyProbes<C> {
         let window = self.rule.window(position.y);
         let open = if window == 0 { [!0; CHUNK] } else { padding };
         let counts = edit_counts(edits, position, super::sky::walkable(window) as usize);
-        let (sky, known) = from_hints(world, edits, position, open, &counts);
-        self.settle(position, entity, sky, known, &counts, record)
+        let (sky, filtered, known) =
+            from_hints(world, edits, position, open, &counts, &self.filters);
+        self.settle(position, entity, (sky, filtered), known, &counts, record)
     }
 
     /// Works out the column answer of hinted air at `position` from the fill
@@ -576,8 +616,14 @@ impl<C: VoxelWorldConfig> SkyProbes<C> {
                     counters.probes_discarded.fetch_add(1, Ordering::Relaxed);
                     continue;
                 }
-                record.insert(probe.position, &read.opaque, read.open, probe.edits);
-                probes.learned(probe.position, &read.opaque, &settings.view);
+                record.insert(
+                    probe.position,
+                    &read.recorded.opaque,
+                    read.recorded.filters.clone(),
+                    read.open,
+                    probe.edits,
+                );
+                probes.learned(probe.position, &read.recorded, &settings.view);
             }
         }
         for position in probes.take_relights() {
@@ -645,10 +691,12 @@ impl<C: VoxelWorldConfig> SkyProbes<C> {
             let mut lookup = delegate(position, 0, None);
             let bucket = edits.buckets(std::iter::once(position)).pop().flatten();
             let cells = probes.reads_cells;
+            let filters = probes.filters.clone();
             let task = thread_pool.spawn(async move {
                 #[cfg(feature = "trace")]
                 let _span = bevy::log::info_span!("sky_probe").entered();
-                probe_position(position, |at| lookup(at, None), bucket.as_deref(), cells)
+                let lookup = |at| lookup(at, None);
+                probe_position(position, lookup, bucket.as_deref(), cells, &filters)
             });
             probes.probing.insert(position);
             probes.running.push(Probe {
@@ -720,7 +768,8 @@ pub(crate) fn answer_loaded_again<C: VoxelWorldConfig>(
             let open = record.keeps_cells().then(|| open_cells(inputs.solid()));
             record.insert(
                 position,
-                &inputs.blocks_direct_sky().columns_along_y(),
+                &inputs.opaque().columns_along_y(),
+                inputs.column_filters(),
                 open,
                 edits.edit_stamp(position),
             );
@@ -745,9 +794,10 @@ pub(crate) fn answer_loaded_again<C: VoxelWorldConfig>(
             let Some(data) = chunk_map.get(&ChunkKey::new(position, 0)) else {
                 continue;
             };
-            probes.answer_again(position, entity, padding_row(data), record, edits, world)
+            let padding = padding_row(data, &probes.filters);
+            probes.answer_again(position, entity, padding, record, edits, world)
         };
-        if answer.sky != columns.sky {
+        if !answer.lights_like(&columns) {
             changed.push(position);
         }
         if answer != columns {
@@ -770,35 +820,42 @@ fn edit_counts<C, I: Copy + PartialEq>(
 }
 
 /// The columns open in a chunk's padding row, `open`, as the fill hints of the
-/// positions above the chunk at `position` leave them, and which of those
-/// positions the hints settle. A hint is ignored for a position whose edit
-/// stamp in `counts`, read from `edits`, says it has edits.
+/// positions above the chunk at `position` leave them, the light filters the
+/// hints put in them under `filters`, and which of those positions the hints
+/// settle. A hint is ignored for a position whose edit stamp in `counts`,
+/// read from `edits`, says it has edits.
 fn from_hints<C: VoxelWorldConfig>(
     world: &C,
     edits: &VoxelEdits<C, C::MaterialIndex>,
     position: IVec3,
     open: Columns,
     counts: &[u64],
-) -> (Columns, Vec<bool>) {
+    filters: &FilterTable<C::MaterialIndex>,
+) -> (Columns, Option<Box<Filtered>>, Vec<bool>) {
     let mut sky = open;
+    let mut filtered = None;
     let mut known = vec![false; counts.len()];
     for (index, count) in counts.iter().enumerate() {
         let above = position + IVec3::Y * (index as i32 + 1);
         let edited = edits.stamp_has_edits(*count);
-        match Hinted::of(world.chunk_fill_hint(ChunkKey::new(above, 0)), edited) {
-            Hinted::Air => known[index] = true,
-            Hinted::Opaque => sky = [0; CHUNK],
-            Hinted::Unknown => {}
+        let hint = world.chunk_fill_hint(ChunkKey::new(above, 0));
+        match HintedColumns::of(hint, edited, filters) {
+            HintedColumns::Clear(filters) => {
+                filters.add_to(&mut filtered);
+                known[index] = true;
+            }
+            HintedColumns::Opaque => sky = [0; CHUNK],
+            HintedColumns::Unknown => {}
         }
     }
-    (sky, known)
+    (sky, filtered, known)
 }
 
 /// The column answer of hinted air at `position` under `rule`, from the fill
 /// hints and `record` alone, without waiting for probes: the answer
 /// [`SkyProbes::answer_air`] gives it while nothing more is known.
 pub(crate) fn air_answer<C: VoxelWorldConfig>(
-    rule: SkyRule,
+    (rule, filters): (SkyRule, &FilterTable<C::MaterialIndex>),
     position: IVec3,
     record: &mut SkyRecord,
     edits: &VoxelEdits<C, C::MaterialIndex>,
@@ -806,23 +863,25 @@ pub(crate) fn air_answer<C: VoxelWorldConfig>(
 ) -> ColumnAnswer {
     let window = rule.window(position.y);
     let counts = edit_counts(edits, position, super::sky::walkable(window) as usize);
-    let (mut sky, mut known) = from_hints(world, edits, position, [!0; CHUNK], &counts);
+    let (mut sky, mut filtered, mut known) =
+        from_hints(world, edits, position, [!0; CHUNK], &counts, filters);
     for (index, known) in known.iter_mut().enumerate() {
         if *known {
             continue;
         }
         let above = position + IVec3::Y * (index as i32 + 1);
-        if let Some(mask) = record.get(above, counts[index]) {
-            for (sky, solid) in sky.iter_mut().zip(&mask) {
-                *sky &= !solid;
+        if let Some(recorded) = record.get(above, counts[index]) {
+            for (sky, opaque) in sky.iter_mut().zip(&recorded.opaque) {
+                *sky &= !opaque;
             }
+            recorded.filters.add_to(&mut filtered);
             *known = true;
         }
     }
     if known.len() as u32 == window && known.iter().all(|known| *known) {
-        proved(sky)
+        proved(sky, filtered)
     } else {
-        provisional(sky)
+        provisional(sky, filtered)
     }
 }
 

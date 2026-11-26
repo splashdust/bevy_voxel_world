@@ -1136,16 +1136,37 @@ impl LevelCurve {
 /// Where Bevy's directional lights shine.
 #[derive(Reflect, Clone, PartialEq, Debug, Default)]
 pub enum SunGate {
-    /// Only where a voxel has direct sky, so the sun never shines through rock
-    /// that hasn't spawned.
+    /// Only where a voxel has direct sky at full strength, so the sun never
+    /// shines through rock that hasn't spawned.
     ///
-    /// Bevy's shadow map holds only the chunks that have spawned, and by
-    /// default chunks spawn around the camera and in view, so rock out of view
-    /// casts no shadow and the shadow map would let the sun into caves. Direct
-    /// sky is worked out from the world's voxels instead. Since sky light falls
-    /// straight down, the sun stops at an overhang's drip line, however the
-    /// sun is tilted, and ground under the overhang gets only spreading sky
-    /// light.
+    /// The shadow map of Bevy holds only the chunks that have spawned. By
+    /// default chunks spawn around the camera and in view, so rock out of
+    /// view casts no shadow, and the shadow map would let the sun into caves.
+    /// Direct sky is worked out from the voxels of the world instead. Since
+    /// sky light falls straight down, the sun stops at the drip line of an
+    /// overhang, however the sun is tilted. Ground under the overhang gets
+    /// only spreading sky light.
+    ///
+    /// # Under translucent materials
+    ///
+    /// Direct sky falls through translucent materials, at full strength less
+    /// the drops of their light filters. So clear glass, and coloured glass
+    /// that doesn't dim, let the sun through, while any light filter that
+    /// dims shuts the sun below it. Under filters that dim, that shows in
+    /// three ways:
+    ///
+    /// - Straight below a canopy of leaves, the sun is shut off in a hard
+    ///   footprint of the canopy, beside the shadow the canopy casts. Under
+    ///   a sun that isn't overhead, leaves then shade the ground twice.
+    /// - Sunlit leaves get a dark rim where sky light dimmed by the leaves
+    ///   beside them shuts the sun. At `LightFilter::dim(2.0)` the rim is
+    ///   plain, and at `dim(1.0)` faint.
+    /// - Water at `dim(0.2)` shuts the sun from two voxels down, where the
+    ///   drops of the water first take sky light below full strength, so
+    ///   the bed of a lake is dark.
+    ///
+    /// To keep a white sun from passing coloured glass, give the glass a
+    /// small dim.
     #[default]
     DirectSkyOnly,
     /// Scaled by the sky light level through this curve, from 0, no sun, to

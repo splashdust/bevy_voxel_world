@@ -6,11 +6,20 @@
 //! change.
 //!
 //! The inputs of an edited chunk in the world view take in its new voxels at
-//! once: its occupancy and its emissive voxels. The direct sky of the chunk
-//! follows from them. The sky record takes in the new mask of the position.
-//! Every loaded chunk below whose column answer the edit changes gets its new
-//! answer. A placed solid blocks a column, and a dug one can open it,
-//! provisionally if some position above isn't known.
+//! once: its occupancy, its light filters and its emissive voxels. The direct
+//! sky of the chunk follows from them. The sky record takes in what the
+//! position now holds. Every loaded chunk below whose column answer the edit
+//! changes gets its new answer. A column flips when its opaque state or its
+//! drop changes:
+//!
+//! - In a world without light filters, a placed opaque voxel blocks a
+//!   column, and a dug one can open it, provisionally if some position above
+//!   isn't known.
+//! - In a world with light filters, a flip can change the summed drop of
+//!   every chunk below, so each chunk below the flipped columns works out its
+//!   whole answer again from the fill hints and the sky record. A position
+//!   edited while no chunk holds its voxels reads as missing from the
+//!   record, and a sky probe reads it again.
 //!
 //! # What relights
 //!
@@ -115,6 +124,7 @@ use crate::chunk_lifecycle::ChunkRequests;
 use crate::configuration::VoxelWorldConfig;
 use crate::grid::GridId;
 use crate::level_0_reader::{edit_step, ChunkLookups, Hinted};
+use crate::translucency::LightFilter;
 use crate::voxel::WorldVoxel;
 use crate::voxel_edits::VoxelEdits;
 
@@ -339,12 +349,12 @@ pub(crate) fn relight_edits<C: VoxelWorldConfig>(
             let air = air_inputs(*position, &edits, emission, old.columns.clone());
             for p in voxels {
                 let local = local(*p);
-                let blocked = old.blocks_direct_sky().holds(local.x, local.y, local.z);
+                let blocked = old.opaque().holds(local.x, local.y, local.z);
                 if blocked != is_opaque(&voxel(*p)) {
                     columns.push((*position, local.x, local.z));
                 }
             }
-            old_blocked.insert(*position, old.blocks_direct_sky().columns_along_y());
+            old_blocked.insert(*position, old.opaque().columns_along_y());
             view.air.insert(in_world(*position), air);
             relight.insert(*position);
             current.insert(*position);
@@ -382,11 +392,13 @@ pub(crate) fn relight_edits<C: VoxelWorldConfig>(
                 WorldVoxel::Solid(material) => filters.get(material),
                 _ => None,
             };
-            let blocked_before = old.blocks_direct_sky().holds(local.x, local.y, local.z);
-            if blocked_before != new.is_solid() {
+            let opaque = is_opaque(&new) && filter.is_none();
+            // A column flips when its opaque state or its drop changes.
+            if old.opaque().holds(local.x, local.y, local.z) != opaque
+                || planes.is_some() && filter_at(old, local) != filter
+            {
                 columns.push((*position, local.x, local.z));
             }
-            let opaque = is_opaque(&new) && filter.is_none();
             if occupancy.holds(local.x, local.y, local.z) != opaque {
                 occupancy.set(local.x, local.y, local.z, opaque);
             }
@@ -419,7 +431,7 @@ pub(crate) fn relight_edits<C: VoxelWorldConfig>(
             }
         }
         occupancy.normalize();
-        old_blocked.insert(*position, old.blocks_direct_sky().columns_along_y());
+        old_blocked.insert(*position, old.opaque().columns_along_y());
         let filters = planes
             .and_then(|planes| planes.finish(&occupancy))
             .map(std::sync::Arc::new);
@@ -452,7 +464,7 @@ pub(crate) fn relight_edits<C: VoxelWorldConfig>(
         let mut placed_columns: HashMap<IVec3, Columns> = HashMap::new();
         for (position, voxels) in &by_chunk {
             let placed = placed_columns.entry(*position).or_insert([0; CHUNK]);
-            for p in voxels.iter().filter(|p| is_opaque(&voxel(**p))) {
+            for p in voxels.iter().filter(|p| filters.is_opaque(&voxel(**p))) {
                 let local = local(*p);
                 placed[local.x] |= 1 << local.z;
             }
@@ -467,6 +479,7 @@ pub(crate) fn relight_edits<C: VoxelWorldConfig>(
                 }
                 sequence_before(*position)
                     .and_then(|before| record.get(*position, before))
+                    .map(|recorded| recorded.opaque)
             });
             let placed = placed_columns[position][*x] >> *z & 1 == 1;
             // Whether the column holds an opaque voxel now, or `None` if
@@ -480,7 +493,7 @@ pub(crate) fn relight_edits<C: VoxelWorldConfig>(
                 ))
             } else if placed {
                 Some(true)
-            } else if mask.is_some() {
+            } else if mask.is_some() && filters.is_empty() {
                 Some(column_looked_up(
                     made(&mut lookups, configuration.as_ref()),
                     &reader,
@@ -508,8 +521,12 @@ pub(crate) fn relight_edits<C: VoxelWorldConfig>(
             if current.contains(position) {
                 let inputs = view.inputs(in_world(*position)).unwrap();
                 let open = record.keeps_cells().then(|| open_cells(inputs.solid()));
-                let blocked = inputs.blocks_direct_sky().columns_along_y();
-                record.insert(*position, &blocked, open, count);
+                let opaque = inputs.opaque().columns_along_y();
+                record.insert(*position, &opaque, inputs.column_filters(), open, count);
+            } else if !filters.is_empty() {
+                // The light filters of a position light holds no voxels for
+                // are known only by reading it whole. Its old entry reads as
+                // missing from now on, and a sky probe reads it again.
             } else if let Some(mask) = mask {
                 // A placed solid closes its cell. A dug voxel may open its
                 // cell, which only reading the rest of the cell can tell, so
@@ -529,7 +546,7 @@ pub(crate) fn relight_edits<C: VoxelWorldConfig>(
                         })
                     })
                 });
-                record.insert(*position, mask, open, count);
+                record.insert(*position, mask, Default::default(), open, count);
             }
         }
         drop(record);
@@ -546,8 +563,8 @@ pub(crate) fn relight_edits<C: VoxelWorldConfig>(
             {
                 return Some(column_blocked_in(&air.inputs, x, z));
             }
-            if let Some(mask) = settings.record.lock().unwrap().get(above, count) {
-                return Some(mask[x] >> z & 1 == 1);
+            if let Some(recorded) = settings.record.lock().unwrap().get(above, count) {
+                return Some(recorded.opaque[x] >> z & 1 == 1);
             }
             let hint = configuration.chunk_fill_hint(ChunkKey::new(above, 0));
             match Hinted::of(hint, edits.stamp_has_edits(count)) {
@@ -556,6 +573,25 @@ pub(crate) fn relight_edits<C: VoxelWorldConfig>(
                 Hinted::Unknown => None,
             }
         };
+        if !filters.is_empty() {
+            let below = answer_below_again(
+                columns.iter().copied(),
+                rule,
+                &mut view,
+                probes,
+                &mut settings.record.lock().unwrap(),
+                (edits.as_ref(), configuration.as_ref()),
+            );
+            for (below, x, z) in below {
+                work.fill_touch(in_world(below));
+                if quiet {
+                    relight.insert(below);
+                } else {
+                    relight.extend(within_reach_of_column(below, x, z, reach));
+                }
+            }
+            flips.clear();
+        }
         for (position, x, z, blocked) in flips {
             let depth = match rule {
                 SkyRule::Clearance(chunks) => chunks as i32,
@@ -762,10 +798,91 @@ fn emits(view: &View, p: IVec3) -> bool {
         .any(|emitter| emitter.at() == (local.x as u8, local.y as u8, local.z as u8))
 }
 
-/// Whether the column at `x`, `z` of the chunk with `inputs` holds a voxel
-/// that blocks direct sky.
+/// Whether the column at `x`, `z` of the chunk with `inputs` holds an opaque
+/// voxel.
 fn column_blocked_in(inputs: &LightInputs, x: usize, z: usize) -> bool {
-    (0..CHUNK).any(|y| inputs.blocks_direct_sky().holds(x, y, z))
+    (0..CHUNK).any(|y| inputs.opaque().holds(x, y, z))
+}
+
+/// Returns the light filter the voxel at `local` of the chunk with `inputs`
+/// holds, or `None` where it holds none.
+fn filter_at(inputs: &LightInputs, local: UVec3Usize) -> Option<LightFilter> {
+    inputs
+        .filters
+        .as_ref()?
+        .filters()
+        .iter()
+        .find(|(_, voxels)| voxels.holds(local.x, local.y, local.z))
+        .map(|(filter, _)| *filter)
+}
+
+/// Works out again the column answers of the chunks and hinted air below
+/// the columns `flipped`, each a chunk position and a column, in a world
+/// with light filters, and gives the new answers to the world view. Returns
+/// each chunk position whose direct sky changed, with each of its columns
+/// the commit flipped.
+///
+/// A column that flips can change the summed drop of every chunk below it,
+/// and only every position above a chunk tells that sum. So each chunk below
+/// works out its whole answer again from the fill hints and the sky record,
+/// as a chunk does when it lands, rather than flipping one column. Positions
+/// the record doesn't hold leave columns provisional until sky probes read
+/// them. The cost grows with the chunks within the sky rule below the
+/// flipped columns.
+fn answer_below_again<C: VoxelWorldConfig>(
+    flipped: impl Iterator<Item = (IVec3, usize, usize)>,
+    rule: SkyRule,
+    view: &mut View,
+    probes: &mut SkyProbes<C>,
+    record: &mut super::record::SkyRecord,
+    (edits, world): (&VoxelEdits<C, C::MaterialIndex>, &C),
+) -> Vec<(IVec3, usize, usize)> {
+    let mut columns: HashMap<IVec3, Vec<(usize, usize)>> = HashMap::new();
+    for (position, x, z) in flipped {
+        let depth = match rule {
+            SkyRule::Clearance(chunks) => chunks as i32,
+            SkyRule::Ceiling(top) if position.y <= top => CEILING_DEPTH,
+            SkyRule::Ceiling(_) => 0,
+        };
+        for k in 1..=depth {
+            let below = position - IVec3::Y * k;
+            if view.get(&below).is_some() || view.air.contains_key(&in_world(below)) {
+                columns.entry(below).or_default().push((x, z));
+            }
+        }
+    }
+    let mut changed = Vec::new();
+    for (below, flipped) in columns {
+        let (entity, inputs) = match view.get(&below) {
+            Some(chunk) => (chunk.entity, chunk.light.inputs.clone()),
+            None => (ENTRY, view.air[&in_world(below)].inputs.clone()),
+        };
+        let new = probes.answer_again(below, entity, [!0; CHUNK], record, edits, world);
+        if new == inputs.columns {
+            continue;
+        }
+        if !new.lights_like(&inputs.columns) {
+            changed.extend(flipped.into_iter().map(|(x, z)| (below, x, z)));
+        }
+        match view.chunks.get_mut(&in_world(below)) {
+            Some(chunk) => {
+                let light = &chunk.light;
+                chunk.light = std::sync::Arc::new(ChunkLight {
+                    inputs: std::sync::Arc::new(light.inputs.with_columns(new)),
+                    sky: light.sky.clone(),
+                    voxel: light.voxel.clone(),
+                    color: light.color.clone(),
+                    borders: light.borders.clone(),
+                    precision: light.precision,
+                });
+            }
+            None => {
+                let air = view.air.get_mut(&in_world(below)).unwrap();
+                air.inputs = std::sync::Arc::new(air.inputs.with_columns(new));
+            }
+        }
+    }
+    changed
 }
 
 /// The voxel lookups in `lookups`, made from `world`'s delegate if there are

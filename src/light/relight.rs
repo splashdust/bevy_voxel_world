@@ -1985,7 +1985,7 @@ impl<C: VoxelWorldConfig> Relights<C> {
                     let padding = chunk_map
                         .get_read_lock()
                         .get_in(&key)
-                        .map(padding_row)
+                        .map(|data| padding_row(data, &settings.task.filters))
                         .or(landing.solved.sky.take().map(|found| found.open))
                         .unwrap_or([!0; CHUNK_SIZE_U as usize]);
                     landing.solved.sky = None;
@@ -1999,7 +1999,8 @@ impl<C: VoxelWorldConfig> Relights<C> {
                                     .then(|| open_cells(inputs.solid()));
                                 record.insert(
                                     position,
-                                    &inputs.blocks_direct_sky().columns_along_y(),
+                                    &inputs.opaque().columns_along_y(),
+                                    inputs.column_filters(),
                                     open,
                                     own,
                                 );

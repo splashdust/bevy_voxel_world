@@ -44,7 +44,9 @@ use super::record::SkyRecord;
 use super::relight::LightWork;
 use super::route::LightRoute;
 use super::sky::{ColumnAnswer, SkyRule};
-use super::solver::{neighbour_index, ChunkLevels, ChunkLight, Neighbourhood};
+use super::solver::{
+    neighbour_index, ChunkLevels, ChunkLight, LightTaskSettings, Neighbourhood,
+};
 use super::view::{in_world, AirInputs, ViewChunk, ViewMaps, ENTRY};
 use super::LightSettings;
 use crate::chunk::{ChunkKey, CHUNK_SIZE_I, CHUNK_SIZE_U};
@@ -183,10 +185,11 @@ pub(crate) fn add_air_around<C: VoxelWorldConfig>(
     position: IVec3,
     world: &C,
     edits: &VoxelEdits<C, C::MaterialIndex>,
-    emission: &EmissionTable<C::MaterialIndex>,
+    task: &LightTaskSettings<C::MaterialIndex>,
     rule: Option<SkyRule>,
     mut record: Option<&mut SkyRecord>,
 ) -> Vec<IVec3> {
+    let (emission, filters) = (&task.emission, &task.filters);
     let mut added = Vec::new();
     for neighbour in around(position) {
         if view.contains_key(&neighbour)
@@ -197,7 +200,7 @@ pub(crate) fn add_air_around<C: VoxelWorldConfig>(
         }
         let columns = match (rule, record.as_deref_mut()) {
             (Some(rule), Some(record)) => {
-                air_answer(rule, neighbour, record, edits, world)
+                air_answer((rule, filters), neighbour, record, edits, world)
             }
             _ => ColumnAnswer::none(),
         };
@@ -229,7 +232,6 @@ pub(crate) fn follow<C: VoxelWorldConfig>(
     }
     #[cfg(feature = "trace")]
     let _span = bevy::log::info_span!("follow_hinted_air").entered();
-    let emission = &settings.task.emission;
     let mut record = settings.sky_rule.map(|_| settings.record.lock().unwrap());
     let mut relight = Vec::new();
     let mut forgotten = Vec::new();
@@ -249,7 +251,7 @@ pub(crate) fn follow<C: VoxelWorldConfig>(
                     position,
                     world.as_ref(),
                     &edits,
-                    emission,
+                    &settings.task,
                     settings.sky_rule,
                     record.as_deref_mut(),
                 );
@@ -277,7 +279,7 @@ pub(crate) fn follow<C: VoxelWorldConfig>(
                         neighbour,
                         world.as_ref(),
                         &edits,
-                        emission,
+                        &settings.task,
                         settings.sky_rule,
                         record.as_deref_mut(),
                     ));
@@ -334,7 +336,7 @@ pub(crate) fn follow<C: VoxelWorldConfig>(
             let answer = probes.answer_air(position, record, &edits, world.as_ref());
             if answer != inputs.columns {
                 replace_columns(&settings.view, position, ENTRY, answer.clone());
-                if answer.sky != inputs.columns.sky {
+                if !answer.lights_like(&inputs.columns) {
                     relight.push(position);
                 }
             }

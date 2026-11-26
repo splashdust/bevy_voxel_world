@@ -460,9 +460,9 @@ fn reference_of<I: Copy + PartialEq>(
             steps, min, max, reach, shape, sky, &voxel_at, &filter,
         );
         let mut direct: Vec<bool> = box_light
-            .sky
+            .direct
             .iter()
-            .map(|level| *level as u32 == steps)
+            .map(|rounds| *rounds == Some(0))
             .collect();
 
         // Which chunks take fill: a voxel holding no material touching a
@@ -493,7 +493,13 @@ fn reference_of<I: Copy + PartialEq>(
         }
         let takes = any_open && (any_solid || every_chunk_takes_fill) && !all_direct;
 
-        let mut seeds: Vec<Option<u32>> = vec![None; box_light.open.len()];
+        // Direct sky that filters delay starts as a seed does, at the round
+        // of its delay.
+        let mut seeds: Vec<Option<u32>> = box_light
+            .direct
+            .iter()
+            .map(|rounds| rounds.filter(|rounds| *rounds > 0))
+            .collect();
         if takes {
             seed(&mut seeds, &box_light, *chunk, &cells);
             add_sunlit(&mut direct, &box_light, *chunk, &cells);

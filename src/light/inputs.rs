@@ -11,9 +11,10 @@ use crate::voxel::WorldVoxel;
 use crate::voxel_edits::EditBucket;
 
 use super::color::{EmissionTable, Emitter, MAX_EMISSIVE_MATERIALS};
-use super::filter::{FilterPlanes, FilterTable, LightFilters};
+use super::filter::{rounds, FilterPlanes, FilterTable, LightFilters};
 use super::kernel::Plane;
-use super::sky::{ColumnAnswer, Columns};
+use super::record::{ColumnFilters, FilterCounts};
+use super::sky::{ColumnAnswer, Columns, PerColumn};
 
 const CHUNK: usize = CHUNK_SIZE_U as usize;
 const PADDED: usize = PADDED_CHUNK_SIZE as usize;
@@ -125,10 +126,11 @@ impl Occupancy {
 /// Whether `voxel` blocks light for a reader that doesn't read light
 /// filters, which every solid voxel does.
 ///
-/// Direct sky, the sky record, sky probes, hinted air, coarse chunks and the
-/// chunks of sub-grids read voxels this way, so they treat a translucent
-/// voxel as opaque. The inputs of a world chunk read the light filters of
-/// the world instead: see [`LightInputs::of`].
+/// Hinted air, walks on request, coarse chunks and the chunks of sub-grids
+/// read voxels this way, so they treat a translucent voxel as opaque. The
+/// inputs of a world chunk, direct sky, the sky record and sky probes read
+/// the light filters of the world instead, through
+/// [`FilterTable::is_opaque`].
 #[inline]
 pub(crate) fn is_opaque<I: PartialEq>(voxel: &WorldVoxel<I>) -> bool {
     voxel.is_solid()
@@ -524,15 +526,35 @@ impl LightInputs {
         }
     }
 
-    /// The voxels of the chunk that a column of direct sky stops at: every
-    /// solid voxel, translucent ones included.
+    /// Returns the light filters in the columns of the chunk, as the sky
+    /// record keeps them, leaving out every column holding an opaque voxel.
     ///
-    /// The sky record, sky probes and edits keep the columns of this set, so
-    /// direct sky never passes a light filter. Sky light gets past a filter
-    /// only by spreading through it.
-    #[inline]
-    pub fn blocks_direct_sky(&self) -> &Occupancy {
-        self.solid()
+    /// Its cost grows with the voxels of the light filters of the chunk. A
+    /// chunk without light filters costs nothing.
+    pub fn column_filters(&self) -> ColumnFilters {
+        let Some(filters) = &self.filters else {
+            return ColumnFilters::None;
+        };
+        let mut counts = FilterCounts::default();
+        for (filter, voxels) in filters.filters() {
+            if matches!(voxels, Occupancy::Full) {
+                for column in 0..CHUNK * CHUNK {
+                    counts.add(column / CHUNK, column % CHUNK, *filter, CHUNK as u8);
+                }
+                continue;
+            }
+            for y in 0..CHUNK {
+                for x in 0..CHUNK {
+                    let mut left = voxels.column(x, y);
+                    while left != 0 {
+                        let z = left.trailing_zeros() as usize;
+                        left &= left - 1;
+                        counts.add(x, z, *filter, 1);
+                    }
+                }
+            }
+        }
+        counts.finish(&self.opaque().columns_along_y())
     }
 
     /// Whether the chunk takes sky fill: it has an open voxel touching a
@@ -558,8 +580,8 @@ impl LightInputs {
         matches!(self.solid(), Occupancy::Open) && !self.ring
     }
 
-    /// Whether every open voxel of the chunk has direct sky. False for a
-    /// chunk with no open voxel.
+    /// Whether every open voxel of the chunk has direct sky at full strength.
+    /// False for a chunk with no open voxel.
     pub fn all_open_direct(&self) -> bool {
         let Some(direct) = self.direct_sky() else {
             return false;
@@ -569,30 +591,112 @@ impl LightInputs {
         })
     }
 
-    /// The voxels of the chunk with direct sky, as a [`Plane`]: in each
-    /// column its answer lets sky light into, the voxels from the top of the
-    /// chunk down to the first voxel that
-    /// [blocks direct sky](Self::blocks_direct_sky). `None` if no voxel has
-    /// direct sky.
+    /// The voxels of the chunk with direct sky at full strength, as a
+    /// [`Plane`]: in each column its answer lets sky light into, the voxels
+    /// from the top of the chunk down to the first opaque voxel, while the
+    /// light filters above them drop nothing. `None` if no voxel has direct
+    /// sky.
     pub fn direct_sky(&self) -> Option<Box<Plane>> {
-        if !self.columns.has_sky() || !self.blocks_direct_sky().has_open_voxel() {
-            return None;
+        let mut direct = self.falling(0, |drop| (drop > 0.0) as u32);
+        match direct.first() {
+            Some((0, _)) => Some(direct.swap_remove(0).1),
+            Some(_) => Some(Box::new([0; CHUNK * CHUNK])),
+            None => None,
         }
-        let mut plane: Box<Plane> = Box::new([0; CHUNK * CHUNK]);
+    }
+
+    /// The voxels of the chunk with direct sky, as a [`Plane`] for each
+    /// number of rounds of light of `reach` its light filters delay it by,
+    /// fewest rounds first. Voxels whose filters delay direct sky past the
+    /// reach are left out.
+    ///
+    /// A column sums the drops of every filter it passes, above the chunk
+    /// and down to the voxel, that voxel included, and turns the sum into
+    /// rounds once: see [`rounds`]. Rounding each voxel on its own would
+    /// lose every drop below half a round. For example, water at `dim(0.2)`
+    /// would let direct sky through any depth of it at full strength, where
+    /// 50 voxels of it drop 10 levels.
+    pub fn direct_sky_by_rounds(&self, reach: u32) -> Vec<(u32, Box<Plane>)> {
+        self.falling(reach, |drop| rounds(drop, reach))
+    }
+
+    /// Returns the voxels of the chunk with direct sky, a [`Plane`] for each
+    /// value up to `last` that `rounds_of` gives the summed drop at a voxel,
+    /// sorted by that value.
+    fn falling(
+        &self,
+        last: u32,
+        rounds_of: impl Fn(f32) -> u32,
+    ) -> Vec<(u32, Box<Plane>)> {
+        if !self.columns.has_sky() || !self.opaque().has_open_voxel() {
+            return Vec::new();
+        }
+        let mut planes: Vec<(u32, Box<Plane>)> = Vec::new();
+        if self.filters.is_none() && self.columns.filtered.is_none() {
+            let mut plane: Box<Plane> = Box::new([0; CHUNK * CHUNK]);
+            for x in 0..CHUNK {
+                let mut falling = self.columns.sky[x];
+                for y in (0..CHUNK).rev() {
+                    if falling == 0 {
+                        break;
+                    }
+                    falling &= !self.opaque().column(x, y);
+                    plane[x + y * CHUNK] = falling;
+                }
+            }
+            planes.push((0, plane));
+            return planes;
+        }
+        let none = [];
+        let filters = self
+            .filters
+            .as_ref()
+            .map_or(&none[..], |filters| filters.filters());
+        let mut drops: PerColumn<f32> = match &self.columns.filtered {
+            Some(filtered) => filtered.drops,
+            None => [0.0; CHUNK * CHUNK],
+        };
         for x in 0..CHUNK {
             let mut falling = self.columns.sky[x];
             for y in (0..CHUNK).rev() {
+                falling &= !self.opaque().column(x, y);
                 if falling == 0 {
                     break;
                 }
-                falling &= !self.blocks_direct_sky().column(x, y);
-                plane[x + y * CHUNK] = falling;
+                for (filter, voxels) in filters {
+                    let mut held = voxels.column(x, y) & falling;
+                    while held != 0 {
+                        let z = held.trailing_zeros() as usize;
+                        held &= held - 1;
+                        drops[x * CHUNK + z] += filter.dim_levels();
+                    }
+                }
+                let mut left = falling;
+                while left != 0 {
+                    let z = left.trailing_zeros() as usize;
+                    left &= left - 1;
+                    let rounds = rounds_of(drops[x * CHUNK + z]);
+                    if rounds > last {
+                        // The drop only grows further down.
+                        falling &= !(1 << z);
+                        continue;
+                    }
+                    let index = match planes.iter().position(|(held, _)| *held == rounds)
+                    {
+                        Some(index) => index,
+                        None => {
+                            planes.push((rounds, Box::new([0; CHUNK * CHUNK])));
+                            planes.len() - 1
+                        }
+                    };
+                    planes[index].1[x + y * CHUNK] |= 1 << z;
+                }
             }
         }
-        Some(plane)
+        planes.sort_by_key(|(rounds, _)| *rounds);
+        planes
     }
 }
-
 /// The emissive voxels of the level-0 chunk `chunk`, of the default data
 /// shape, under the emissive list `emission`.
 fn scan_emissive<I: Copy + PartialEq>(

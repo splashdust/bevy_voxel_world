@@ -19,8 +19,13 @@
 //! turns into `round(levels × (reach + 1) / 15)` rounds of its own reach. A
 //! voxel that light first reaches in round `d` holds no light until the end
 //! of round `d` plus those rounds, and light spreads from it after that. A
-//! filter of no rounds passes light as air does. Direct sky stops at
-//! translucent voxels as at any solid voxel.
+//! filter of no rounds passes light as air does.
+//!
+//! Direct sky falls through translucent voxels and stops at opaque ones. A
+//! voxel under translucent voxels sums the levels their filters drop, its
+//! own included, over the column the sky rule looks at, and turns the sum
+//! into rounds once. Its direct sky joins the light at the end of that
+//! round, as a source starting there.
 
 use bevy::prelude::*;
 
@@ -46,6 +51,10 @@ pub(super) struct Reference {
     /// The rounds by which each translucent voxel delays light, 0 for every
     /// other voxel.
     delay: Vec<u32>,
+    /// The rounds by which light filters delay the direct sky of each voxel,
+    /// or `None` for a voxel without direct sky within reach. Set only for
+    /// sky light.
+    direct: Vec<Option<u32>>,
     /// The declared level of each emissive voxel, rounded to a whole level.
     emissive: Vec<Option<u8>>,
     reach: u32,
@@ -250,6 +259,7 @@ impl Reference {
             open,
             solid,
             delay,
+            direct: vec![None; count],
             emissive,
             reach,
             shape,
@@ -357,6 +367,12 @@ impl Reference {
     /// Works as [`sky_light_in_steps`](Self::sky_light_in_steps) through
     /// light filters. `filter` gives the levels a translucent material drops
     /// light by, for each voxel of it crossed.
+    ///
+    /// An open voxel has direct sky when no opaque voxel lies in its column
+    /// within the rule, and the levels of the filters there, its own
+    /// included, sum to fewer rounds than the reach. For example, at reach
+    /// 14, four voxels of leaves at `dim(1.0)` delay the direct sky below
+    /// them by 4 rounds, so it holds the level of round 4.
     #[allow(clippy::too_many_arguments)]
     pub fn sky_light_through<I: Copy + PartialEq>(
         steps: u32,
@@ -376,7 +392,7 @@ impl Reference {
             shape,
             &voxel_at,
             |_| None,
-            filter,
+            &filter,
         );
         let size = reference.size;
         // The highest voxel each chunk's column must be clear up to.
@@ -388,45 +404,59 @@ impl Reference {
                 Sky::Off => None,
             }
         };
-        let mut direct = vec![false; reference.open.len()];
+        let mut direct = vec![None; reference.open.len()];
         if let Some(highest) = top(max.y - 1) {
             for z in 0..size.z {
                 for x in 0..size.x {
-                    // The lowest solid at or above the voxel, walking down.
-                    let mut solid_from = i32::MAX;
+                    // The lowest opaque voxel at or above the voxel, walking
+                    // down, and the levels the filters at or above each
+                    // height drop, summed from the highest.
+                    let mut opaque_from = i32::MAX;
+                    let at = |y: i32| (y - min.y) as usize;
+                    let mut dropped = vec![0.0f64; at(highest + 2)];
+                    let mut sum = 0.0f64;
                     for y in (min.y..=highest).rev() {
                         let p = IVec3::new(min.x + x, y, min.z + z);
-                        let solid = match reference.index(p) {
-                            Some(i) => reference.solid[i],
-                            None => voxel_at(p).is_solid(),
+                        let voxel = voxel_at(p);
+                        let levels = match voxel {
+                            WorldVoxel::Solid(material) => filter(material),
+                            _ => None,
                         };
-                        if solid {
-                            solid_from = y;
+                        sum += levels.unwrap_or(0.0) as f64;
+                        dropped[at(y)] = sum;
+                        if voxel.is_solid() && levels.is_none() {
+                            opaque_from = y;
                             continue;
                         }
-                        if let Some(i) = reference.index(p) {
-                            direct[i] = solid_from > top(y).unwrap();
+                        let Some(i) = reference.index(p) else {
+                            continue;
+                        };
+                        let window_top = top(y).unwrap();
+                        if opaque_from <= window_top {
+                            continue;
+                        }
+                        let levels = sum - dropped[at(window_top + 1)];
+                        let rounds = (levels * (reach + 1) as f64 / 15.0).round() as u32;
+                        if rounds <= reach {
+                            direct[i] = Some(rounds);
                         }
                     }
                 }
             }
         }
-        let sources: Vec<(usize, u32)> = (0..direct.len())
-            .filter(|&i| direct[i])
-            .map(|i| (i, 0))
+        reference.direct = direct;
+        let sources: Vec<(usize, u32)> = (0..reference.direct.len())
+            .filter_map(|i| Some((i, reference.direct[i]?)))
             .collect();
         let distances = reference.flood(&sources);
         reference.sky = distances
             .iter()
             .enumerate()
-            .map(|(i, distance)| {
-                if direct[i] {
-                    steps as u8
-                } else if !reference.open[i] {
-                    0
-                } else {
-                    reference.level(*distance)
-                }
+            .map(|(i, distance)| match reference.direct[i] {
+                Some(0) => steps as u8,
+                _ if !reference.open[i] => 0,
+                Some(rounds) => reference.level((*distance).min(rounds)),
+                None => reference.level(*distance),
             })
             .collect();
         reference

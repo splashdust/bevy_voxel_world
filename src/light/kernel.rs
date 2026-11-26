@@ -21,8 +21,10 @@
 //!   the round their level says.
 //! - Lit voxels, such as voxels with direct sky, hold full light before the
 //!   first round.
-//! - Sky fill seeds are voxels, given as rows of the box, that join the light
-//!   at the end of their round.
+//! - Joining rows are voxels, given as rows of the box, that join the light
+//!   at the end of their round: the seeds of sky fill, and direct sky that
+//!   light filters dim. A joining voxel opens as it joins, so direct sky
+//!   reaches a voxel of a light filter at the round its column sums to.
 //!
 //! Round `d` only matters within `reach - d` voxels of the chunk, since light
 //! has `reach - d` rounds left to get there. A round moves light at most one
@@ -356,9 +358,10 @@ impl<R: Row> LightBox<R> {
     /// [`lit_rows_mut`](Self::lit_rows_mut), each a source at distance 0 whose
     /// own voxel isn't written either. Without it, the lit rows are ignored.
     ///
-    /// `fill` holds sky fill's seeds: rows of the box, each joining the light
-    /// at the end of its round, so its own voxels hold that round's level.
-    /// It must be sorted by round.
+    /// `fill` holds rows of the box that each join the light at the end of
+    /// their round, so their own voxels hold the level of that round: the
+    /// seeds of sky fill, and direct sky that light filters delay. A voxel
+    /// that joins is open from then on. It must be sorted by round.
     ///
     /// It also writes into `faces` a hash per face, indexed by [`Face`], of
     /// the round and pass in which light reached each of the chunk's voxels on
@@ -861,21 +864,27 @@ impl<R: Row> LightBox<R> {
         changed
     }
 
-    /// Adds the open voxels of `rows` to the voxels this round reached, over
-    /// rows `low..high` along x and y. Returns the bits newly reached.
+    /// Adds the voxels of `rows` to the voxels this round reached, over rows
+    /// `low..high` along x and y, and opens them. Returns the bits newly
+    /// reached.
+    ///
+    /// The voxels of a light filter that direct sky reaches late are closed
+    /// until they join, so joining opens them. The seeds of sky fill are
+    /// open already.
     fn join(&mut self, rows: &[R], low: usize, high: usize, z_mask: R) -> R {
         let side = self.side;
         let mut changed = R::ZERO;
         for y in low..high {
             let i = low + y * side;
             let width = high - low;
-            for (((next, &seed), &open), &old) in self.next[i..i + width]
+            for (((next, &seed), open), &old) in self.next[i..i + width]
                 .iter_mut()
                 .zip(&rows[i..i + width])
-                .zip(&self.open[i..i + width])
+                .zip(&mut self.open[i..i + width])
                 .zip(&self.reached[i..i + width])
             {
-                let added = seed & open & z_mask;
+                let added = seed & z_mask;
+                *open |= added;
                 *next |= added;
                 changed |= added & !old;
             }

@@ -70,8 +70,10 @@ pub(crate) fn hint_step<I>(hint: FillHint<I>) -> Option<WorldVoxel<I>> {
 pub(crate) enum Hinted {
     Unknown,
     Air,
-    /// Every voxel of the chunk blocks light. A hint of a solid voxel says
-    /// so, since today every solid voxel blocks light.
+    /// Every voxel of the chunk is solid. Sky fill and the readers that
+    /// don't read light filters take that as blocking light. Direct sky reads
+    /// a hint of a translucent material as light passing its filter instead,
+    /// through `HintedColumns` of the light module.
     Opaque,
 }
 
