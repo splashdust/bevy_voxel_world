@@ -169,6 +169,33 @@
 //! - light takes at most 1 ms of main thread in a frame, as the median over
 //!   the runs;
 //! - the last light change of an edit lands within 2 frames.
+//!
+//! # The vehicle with glass
+//!
+//! `vehicle_glass` flies the hull of `vehicle_lit` with glass in it:
+//! coloured glass fills the door of the gondola, and a band of clear windows
+//! runs round the envelope. The windows face every way round the curve, so
+//! their blended faces sort again while the hull tumbles. Its paced edits
+//! set coloured glass on the surface. It runs interleaved with `vehicle_lit`
+//! and `vehicle_lit_3_colors` in the same bench run, and `vehicle_lit` is
+//! its opaque row.
+//!
+//! It holds its counts of work and the time to build and light the hull as
+//! ratios to `vehicle_lit`, in `VEHICLE_GLASS_CAPS`, as a glass scene holds
+//! to its twin. The counts are the solves of the build, the relights per
+//! paced edit, and the relights of the edits every frame. It also holds
+//! every limit of a lit row listed above:
+//!
+//! - The main thread limit binds the frames of each phase in which the hull
+//!   only moves, and of each paced edit. The build lands the light of the
+//!   whole hull in one frame, which takes more than 1 ms in `vehicle_lit`
+//!   too, so a frame of the build passes within its ratio to `vehicle_lit`
+//!   instead, as coloured `caves` passes within its ratio to white.
+//! - The light of a new sub-grid chunk lands by relight, which the change
+//!   counts of `lit_stream` don't see, so `visible_per_shown` bounds the
+//!   changes from above by the relights of the build: see
+//!   `build_lit_vehicle`.
+//! - Each run ends with the fresh-solve check.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
@@ -443,17 +470,22 @@ impl<const LIT: bool, const COLORS: usize> VoxelWorldConfig for LampWorld<LIT, C
 /// With `LAMPS`, the materials of `lamp_emission(COLORS)` glow at level 15,
 /// which is `LAMP` alone when `COLORS` is 1. The terrain holds none of them,
 /// so only the voxels a scenario sets with them are lamps.
+///
+/// With `GLASS`, the glass materials of the vehicle hull are translucent, as
+/// `vehicle_hull::glass_materials` declares them, so that `vehicle_glass` can
+/// fly the hull with glass in it. The terrain holds none of them either.
 #[cfg(feature = "light_propagation")]
 #[derive(Resource, Clone, Default)]
 struct LitBenchWorld<
     const TERRAIN: u8,
     const LAMPS: bool = false,
     const COLORS: usize = 1,
+    const GLASS: bool = false,
 >;
 
 #[cfg(feature = "light_propagation")]
-impl<const TERRAIN: u8, const LAMPS: bool, const COLORS: usize> VoxelWorldConfig
-    for LitBenchWorld<TERRAIN, LAMPS, COLORS>
+impl<const TERRAIN: u8, const LAMPS: bool, const COLORS: usize, const GLASS: bool>
+    VoxelWorldConfig for LitBenchWorld<TERRAIN, LAMPS, COLORS, GLASS>
 {
     type MaterialIndex = u8;
     type ChunkUserBundle = ();
@@ -484,6 +516,14 @@ impl<const TERRAIN: u8, const LAMPS: bool, const COLORS: usize> VoxelWorldConfig
         } else {
             Vec::new()
         }
+    }
+
+    fn translucent_materials(&self) -> Vec<(Self::MaterialIndex, Translucency)> {
+        #[cfg(feature = "sub_grids")]
+        if GLASS {
+            return vehicle_hull::glass_materials();
+        }
+        Vec::new()
     }
 }
 
@@ -3672,7 +3712,7 @@ fn fragment_hull_cut(app: &mut App, prefix: &str, metrics: &mut Metrics) -> usiz
     let (hull, built) = spawn_hull::<FragmentWorld>(
         app,
         Transform::from_translation(FRAGMENT_HULL_AT),
-        None,
+        |position| vehicle_hull::hull_voxel(position, None),
     );
     let ready = settle_hull::<FragmentWorld>(app, hull);
     if ready != built.chunks.len() {
@@ -3908,22 +3948,22 @@ fn record_hull_publishes<C: VoxelWorldConfig>(
     publishes.chunks.extend(published);
 }
 
-/// Spawns a sub-grid at `transform` and builds the vehicle hull in it, with
-/// lamp voxels of the materials that `lamp` returns, when it is given.
-/// Returns the entity of the sub-grid and what the hull holds. The hull
-/// commits in the next frame.
+/// Spawns a sub-grid at `transform` and builds in it the vehicle hull whose
+/// voxels `voxel` returns, as `vehicle_hull::build` builds it. Returns the
+/// entity of the sub-grid and what the hull holds. The hull commits in the
+/// next frame.
 #[cfg(feature = "sub_grids")]
 fn spawn_hull<C: VoxelWorldConfig<MaterialIndex = u8>>(
     app: &mut App,
     transform: Transform,
-    lamp: Option<fn(IVec3) -> u8>,
+    voxel: impl Fn(IVec3) -> Option<u8> + Copy + Send + Sync + 'static,
 ) -> (Entity, vehicle_hull::Hull) {
     use bevy::ecs::system::RunSystemOnce;
     app.world_mut()
         .run_system_once(move |mut voxel_world: VoxelWorld<C>| {
             let hull = voxel_world.spawn_sub_grid(transform);
             let mut grid = voxel_world.grid_mut(Grid::SubGrid(hull)).unwrap();
-            (hull, vehicle_hull::build(&mut grid, lamp))
+            (hull, vehicle_hull::build(&mut grid, voxel))
         })
         .unwrap()
 }
@@ -3988,8 +4028,7 @@ fn add_vehicle<C: VoxelWorldConfig>(app: &mut App) {
         .add_systems(Last, record_hull_publishes::<C>);
 }
 
-/// Builds the vehicle hull in a new sub-grid at the start of its flight, with
-/// lamp voxels of the materials that `lamp` returns, when it is given. Runs
+/// Builds the vehicle hull in a new sub-grid at the start of its flight. Runs
 /// frames until the chunks of the hull are Ready, reports its solid voxels
 /// and Ready chunks under `prefix`, and returns the entity of the sub-grid.
 ///
@@ -3999,10 +4038,11 @@ fn add_vehicle<C: VoxelWorldConfig>(app: &mut App) {
 fn build_vehicle<C: VoxelWorldConfig<MaterialIndex = u8>>(
     app: &mut App,
     prefix: &str,
-    lamp: Option<fn(IVec3) -> u8>,
     metrics: &mut Metrics,
 ) -> Entity {
-    let (hull, built) = spawn_hull::<C>(app, vehicle_pose(false, 0), lamp);
+    let (hull, built) = spawn_hull::<C>(app, vehicle_pose(false, 0), |position| {
+        vehicle_hull::hull_voxel(position, None)
+    });
     let ready = settle_hull::<C>(app, hull);
     if ready != built.chunks.len() {
         eprintln!(
@@ -4185,7 +4225,7 @@ fn scenario_vehicle() -> Metrics {
     stream_in::<SineWorld>(&mut app);
 
     let mut metrics = Metrics::new();
-    let hull = build_vehicle::<SineWorld>(&mut app, prefix, None, &mut metrics);
+    let hull = build_vehicle::<SineWorld>(&mut app, prefix, &mut metrics);
 
     set_motion(&mut app, Some(hull), false);
     let times = timed_frames(&mut app, VEHICLE_PHASE_FRAMES as usize, |_| {});
@@ -4561,16 +4601,19 @@ impl<C: VoxelWorldConfig> BurstWatch for LightWatch<C> {
 ///
 /// The sites are on the top of the envelope and the floor of the cabin, in
 /// the middle of a chunk and against chunk faces. Each dig leaves the wall
-/// under it closed, so the hull stays enclosed. `lamp` is the function that
-/// gave the lamps of the hull their materials in `vehicle_hull::build`, so
-/// the edits read the hull as it was built.
+/// under it closed, so the hull stays enclosed. `voxel` returns the voxels
+/// of the hull as `vehicle_hull::build` built it, so the edits read the hull
+/// as it is. The block set on the surface is of the material `placed`, or of
+/// the surface material when `placed` is `None`.
 #[cfg(all(feature = "light_propagation", feature = "sub_grids"))]
-fn paced_hull_edits(lamp: fn(IVec3) -> u8) -> Vec<(IVec3, WorldVoxel<u8>)> {
-    let lamp = Some(lamp);
+fn paced_hull_edits(
+    voxel: impl Fn(IVec3) -> Option<u8>,
+    placed: Option<u8>,
+) -> Vec<(IVec3, WorldVoxel<u8>)> {
     let first_solid_down = |from: IVec3| {
         (0..=from.y)
             .map(|down| from - IVec3::Y * down)
-            .find(|position| vehicle_hull::hull_voxel(*position, lamp).is_some())
+            .find(|position| voxel(*position).is_some())
             .unwrap()
     };
     let top = vehicle_hull::MAX.y - 1;
@@ -4586,9 +4629,9 @@ fn paced_hull_edits(lamp: fn(IVec3) -> u8) -> Vec<(IVec3, WorldVoxel<u8>)> {
     ];
     let mut edits = Vec::new();
     for surface in surfaces {
-        let material = vehicle_hull::hull_voxel(surface, lamp).unwrap();
+        let material = voxel(surface).unwrap();
         let above = surface + IVec3::Y;
-        edits.push((above, WorldVoxel::Solid(material)));
+        edits.push((above, WorldVoxel::Solid(placed.unwrap_or(material))));
         edits.push((above, WorldVoxel::Air));
         edits.push((surface, WorldVoxel::Air));
         edits.push((surface, WorldVoxel::Solid(material)));
@@ -4604,38 +4647,210 @@ struct VehicleLitRun {
     edits: Vec<EditRun>,
 }
 
-/// Runs `vehicle_lit` with white lamps, and `vehicle_lit_3_colors`, where
-/// each lamp of the hull takes one of three light colours by a hash of its
-/// position. The world itself holds no lamps. The two rows run interleaved
-/// `runs` times so background load weighs on each alike, and the runs of each
-/// row are summed up as `run_repeatedly` sums the runs of a scenario.
-/// `vehicle_lit_run` makes each run and checks its gates.
+/// Mesh assets modified since the scenario last read the count. While no
+/// edit lands, the only meshes modified are blended meshes sorted again for
+/// the camera: the first sort of a mesh copies it into a new asset instead.
+#[cfg(all(feature = "light_propagation", feature = "sub_grids"))]
+#[derive(Resource, Default)]
+struct MeshRewrites(u64);
+
+#[cfg(all(feature = "light_propagation", feature = "sub_grids"))]
+fn count_mesh_rewrites(
+    mut rewrites: ResMut<MeshRewrites>,
+    mut events: MessageReader<AssetEvent<Mesh>>,
+) {
+    rewrites.0 += events
+        .read()
+        .filter(|event| matches!(event, AssetEvent::Modified { .. }))
+        .count() as u64;
+}
+
+/// Builds the hull whose voxels `voxel` returns in a new sub-grid at the
+/// start of its flight, in the lit world `C`, and runs frames until its
+/// chunks are Ready and light is settled. Returns the entity of the
+/// sub-grid.
+///
+/// It reports under `prefix`:
+///
+/// - `solid_voxels` and `ready_chunks`, as `build_vehicle` reports them.
+/// - `hull_relit_ms`: the time from building the hull to the frame from
+///   which its chunks stayed Ready and light stayed settled for
+///   `SETTLE_FRAMES` frames.
+/// - `build.solves`, `build.relights`, `build.sub_grid_relights`,
+///   `build.sub_grid_chunk_solves` and `build.max_main_thread_us`: the light
+///   work of the build, and the most main thread light took in one of its
+///   frames.
+/// - `visible_per_shown`: the relights of hull chunks beyond the first
+///   relight of each, per Ready chunk. It bounds from above the frames in
+///   which a chunk of the hull changed the light it shows after it first
+///   showed light, which `lit_stream` reports under the same name.
+///
+/// The light of a new sub-grid chunk lands by relight, not from its chunk
+/// task, so the change counts of `lit_stream` never see it arrive. That is
+/// why `visible_per_shown` counts relights instead.
+#[cfg(all(feature = "light_propagation", feature = "sub_grids"))]
+fn build_lit_vehicle<C: VoxelWorldConfig<MaterialIndex = u8>>(
+    app: &mut App,
+    prefix: &str,
+    voxel: impl Fn(IVec3) -> Option<u8> + Copy + Send + Sync + 'static,
+    metrics: &mut Metrics,
+) -> Entity {
+    let mut watch = LightWatch::<C>::new(app);
+    watch.start("build");
+    let start = Instant::now();
+    let (hull, built) = spawn_hull::<C>(app, vehicle_pose(false, 0), voxel);
+    let mut settled_from: Option<(u32, f64)> = None;
+    for frame in 0..MAX_FRAMES {
+        app.update();
+        watch.frame(app);
+        let (chunks, ready) = hull_chunks::<C>(app, hull);
+        if chunks > 0 && ready == chunks && light_is_settled::<C>(app) {
+            settled_from.get_or_insert((frame, start.elapsed().as_secs_f64() * 1000.0));
+        } else {
+            settled_from = None;
+        }
+        if settled_from.is_some_and(|(first, _)| frame - first >= SETTLE_FRAMES) {
+            break;
+        }
+    }
+    let relit_ms = settled_from.map_or_else(
+        || {
+            eprintln!("{prefix}: the hull didn't settle in {MAX_FRAMES} frames");
+            f64::INFINITY
+        },
+        |(_, ms)| ms,
+    );
+    let ready = hull_chunks::<C>(app, hull).1;
+    if ready != built.chunks.len() {
+        eprintln!(
+            "{prefix}: {ready} hull chunks are Ready, but the hull should have {}",
+            built.chunks.len()
+        );
+    }
+
+    let work = watch.in_phase("build");
+    // Each chunk needs one relight to show its first light, and each relight
+    // after that changes what the chunk shows in one frame at most.
+    let shown = ready.max(1) as f64;
+    let after_first = (work.sub_grid_relights as f64 - shown).max(0.0);
+    let mut put = |name: &str, value: f64| {
+        metrics.insert(format!("{prefix}.{name}"), value);
+    };
+    put("solid_voxels", built.solid_voxels as f64);
+    put("ready_chunks", ready as f64);
+    put("hull_relit_ms", relit_ms);
+    put("build.solves", work.solves as f64);
+    put("build.relights", work.relights as f64);
+    put("build.sub_grid_relights", work.sub_grid_relights as f64);
+    put(
+        "build.sub_grid_chunk_solves",
+        work.sub_grid_chunk_solves as f64,
+    );
+    put("build.max_main_thread_us", work.main_thread_us);
+    put("visible_per_shown", after_first / shown);
+    hull
+}
+
+/// Runs three rows of the vehicle hull, interleaved `runs` times so that
+/// background load weighs on each alike:
+///
+/// - `vehicle_lit`, with white lamps;
+/// - `vehicle_lit_3_colors`, where each lamp of the hull takes one of three
+///   light colours by a hash of its position;
+/// - `vehicle_glass`, with white lamps and the glass of
+///   `vehicle_hull::glass_hull_voxel`, whose paced edits set coloured glass
+///   on the surface.
+///
+/// The world itself holds no lamps. The runs of each row are summed up as
+/// `run_repeatedly` sums the runs of a scenario. `vehicle_lit_run` makes
+/// each run and checks its gates.
 ///
 /// The paced edits gate on their runs summed up by `edit_medians`, reported
-/// as `put_edits` reports them under `{row}.paced`. In white, the last light
-/// change of each edit lands within `EDIT_FRAMES_GATE` frames. In the
-/// coloured row, it lands within `EDIT_FRAMES_GATE` frames, or within the
-/// frames of white for the same edit where those are more. In both rows,
-/// light takes at most `EDIT_MAIN_THREAD_GATE_US` of main thread in any
-/// frame, as the median over the runs. Each edit that misses counts once in
-/// the `gate_failures` of its row.
+/// as `put_edits` reports them under `{row}.paced`. In white and in glass,
+/// the last light change of each edit lands within `EDIT_FRAMES_GATE`
+/// frames. In the coloured row, it lands within `EDIT_FRAMES_GATE` frames,
+/// or within the frames of white for the same edit where those are more. In
+/// every row, light takes at most `EDIT_MAIN_THREAD_GATE_US` of main thread
+/// in any frame, as the median over the runs. Each edit that misses counts
+/// once in the `gate_failures` of its row.
+///
+/// `vehicle_glass` also holds to `vehicle_lit` by `VEHICLE_GLASS_CAPS`, as a
+/// translucent row holds to its opaque twin. Light takes at most
+/// `EDIT_MAIN_THREAD_GATE_US` of main thread in a frame of each phase in
+/// which the hull only moves, as the median over the runs. A frame of the
+/// build passes that limit or `VEHICLE_GLASS_BUILD_MAIN_THREAD_CAP`.
 #[cfg(all(feature = "light_propagation", feature = "sub_grids"))]
 fn scenario_vehicle_lit_rows(runs: usize) -> Metrics {
-    let mut white = Vec::new();
-    let mut three = Vec::new();
+    let (mut white, mut three, mut glass) = (Vec::new(), Vec::new(), Vec::new());
     for _ in 0..runs {
-        white.push(vehicle_lit_run::<1>("vehicle_lit"));
-        three.push(vehicle_lit_run::<3>("vehicle_lit_3_colors"));
+        white.push(vehicle_lit_run::<1, false>("vehicle_lit"));
+        three.push(vehicle_lit_run::<3, false>("vehicle_lit_3_colors"));
+        glass.push(vehicle_lit_run::<1, true>("vehicle_glass"));
     }
     let mut metrics = Metrics::new();
-    let white = put_vehicle_lit("vehicle_lit", &white, None, &mut metrics);
-    let limits: Vec<u32> = white
+    let white_edits = put_vehicle_lit("vehicle_lit", &white, None, &mut metrics);
+    let limits: Vec<u32> = white_edits
         .iter()
         .map(|edit| edit.frames.max(EDIT_FRAMES_GATE))
         .collect();
     put_vehicle_lit("vehicle_lit_3_colors", &three, Some(&limits), &mut metrics);
+
+    let (row, twin) = ("vehicle_glass", "vehicle_lit");
+    put_vehicle_lit(row, &glass, None, &mut metrics);
+    let runs_of = |runs: &[VehicleLitRun]| -> Vec<Metrics> {
+        runs.iter().map(|run| run.metrics.clone()).collect()
+    };
+    let (glass, white) = (runs_of(&glass), runs_of(&white));
+    twin_gates(&mut metrics, row, twin, &glass, &white, &VEHICLE_GLASS_CAPS);
+    for phase in ["hover", "flight", "tumble"] {
+        let name = format!("{phase}.max_main_thread_us");
+        median_gate(&mut metrics, row, &name, EDIT_MAIN_THREAD_GATE_US);
+    }
+
+    // The relights of the whole hull land in one frame of the build, which
+    // takes more than 1 ms of main thread in `vehicle_lit` too, so the build
+    // also passes within its ratio to `vehicle_lit`, as coloured `caves`
+    // passes within its ratio to white.
+    let name = "build.max_main_thread_us";
+    let key = format!("{row}.{name}");
+    let ratios: Vec<f64> = glass
+        .iter()
+        .zip(&white)
+        .map(|(glass, white)| glass[&key] / white[&format!("{twin}.{name}")])
+        .collect();
+    let ratio = percentile(&ratios, 0.5);
+    metrics.insert(format!("{key}_to_opaque"), ratio);
+    let (median, most) = (metrics[&key], VEHICLE_GLASS_BUILD_MAIN_THREAD_CAP);
+    if median > EDIT_MAIN_THREAD_GATE_US && (ratio > most || ratio.is_nan()) {
+        eprintln!(
+            "{row}: {name} is {median:.0}, over {EDIT_MAIN_THREAD_GATE_US}, \
+             and {ratio:.3} of {twin}, over {most}"
+        );
+        *metrics.entry(format!("{row}.gate_failures")).or_default() += 1.0;
+    }
     metrics
 }
+
+/// The most the main thread of a frame of the build of `vehicle_glass` may
+/// be as a ratio to `vehicle_lit`, the median of the ratios of each run,
+/// where it is over `EDIT_MAIN_THREAD_GATE_US`.
+#[cfg(all(feature = "light_propagation", feature = "sub_grids"))]
+const VEHICLE_GLASS_BUILD_MAIN_THREAD_CAP: f64 = 1.4;
+
+/// The caps of `vehicle_glass` to `vehicle_lit`: see `twin_gates`.
+///
+/// The relights of the edits every frame depend on how many edits a chunk
+/// task or relight gathers before it starts, which varies with timing, so
+/// their cap takes the margin of a time.
+#[cfg(all(feature = "light_propagation", feature = "sub_grids"))]
+const VEHICLE_GLASS_CAPS: TwinCaps = TwinCaps {
+    counts: &[
+        ("build.solves", 1.25),
+        ("paced.mean_relights", 1.35),
+        ("edited.relights", 1.15),
+    ],
+    times: &[("hull_relit_ms", 1.75)],
+};
 
 /// Puts the summary of the runs `runs` of a `vehicle_lit` row into `metrics`
 /// under `prefix`. Their metrics are summed up as `run_repeatedly` sums them
@@ -4669,9 +4884,11 @@ fn put_vehicle_lit(
 /// for one run of a `vehicle_lit` row under `prefix`.
 ///
 /// The lamps are white when `COLORS` is 1. With more, each lamp takes one of
-/// that many light colours, as `lamp_material` picks. The hull is built by
-/// voxel edits, and its light and tag map settle before timing starts: see
-/// `settle_tag_map`. It hovers for `VEHICLE_HOVER_FRAMES`, then flies and
+/// that many light colours, as `lamp_material` picks. With `GLASS`, the hull
+/// holds the glass of `vehicle_hull::glass_hull_voxel`, and its paced edits
+/// set `vehicle_hull::DOOR_GLASS` on the surface. The hull is built by voxel
+/// edits, as `build_lit_vehicle` builds and reports it, and its light and
+/// tag map settle before timing starts: see `settle_tag_map`. It hovers for `VEHICLE_HOVER_FRAMES`, then flies and
 /// tumbles as in `vehicle`. Still tumbling, it takes the edits of
 /// `paced_hull_edits` one at a time, with frames paced at 60 a second as in
 /// `edits_lit`, and then an edit every frame as in `vehicle`.
@@ -4682,6 +4899,8 @@ fn put_vehicle_lit(
 ///   `LightWatch::report_tag_map` reports: the entries of the tag map, the
 ///   entries written per frame, full rewrites, upkeep per frame, and the
 ///   slots that world chunks of air around the hull hold.
+/// - For each phase with no edits, `mesh_rewrites_per_frame`: the blended
+///   meshes sorted again per frame, as `MeshRewrites` counts them.
 /// - For each phase with no edits, the sub-grid solves and relights it
 ///   started, and the most main thread light took in a frame.
 /// - For the paced edits, their frames and time to publish, counting the
@@ -4696,23 +4915,37 @@ fn put_vehicle_lit(
 /// no tag map entry is written while it hovers. Each solve, relight and entry
 /// written counts once. While the hull tumbles, its entries written per frame
 /// and the slots of the air chunks stay within `VEHICLE_TAG_MAP_GATES`, and
-/// each one over counts once. The paced edits gate once the runs of the row
-/// are summed up: see `scenario_vehicle_lit_rows`. The edits every frame
-/// have no gate, and no timing has a threshold.
+/// each one over counts once. With `GLASS`, the run ends with the
+/// fresh-solve check and holds `GLASS_GATES`, as `glass_gates` checks them.
+/// The paced edits gate once the runs of the row are summed up: see
+/// `scenario_vehicle_lit_rows`. The edits every frame have no gate, and no
+/// timing has a threshold.
 #[cfg(all(feature = "light_propagation", feature = "sub_grids"))]
-fn vehicle_lit_run<const COLORS: usize>(prefix: &str) -> VehicleLitRun {
-    type Lit<const N: usize> = LitBenchWorld<SINE, true, N>;
+fn vehicle_lit_run<const COLORS: usize, const GLASS: bool>(
+    prefix: &str,
+) -> VehicleLitRun {
+    type Lit<const N: usize, const G: bool> = LitBenchWorld<SINE, true, N, G>;
     let lamp: fn(IVec3) -> u8 = |position| lamp_material(position, COLORS);
-    let mut app = build_app(Lit::<COLORS>::default());
-    add_vehicle::<Lit<COLORS>>(&mut app);
-    stream_in::<Lit<COLORS>>(&mut app);
-    settle_light::<Lit<COLORS>>(&mut app);
+    let voxel = move |position| {
+        if GLASS {
+            vehicle_hull::glass_hull_voxel(position, Some(lamp))
+        } else {
+            vehicle_hull::hull_voxel(position, Some(lamp))
+        }
+    };
+    let mut app = build_app(Lit::<COLORS, GLASS>::default());
+    add_vehicle::<Lit<COLORS, GLASS>>(&mut app);
+    app.init_resource::<MeshRewrites>()
+        .add_systems(Last, count_mesh_rewrites);
+    stream_in::<Lit<COLORS, GLASS>>(&mut app);
+    settle_light::<Lit<COLORS, GLASS>>(&mut app);
 
     let mut metrics = Metrics::new();
-    let hull = build_vehicle::<Lit<COLORS>>(&mut app, prefix, Some(lamp), &mut metrics);
-    settle_light::<Lit<COLORS>>(&mut app);
-    settle_tag_map::<Lit<COLORS>>(&mut app);
-    let mut watch = LightWatch::<Lit<COLORS>>::new(&app);
+    let hull =
+        build_lit_vehicle::<Lit<COLORS, GLASS>>(&mut app, prefix, voxel, &mut metrics);
+    settle_light::<Lit<COLORS, GLASS>>(&mut app);
+    settle_tag_map::<Lit<COLORS, GLASS>>(&mut app);
+    let mut watch = LightWatch::<Lit<COLORS, GLASS>>::new(&app);
 
     let mut still = 0;
     for (name, motion, frames) in [
@@ -4722,8 +4955,14 @@ fn vehicle_lit_run<const COLORS: usize>(prefix: &str) -> VehicleLitRun {
     ] {
         set_motion(&mut app, motion.map(|_| hull), motion == Some(true));
         watch.start(name);
+        app.world_mut().resource_mut::<MeshRewrites>().0 = 0;
         let times = timed_frames(&mut app, frames as usize, |app| watch.frame(app));
         frame_metrics(&format!("{prefix}.{name}"), &times, &mut metrics);
+        let rewrites = app.world().resource::<MeshRewrites>().0;
+        metrics.insert(
+            format!("{prefix}.{name}.mesh_rewrites_per_frame"),
+            rewrites as f64 / frames as f64,
+        );
         still += watch.report_still(prefix, name, &mut metrics);
         watch.report_tag_map(prefix, name, &mut metrics);
     }
@@ -4749,8 +4988,8 @@ fn vehicle_lit_run<const COLORS: usize>(prefix: &str) -> VehicleLitRun {
         hull: Some(hull),
         chunks: Vec::new(),
     };
-    let mut state = SystemState::<VoxelWorld<Lit<COLORS>>>::new(app.world_mut());
-    let edits = paced_hull_edits(lamp);
+    let mut state = SystemState::<VoxelWorld<Lit<COLORS, GLASS>>>::new(app.world_mut());
+    let edits = paced_hull_edits(voxel, GLASS.then_some(vehicle_hull::DOOR_GLASS));
     let mut times = Vec::new();
     let mut runs = Vec::new();
     let mut frames_to_publish = Vec::new();
@@ -4857,7 +5096,7 @@ fn vehicle_lit_run<const COLORS: usize>(prefix: &str) -> VehicleLitRun {
     watch.report_tag_map(prefix, "paced", &mut metrics);
 
     watch.start("edited");
-    edit_vehicle_every_frame::<Lit<COLORS>>(
+    edit_vehicle_every_frame::<Lit<COLORS, GLASS>>(
         &mut app,
         hull,
         &format!("{prefix}.edited"),
@@ -4868,10 +5107,15 @@ fn vehicle_lit_run<const COLORS: usize>(prefix: &str) -> VehicleLitRun {
     watch.report_until_settled(prefix, "edited", &mut metrics);
     watch.report_tag_map(prefix, "edited", &mut metrics);
 
-    metrics.insert(
-        format!("{prefix}.gate_failures"),
-        (still as usize + hovered as usize + over.len()) as f64,
-    );
+    let failures = (still as usize + hovered as usize + over.len()) as f64;
+    if GLASS {
+        // `glass_gates` counts its own misses in `gate_failures`, so the
+        // misses above are added after it.
+        glass_gates::<Lit<COLORS, GLASS>>(&app, prefix, false, &mut metrics);
+    }
+    *metrics
+        .entry(format!("{prefix}.gate_failures"))
+        .or_default() += failures;
     VehicleLitRun {
         metrics,
         edits: runs,
@@ -5782,10 +6026,10 @@ fn summarise_twins(rows: &[Metrics], twins: &[Metrics]) -> Metrics {
     metrics
 }
 
-/// Holds the translucent row `row` to its opaque twin by `caps`, in
-/// `metrics`, which holds both rows summed up. The lists `rows` and `twins`
-/// hold the runs of each in the order they ran, interleaved, so that run `i`
-/// of each saw the same load.
+/// Holds the translucent row `row` to its opaque twin, the row `twin`, by
+/// `caps`, in `metrics`, which holds both rows summed up. The lists `rows`
+/// and `twins` hold the runs of each in the order they ran, interleaved, so
+/// that run `i` of each saw the same load.
 ///
 /// The ratio of each metric of `caps` is reported as `<name>_to_opaque`.
 /// Each ratio over its cap, or not a number, counts in the `gate_failures`
@@ -5796,11 +6040,11 @@ fn summarise_twins(rows: &[Metrics], twins: &[Metrics]) -> Metrics {
 fn twin_gates(
     metrics: &mut Metrics,
     row: &str,
+    twin: &str,
     rows: &[Metrics],
     twins: &[Metrics],
     caps: &TwinCaps,
 ) {
-    let twin = twin_of(row);
     metrics.entry(format!("{row}.gate_failures")).or_default();
     let put = |metrics: &mut Metrics, name: &str, ratio: f64, most: f64| {
         metrics.insert(format!("{row}.{name}_to_opaque"), ratio);
@@ -5846,7 +6090,7 @@ fn scenario_glass_unlit<const SCENE: u8>(
         ));
     }
     let mut metrics = summarise_twins(&rows, &twins);
-    twin_gates(&mut metrics, row, &rows, &twins, caps);
+    twin_gates(&mut metrics, row, &twin, &rows, &twins, caps);
     metrics
 }
 
@@ -5932,7 +6176,7 @@ fn scenario_glass_stream<const SCENE: u8>(
         rows.push(glass_stream_run::<SCENE, true>(row));
     }
     let mut metrics = summarise_twins(&rows, &twins);
-    twin_gates(&mut metrics, row, &rows, &twins, caps);
+    twin_gates(&mut metrics, row, &twin, &rows, &twins, caps);
     stream_main_thread_gates(&mut metrics, row);
     metrics
 }
@@ -6003,7 +6247,7 @@ fn scenario_cathedral_edits(row: &str, runs: usize, caps: &TwinCaps) -> Metrics 
             .entry(format!("{prefix}.gate_failures"))
             .or_default() += failures as f64;
     }
-    twin_gates(&mut metrics, row, &rows, &twins, caps);
+    twin_gates(&mut metrics, row, &twin, &rows, &twins, caps);
     stream_main_thread_gates(&mut metrics, row);
     metrics
 }
@@ -6099,7 +6343,7 @@ fn scenario_cathedral_fly(row: &str, runs: usize, caps: &TwinCaps) -> Metrics {
         rows.push(cathedral_fly_run::<true>(row));
     }
     let mut metrics = summarise_twins(&rows, &twins);
-    twin_gates(&mut metrics, row, &rows, &twins, caps);
+    twin_gates(&mut metrics, row, &twin, &rows, &twins, caps);
     stream_main_thread_gates(&mut metrics, row);
     for prefix in [row, &twin] {
         median_gate(
@@ -6286,7 +6530,7 @@ fn compare(before: &Metrics, after: &Metrics) -> bool {
 ///
 /// A side lacking either metric prints `-`, so a ratio between scenarios only
 /// the after build runs still shows. A pair neither side has prints nothing.
-const RATIO_LINES: [(&str, &str); 14] = [
+const RATIO_LINES: [(&str, &str); 16] = [
     (
         "stream_in_lod_colored.coarse_solve_us_per_chunk",
         "stream_in_lod_lamps.coarse_solve_us_per_chunk",
@@ -6326,6 +6570,11 @@ const RATIO_LINES: [(&str, &str); 14] = [
     (
         "forest_lit.solves_per_arrival",
         "forest_lit_opaque.solves_per_arrival",
+    ),
+    ("vehicle_glass.build.solves", "vehicle_lit.build.solves"),
+    (
+        "vehicle_glass.paced.mean_relights",
+        "vehicle_lit.paced.mean_relights",
     ),
     (
         "lake_lit.solves_per_arrival",

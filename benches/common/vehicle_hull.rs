@@ -6,6 +6,15 @@
 //! thick, joined to the envelope through its roof, whose cabin is closed
 //! but for a door-sized opening in one side wall. Every voxel comes from
 //! [`hull_voxel`], so the hull is the same in every run.
+//!
+//! [`glass_hull_voxel`] gives the same hull with glass in it: coloured glass
+//! fills the door, and a band of clear windows runs round the middle of the
+//! envelope. A world that flies it declares the materials of
+//! [`glass_materials`] translucent.
+
+// Only the lit rows fly the hull with glass, so a build without
+// `light_propagation` leaves the glass items unused.
+#![allow(dead_code)]
 
 use std::collections::HashSet;
 
@@ -18,6 +27,15 @@ pub const ENVELOPE: u8 = 0;
 
 /// The material of the gondola's voxels.
 pub const GONDOLA: u8 = 1;
+
+/// The material of the glass in the door of the gondola, in the hull of
+/// [`glass_hull_voxel`]. It is above every material that the vehicle
+/// scenarios set in the hull by their edits.
+pub const DOOR_GLASS: u8 = 240;
+
+/// The material of the windows round the envelope, in the hull of
+/// [`glass_hull_voxel`].
+pub const WINDOW_GLASS: u8 = 241;
 
 /// How thick the envelope's and the gondola's walls are, in voxels.
 pub const WALL: i32 = 3;
@@ -54,8 +72,37 @@ const CABIN_TOP: i32 = 34;
 const DOOR_MIN: IVec3 = IVec3::new(36, 15, 126);
 const DOOR_MAX: IVec3 = IVec3::new(39, 19, 129);
 
-/// Where [`build`] places lamp voxels when it is given `lamp`: under the roof
-/// of the cabin, one towards each end.
+/// The sRGB colour of [`DOOR_GLASS`].
+const DOOR_COLOR: [f32; 3] = [1.0, 0.55, 0.2];
+
+/// Returns the translucent materials of the hull of [`glass_hull_voxel`]:
+/// the door glass blended with a coloured light filter that dims light by a
+/// level a voxel, and the window glass blended and clear.
+pub fn glass_materials() -> Vec<(u8, Translucency)> {
+    let [red, green, blue] = DOOR_COLOR;
+    let door = LightFilter::dim(1.0).with_color(Color::srgb(red, green, blue));
+    vec![
+        (DOOR_GLASS, Translucency::blended().with_light_filter(door)),
+        (
+            WINDOW_GLASS,
+            Translucency::blended().with_light_filter(LightFilter::dim(0.0)),
+        ),
+    ]
+}
+
+/// The windows of [`glass_hull_voxel`] fill the envelope wall from this z,
+/// inclusive, to [`WINDOWS_END`], exclusive: a band 16 voxels wide round the
+/// middle of the envelope, above the gondola.
+const WINDOWS_START: i32 = 120;
+const WINDOWS_END: i32 = 136;
+
+/// How many sectors the band of windows splits into round the long axis of
+/// the envelope. Every other sector holds a window, and the sectors between
+/// them stay envelope, so the band reads as separate panes on a curve.
+const WINDOW_SECTORS: f32 = 16.0;
+
+/// Where [`hull_voxel`] places lamp voxels when it is given `lamp`: under
+/// the roof of the cabin, one towards each end.
 pub const LAMPS: [IVec3; 2] = [IVec3::new(48, 33, 116), IVec3::new(48, 33, 140)];
 
 /// What [`build`] put in the sub-grid.
@@ -92,19 +139,42 @@ pub fn hull_voxel(position: IVec3, lamp: Option<fn(IVec3) -> u8>) -> Option<u8> 
     .then_some(GONDOLA)
 }
 
-/// Fills `grid` with the hull and returns what it put there.
+/// Returns the material of the voxel at `position` in the hull of
+/// [`hull_voxel`] with glass in it, or `None` where it holds air.
 ///
-/// With `lamp`, the voxels at [`LAMPS`] hold the materials that `lamp`
-/// returns for them.
+/// [`DOOR_GLASS`] fills the door of the gondola, so the cabin is closed. The
+/// envelope wall holds [`WINDOW_GLASS`] through its whole thickness in every
+/// other sector of the band of windows, so sky light passes the windows into
+/// the envelope. The windows face every way round the curve, so their
+/// blended faces sort again as the hull turns.
+pub fn glass_hull_voxel(position: IVec3, lamp: Option<fn(IVec3) -> u8>) -> Option<u8> {
+    let in_box =
+        |min: IVec3, max: IVec3| position.cmpge(min).all() && position.cmplt(max).all();
+    if in_box(DOOR_MIN, DOOR_MAX) {
+        return Some(DOOR_GLASS);
+    }
+    let material = hull_voxel(position, lamp)?;
+    let centre = position.as_vec3() + 0.5 - CENTRE;
+    let angle = centre.y.atan2(centre.x).rem_euclid(std::f32::consts::TAU);
+    let sector = (angle / std::f32::consts::TAU * WINDOW_SECTORS) as i32;
+    let window = material == ENVELOPE
+        && (WINDOWS_START..WINDOWS_END).contains(&position.z)
+        && position.y >= GONDOLA_MAX.y
+        && sector % 2 == 0;
+    Some(if window { WINDOW_GLASS } else { material })
+}
+
+/// Fills `grid` with the hull whose voxels `voxel` returns, [`hull_voxel`]
+/// or [`glass_hull_voxel`], and returns what it put there.
 ///
 /// `build` sets voxels and removes none, so `grid` is best an empty sub-grid.
 /// The voxels commit in the next `PreUpdate`.
 pub fn build<C: VoxelWorldConfig<MaterialIndex = u8>>(
     grid: &mut GridVoxelsMut<C>,
-    lamp: Option<fn(IVec3) -> u8>,
+    voxel: impl Fn(IVec3) -> Option<u8> + Copy,
 ) -> Hull {
-    grid.set_voxels_in(MIN, MAX, |position| {
-        hull_voxel(position, lamp).map(WorldVoxel::Solid)
+    grid.set_voxels_in(MIN, MAX, move |position| {
+        voxel(position).map(WorldVoxel::Solid)
     });
     let mut hull = Hull {
         solid_voxels: 0,
@@ -114,7 +184,7 @@ pub fn build<C: VoxelWorldConfig<MaterialIndex = u8>>(
         for y in MIN.y..MAX.y {
             for z in MIN.z..MAX.z {
                 let position = IVec3::new(x, y, z);
-                if hull_voxel(position, lamp).is_some() {
+                if voxel(position).is_some() {
                     hull.solid_voxels += 1;
                     hull.chunks.extend(chunks_holding(position));
                 }
