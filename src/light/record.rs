@@ -202,7 +202,7 @@ const BLOCKED: u8 = 255;
 
 /// Returns a drop of `levels` in sixteenths of a level, as
 /// [`ColumnFilters::Summed`] keeps it, or [`BLOCKED`] past what a byte holds.
-fn sum_of_levels(levels: f32) -> u8 {
+pub(crate) fn sum_of_levels(levels: f32) -> u8 {
     let sixteenths = (levels * 16.0).round();
     if sixteenths >= BLOCKED as f32 {
         BLOCKED
@@ -213,7 +213,7 @@ fn sum_of_levels(levels: f32) -> u8 {
 
 /// Returns the levels a sum of `sixteenths` drops, infinite for
 /// [`BLOCKED`].
-fn levels_of_sum(sixteenths: u8) -> f32 {
+pub(crate) fn levels_of_sum(sixteenths: u8) -> f32 {
     if sixteenths == BLOCKED {
         f32::INFINITY
     } else {

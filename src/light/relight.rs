@@ -2009,12 +2009,12 @@ impl<C: VoxelWorldConfig> Relights<C> {
             if alive {
                 // Only the world's chunks have sky probes and a sky record.
                 let world = world_position(&key);
-                let old_filters = source == Source::ChunkTask
-                    && world.is_some()
+                let refiltered = source == Source::ChunkTask
                     && landing.solved.generation < settings.task.filter_generation;
-                if let (true, Some(data)) = (old_filters, &published) {
+                if let (true, Some(data)) = (refiltered, &published) {
                     refilter_landing(&mut landing.solved, data, &settings.task);
                 }
+                let old_filters = refiltered && world.is_some();
                 if source == Source::ChunkTask
                     && (landing.solved.generation < settings.task.sky_generation
                         || old_filters)
@@ -2331,8 +2331,10 @@ enum Queue {
     Settings,
 }
 
-/// Gives the light `solved` of a chunk task for a world chunk the inputs of its published voxels under `settings`, for a task that
-/// started before the light filters of the world changed.
+/// Gives the light `solved` of a chunk task the inputs of its published
+/// voxels under `settings`, for a task that started before the light filters
+/// of the world changed. A sub-grid chunk publishes its voxel edits over air,
+/// so its inputs come out as its edits give them.
 ///
 /// The inputs are read again from `data`, the voxels the task published, at
 /// a cost that grows with the voxels of the chunk. Such tasks are only those

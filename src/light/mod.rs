@@ -765,14 +765,19 @@ fn edit_systems<C: VoxelWorldConfig>() -> ScheduleConfigs<ScheduleSystem> {
 ///   settings relight too. Before it, the world chunks of the world view take
 ///   their new light filters (see [`refilter`]), the sky record forgets every
 ///   position holding a light filter, and the column answers of the loaded
-///   chunks are worked out again. The forgotten positions refill as sky
+///   chunks are worked out again. The sub-grid chunks holding a translucent
+///   voxel, and the line records of their sub-grids, are rebuilt from their
+///   voxel edits. The forgotten positions refill as sky
 ///   probes read them again. A first light filter with a colour, or the last
 ///   one losing it, switches the world between white and coloured light.
 ///   The change also solves again the coarse chunks whose light read a
 ///   material whose filter changed.
 /// - Making a material translucent or opaque changes which voxels block
 ///   light, which only the voxels tell. The chunks holding a solid voxel
-///   generate again, and light starts over as after `reset_light`.
+///   generate again, and light starts over as after `reset_light`. Every
+///   sub-grid chunk and line record is rebuilt from the voxel edits first,
+///   so the relights read the new inputs before the chunk tasks of the
+///   sub-grid chunks land.
 /// - A change of precision or slot capacity also replaces the light texture
 ///   of the world: see
 ///   [`LightRoute::replace_texture`](route::LightRoute::replace_texture).
@@ -889,6 +894,7 @@ pub(crate) fn follow_config<C: VoxelWorldConfig>(
             config.sub_grid_sky,
             &edits,
             sub_grids.as_deref(),
+            &settings.task.filters,
         );
         for key in keys {
             work.trigger_again(key);
@@ -975,6 +981,14 @@ pub(crate) fn follow_config<C: VoxelWorldConfig>(
         filter::FilterChange::None => {}
         filter::FilterChange::Filters => {
             refilter(settings, &old.filters, &chunk_map, &edits);
+            #[cfg(feature = "sub_grids")]
+            sub_grid::enclosure::follow_filters::<C>(
+                &settings.view,
+                &edits,
+                &settings.task.filters,
+                &settings.task.emission,
+                false,
+            );
             let mut record = settings.record.lock().unwrap();
             record.forget_filtered();
             if let Some(probes) = probes.as_mut() {
@@ -994,6 +1008,16 @@ pub(crate) fn follow_config<C: VoxelWorldConfig>(
         // The chunks holding the material generate again, which works out
         // their inputs, so light starts over as after `reset_light`.
         filter::FilterChange::Materials => {
+            // Sub-grid chunks run their chunk tasks again too, but the
+            // relights of the reset read their inputs before those land.
+            #[cfg(feature = "sub_grids")]
+            sub_grid::enclosure::follow_filters::<C>(
+                &settings.view,
+                &edits,
+                &settings.task.filters,
+                &settings.task.emission,
+                true,
+            );
             if let Some(probes) = probes.as_mut() {
                 probes.filters = settings.task.filters.clone();
             }

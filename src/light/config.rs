@@ -613,41 +613,58 @@ fn first_warning_for(name: &str) -> bool {
     true
 }
 
-/// What sky a sub-grid's faces show, from
+/// What sky the faces of a sub-grid show, from
 /// [`LightPropagation::sub_grid_sky`].
 ///
-/// A sub-grid's voxels never shade the world's light, so the world's sky
-/// and lamps alone light a closed cabin's inside as brightly as the open air
-/// around it.
+/// The voxels of a sub-grid never shade the light of the world, so the sky
+/// and lamps of the world alone light the inside of a closed cabin as
+/// brightly as the open air around it.
 #[cfg(feature = "sub_grids")]
 #[derive(Reflect, Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum SubGridSky {
-    /// The world's sky, capped by the sub-grid's enclosure. A voxel of the
-    /// sub-grid has direct sky where any of the six lines along the
-    /// sub-grid's axes from it leaves the sub-grid without meeting one of its
-    /// voxels, and sky spreads from there with the world's `sky_reach`,
-    /// `precision` and `shape`. So a closed cabin is dark inside under an
+    /// The sky of the world, capped by the enclosure of the sub-grid. A voxel
+    /// of the sub-grid has direct sky where any of the six lines along the
+    /// axes of the sub-grid from it leaves the sub-grid without meeting an
+    /// opaque voxel. Sky spreads from there with the `sky_reach`, `precision`
+    /// and `shape` of the world. So a closed cabin is dark inside under an
     /// open sky, and its doorway fades inward the way a cave mouth does.
     /// Which way up the sub-grid is changes nothing, so turning it solves
     /// nothing.
     ///
-    /// The enclosure caps the world's voxel light the same way, so a world
-    /// lamp outside a closed cabin lights its outside and not its inside.
-    /// The cap says how open a voxel is to the outside, not which way, so
-    /// light from a world lamp beside the cabin still shows under an opening
-    /// in its roof. With sky light off no enclosure is solved, and the
-    /// world's voxel light shows inside as it does under `World`.
+    /// A line passes translucent voxels, and their light filters drop it.
+    /// The direct sky of a line through glass drops by the summed drops of
+    /// the filters on it, and each voxel takes the best of its six lines. So
+    /// clear glass in a windscreen lights the cabin under it as an opening
+    /// would, and a voxel in line with a side window has direct sky through
+    /// it. Sky light inside a sub-grid has no colour: a filter with a colour
+    /// drops it by the component it passes best. The voxel light of the
+    /// sub-grid takes the colour of the filters it passes, as in the world.
     ///
-    /// It costs memory and edit time. Each sub-grid keeps a record of which
-    /// of its lines hold a voxel, which grows with its chunks. A voxel edit
-    /// also follows the three lines through each edited voxel across the
-    /// sub-grid, and relights the chunks around the voxels whose direct sky
-    /// it changed, which can lie far from the edit.
+    /// The enclosure caps the voxel light of the world the same way, so a
+    /// world lamp outside a closed cabin lights its outside and not its
+    /// inside. The cap says how open a voxel is to the outside, not which
+    /// way, so light from a world lamp beside the cabin still shows under an
+    /// opening in its roof. With sky light off no enclosure is solved, and
+    /// the voxel light of the world shows inside as it does under `World`.
+    ///
+    /// It costs memory and edit time:
+    ///
+    /// - Each sub-grid keeps a record of which of its lines hold an opaque
+    ///   voxel, and the drops of the lines holding a light filter. The
+    ///   record grows with the chunks of the sub-grid, and with its lines
+    ///   through filters.
+    /// - A voxel edit follows the three lines through each edited voxel
+    ///   across the sub-grid. It relights the chunks around the voxels whose
+    ///   direct sky it changed, which can lie far from the edit.
+    /// - A change of a light filter rebuilds the records of the sub-grids
+    ///   holding a translucent voxel from their voxel edits.
     #[default]
     Enclosed,
-    /// The world's light alone, wherever the sub-grid is, inside or out. A
-    /// cabin's inside is as bright as the air around it, from the world's
-    /// sky and its lamps. Nothing is kept or solved for enclosure.
+    /// The light of the world alone, wherever the sub-grid is, inside or
+    /// out. The inside of a cabin is as bright as the air around it, from
+    /// the sky and the lamps of the world. Nothing is kept or solved for
+    /// enclosure. Light filters of the sub-grid drop and colour its own
+    /// voxel light only.
     World,
 }
 

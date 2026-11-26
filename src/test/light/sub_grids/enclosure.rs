@@ -15,7 +15,7 @@ use crate::test::light::voxel_light::{app, light_at, LampWorld, LAMP, STONE};
 
 /// Runs `f` on the voxel world in a system of its own, whose commands apply
 /// when it returns.
-fn run<T: 'static>(
+pub(super) fn run<T: 'static>(
     app: &mut App,
     mut f: impl FnMut(&mut VoxelWorld<LampWorld>) -> T + Send + Sync + 'static,
 ) -> T {
@@ -50,7 +50,7 @@ fn spawn_holding(
 }
 
 /// Sets each of `voxels` in the sub-grid `entity`.
-fn set_in(app: &mut App, entity: Entity, voxels: Vec<(IVec3, WorldVoxel)>) {
+pub(super) fn set_in(app: &mut App, entity: Entity, voxels: Vec<(IVec3, WorldVoxel)>) {
     run(app, move |voxel_world| {
         let mut grid = voxel_world.grid_mut(Grid::SubGrid(entity)).unwrap();
         for (position, voxel) in &voxels {
@@ -61,7 +61,11 @@ fn set_in(app: &mut App, entity: Entity, voxels: Vec<(IVec3, WorldVoxel)>) {
 
 /// What `grid(Grid::SubGrid(entity)).light_at` reads at each of
 /// `positions`, in one system.
-fn grid_light(app: &mut App, entity: Entity, positions: &[IVec3]) -> Vec<LightLevels> {
+pub(super) fn grid_light(
+    app: &mut App,
+    entity: Entity,
+    positions: &[IVec3],
+) -> Vec<LightLevels> {
     let positions = positions.to_vec();
     run(app, move |voxel_world| {
         let grid = voxel_world.grid(Grid::SubGrid(entity)).unwrap();
@@ -76,7 +80,7 @@ fn grid_light(app: &mut App, entity: Entity, positions: &[IVec3]) -> Vec<LightLe
 }
 
 /// The sky `grid_light` reads at each of `positions`.
-fn grid_sky(app: &mut App, entity: Entity, positions: &[IVec3]) -> Vec<f32> {
+pub(super) fn grid_sky(app: &mut App, entity: Entity, positions: &[IVec3]) -> Vec<f32> {
     grid_light(app, entity, positions)
         .into_iter()
         .map(|levels| levels.sky)
@@ -86,7 +90,7 @@ fn grid_sky(app: &mut App, entity: Entity, positions: &[IVec3]) -> Vec<f32> {
 /// Runs `app` until light has settled for 3 frames in a row. Unlike
 /// [`settle`], it doesn't wait for a world chunk at each sub-grid chunk's
 /// position.
-fn settle_light(app: &mut App, what: &str) {
+pub(super) fn settle_light(app: &mut App, what: &str) {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
     let mut frames_done = 0;
     while frames_done < 3 {
@@ -104,7 +108,7 @@ fn settle_light(app: &mut App, what: &str) {
 }
 
 /// How many solves and relights the world has started.
-fn solves_and_relights(app: &App) -> (u64, u64) {
+pub(super) fn solves_and_relights(app: &App) -> (u64, u64) {
     let counters = app
         .world()
         .resource::<crate::light::LightSettings<LampWorld>>()
@@ -116,7 +120,7 @@ fn solves_and_relights(app: &App) -> (u64, u64) {
 }
 
 /// The chunk positions of the sub-grid `entity`'s chunks.
-fn chunks_of(app: &mut App, entity: Entity) -> HashSet<IVec3> {
+pub(super) fn chunks_of(app: &mut App, entity: Entity) -> HashSet<IVec3> {
     let mut chunks = app.world_mut().query::<(&Chunk<LampWorld>, &ChildOf)>();
     chunks
         .iter(app.world())
@@ -126,7 +130,7 @@ fn chunks_of(app: &mut App, entity: Entity) -> HashSet<IVec3> {
 }
 
 /// The voxels of the box from `min` to `max`, both inclusive.
-fn voxels_in(min: IVec3, max: IVec3) -> Vec<IVec3> {
+pub(super) fn voxels_in(min: IVec3, max: IVec3) -> Vec<IVec3> {
     (min.z..=max.z)
         .flat_map(|z| {
             (min.y..=max.y)
@@ -137,7 +141,7 @@ fn voxels_in(min: IVec3, max: IVec3) -> Vec<IVec3> {
 
 /// The walls of the hollow box from `min` to `max`, both inclusive, one
 /// voxel thick.
-fn hollow(min: IVec3, max: IVec3) -> HashSet<IVec3> {
+pub(super) fn hollow(min: IVec3, max: IVec3) -> HashSet<IVec3> {
     voxels_in(min, max)
         .into_iter()
         .filter(|p| p.cmpeq(min).any() || p.cmpeq(max).any())
@@ -162,7 +166,7 @@ fn cabin(min: IVec3, max: IVec3) -> HashSet<IVec3> {
 }
 
 /// The voxels strictly inside the walls from `min` to `max`.
-fn inside(min: IVec3, max: IVec3) -> Vec<IVec3> {
+pub(super) fn inside(min: IVec3, max: IVec3) -> Vec<IVec3> {
     voxels_in(min + 1, max - 1)
 }
 
@@ -197,7 +201,7 @@ fn has_direct_sky(solids: &HashSet<IVec3>, p: IVec3) -> bool {
 
 /// A world of air with sky light on, so the world's sky is 15 everywhere,
 /// with sky light reaching `sky_reach`.
-fn open_sky(sky_reach: u8) -> LampWorld {
+pub(super) fn open_sky(sky_reach: u8) -> LampWorld {
     LampWorld {
         light: Some(sky_light(Sky::default(), sky_reach)),
         ..default()

@@ -126,11 +126,11 @@ impl Occupancy {
 /// Whether `voxel` blocks light for a reader that doesn't read light
 /// filters, which every solid voxel does.
 ///
-/// The inputs of hinted air and the chunks of sub-grids read voxels this
-/// way, so they treat a translucent voxel as opaque. The inputs of a world
-/// chunk, direct sky, the sky record, sky probes, coarse chunks and walks on
-/// request read the light filters of the world instead, through
-/// [`FilterTable::is_opaque`].
+/// The inputs of hinted air read voxels this way, so they treat a
+/// translucent voxel as opaque. The inputs of world chunks and of sub-grid
+/// chunks, coarse chunks, walks on request, direct sky, the sky record, sky
+/// probes and the line records of sub-grids read the light filters of the
+/// world instead, through [`FilterTable`].
 #[inline]
 pub(crate) fn is_opaque<I: PartialEq>(voxel: &WorldVoxel<I>) -> bool {
     voxel.is_solid()

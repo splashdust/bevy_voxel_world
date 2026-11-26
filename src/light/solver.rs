@@ -431,9 +431,10 @@ pub(crate) enum DirectSky {
     /// grid.
     Columns,
     /// In these cells, worked out before the solve, which can give a voxel
-    /// direct sky from any side. Every cell set must be open. A column answer
-    /// adds nothing to them.
-    Cells(Box<DirectCells>),
+    /// direct sky from any side: the cells at full strength, and the cells
+    /// that light filters delay, by the rounds of their delay, fewest first.
+    /// Every cell set must be open. A column answer adds nothing to them.
+    Cells(Box<DirectCells>, Vec<(u32, Box<DirectCells>)>),
 }
 
 /// How a solve of the chunk at `key` reads its box: how it reads positions
@@ -457,28 +458,35 @@ fn reading(key: GridKey) -> (Missing, bool) {
 /// from its enclosure where the snapshot holds its grid's line record: see
 /// the `enclosure` module. Otherwise every open voxel of its own
 /// has direct sky, so its own sky is the top level everywhere.
-fn direct_sky(key: GridKey, snapshot: &Snapshot, inputs: &LightInputs) -> DirectSky {
+fn direct_sky(
+    key: GridKey,
+    snapshot: &Snapshot,
+    inputs: &LightInputs,
+    reach: u32,
+) -> DirectSky {
     if key.is_world() {
         return DirectSky::Columns;
     }
     #[cfg(feature = "sub_grids")]
     if let Some(lines) = &snapshot.lines {
-        return DirectSky::Cells(super::sub_grid::enclosure::direct_cells(
+        let (cells, later) = super::sub_grid::enclosure::direct_cells(
             &snapshot.neighbours,
             inputs,
             key.position(),
             lines,
-        ));
+            reach,
+        );
+        return DirectSky::Cells(cells, later);
     }
     #[cfg(not(feature = "sub_grids"))]
-    let _ = snapshot;
+    let _ = (snapshot, reach);
     let mut own: Box<Plane> = Box::new([0; CHUNK * CHUNK]);
     for (index, column) in own.iter_mut().enumerate() {
         *column = !inputs.opaque().column(index % CHUNK, index / CHUNK);
     }
     let mut cells: Box<DirectCells> = Box::new(std::array::from_fn(|_| None));
     cells[neighbour_index(IVec3::ZERO)] = Some(own);
-    DirectSky::Cells(cells)
+    DirectSky::Cells(cells, Vec::new())
 }
 
 pub(crate) fn neighbour_index(offset: IVec3) -> usize {
@@ -574,16 +582,8 @@ impl<I: Copy + PartialEq> LightTask<I> {
             }
             None => (ColumnAnswer::none(), None),
         };
-        // The chunks of a sub-grid treat every solid voxel as opaque, as the
-        // inputs their edits build do.
-        let no_filters = FilterTable::default();
-        let filters = if self.grid == GridId::WORLD {
-            &settings.filters
-        } else {
-            &no_filters
-        };
         let (inputs, scanned) =
-            LightInputs::of(chunk, &settings.emission, filters, columns);
+            LightInputs::of(chunk, &settings.emission, &settings.filters, columns);
         if scanned {
             settings
                 .counters
@@ -725,10 +725,10 @@ fn direct_sky_if_lit<I>(
     snapshot: &Snapshot,
     inputs: &LightInputs,
 ) -> DirectSky {
-    if settings.sky_scale.is_none() {
+    let Some(scale) = &settings.sky_scale else {
         return DirectSky::Columns;
-    }
-    direct_sky(key, snapshot, inputs)
+    };
+    direct_sky(key, snapshot, inputs, scale.reach())
 }
 
 /// The sky fill seeds of the chunk at `key` with `inputs`, for a chunk
@@ -1256,7 +1256,9 @@ fn read_cells(cells: &FillCells, position: IVec3) -> CellsAround {
 /// light box holds such a filter, or takes direct sky through one from the
 /// column answers. Then it runs three times, once for each colour component,
 /// and the colour of each voxel mixes the three: see
-/// [`color`](super::color).
+/// [`color`](super::color). Sky light given its direct sky as
+/// [`DirectSky::Cells`], as the chunks of sub-grids are, has no colour and
+/// always runs once.
 pub(crate) fn solve_sky(
     neighbours: &Neighbourhood,
     missing: Missing,
@@ -1274,14 +1276,15 @@ pub(crate) fn solve_sky(
             ChunkColor::White,
         );
     }
-    let columns = matches!(direct, DirectSky::Columns);
-    let colored = neighbours.iter().flatten().any(|inputs| {
-        inputs
-            .filters
-            .as_ref()
-            .is_some_and(|filters| filters.any_colored())
-            || columns && inputs.takes_colored_sky()
-    });
+    // Direct sky in cells, as the chunks of sub-grids take it, has no colour.
+    let colored = matches!(direct, DirectSky::Columns)
+        && neighbours.iter().flatten().any(|inputs| {
+            inputs
+                .filters
+                .as_ref()
+                .is_some_and(|filters| filters.any_colored())
+                || inputs.takes_colored_sky()
+        });
     let run = |component| {
         sky_run(
             neighbours, missing, &direct, scale, shape, fill, counters, component,
@@ -1359,7 +1362,10 @@ fn sky_run(
             later.sort_by_key(|(rounds, _)| *rounds);
             direct
         }
-        DirectSky::Cells(cells) => (**cells).clone(),
+        DirectSky::Cells(cells, joining) => {
+            later = joining.clone();
+            (**cells).clone()
+        }
     };
     if let Some(seeding) = fill {
         add_sunlit(&mut direct, neighbours, &seeding.sunlit);
@@ -2301,7 +2307,7 @@ mod tests {
             let from_cells = solve_sky(
                 &unanswered,
                 Missing::Solid,
-                DirectSky::Cells(Box::new(cells.clone())),
+                DirectSky::Cells(Box::new(cells.clone()), Vec::new()),
                 &scale(),
                 shape,
                 None,
@@ -2337,7 +2343,7 @@ mod tests {
         let (sky, _, _) = solve_sky(
             &neighbours,
             Missing::Solid,
-            DirectSky::Cells(Box::new(cells)),
+            DirectSky::Cells(Box::new(cells), Vec::new()),
             &scale(),
             LightShape::Diamond,
             None,

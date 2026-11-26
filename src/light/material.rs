@@ -128,7 +128,10 @@
 //! light of the sub-grid with `sample_light`. It reads the world light at the
 //! face with `world_light`, from the position and normal of the face in the
 //! grid of the world. The face shows the smaller of the two sky light levels,
-//! so the enclosure of a sub-grid caps the sky of the world.
+//! so the enclosure of a sub-grid caps the sky of the world. The lines of the
+//! enclosure stop at opaque voxels and pass translucent ones, whose light
+//! filters drop them. So the sky of a cabin behind a windscreen comes in
+//! through the glass, and the cap lets the sky of the world in there too.
 //!
 //! Under [`SubGridSky::Enclosed`](super::config::SubGridSky) with sky light on,
 //! the `enclosure_caps_voxel` field of the look caps the world voxel light by

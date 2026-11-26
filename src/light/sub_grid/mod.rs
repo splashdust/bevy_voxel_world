@@ -15,15 +15,18 @@
 //!
 //! The voxel light of a sub-grid chunk has light colours, as the voxel light
 //! of a world chunk does. Its solve runs once per light colour in its light
-//! box, and mixes the colours whose light reaches the chunk. The faces of the
-//! chunk and `grid(g).light_at` mix the light of the world with that light by
-//! the same rule. The enclosure of a sub-grid is sky light, which has no
-//! colour.
+//! box, and mixes the colours whose light reaches the chunk. It meets the
+//! light filters of the sub-grid as voxel light of the world meets those of
+//! the world, and hands on to component runs at a filter with a colour. The
+//! faces of the chunk and `grid(g).light_at` mix the light of the world with
+//! that light by the same rule. The enclosure of a sub-grid is sky light,
+//! which has no colour.
 //!
 //! # Inputs from the commit
 //!
-//! A commit writes the occupancy and emissive voxels of two kinds of sub-grid
-//! chunk into the world view, straight from the voxel edits of the sub-grid:
+//! A commit writes the occupancy, light filters and emissive voxels of two
+//! kinds of sub-grid chunk into the world view, straight from the voxel edits
+//! of the sub-grid:
 //! each chunk whose voxels it changed, and each chunk it spawns. So every
 //! chunk of a sub-grid solves with all the chunks of its grid around it
 //! present, including one spawned by the same commit.
@@ -39,9 +42,11 @@
 //! [`SubGridSky::Enclosed`], the sky of the sub-grid is its enclosure. Sky
 //! spreads, with the sky light reach, light precision and `LightShape` of the
 //! world, from each open voxel that has a line along one of the axes of the
-//! sub-grid that leaves the sub-grid without meeting a solid: see
-//! [`enclosure`]. Under [`SubGridSky::World`], every open voxel has direct
-//! sky, so the sky of the sub-grid is the top level everywhere.
+//! sub-grid that leaves the sub-grid without meeting an opaque voxel. Light
+//! filters on the line drop that direct sky: see [`enclosure`]. Under
+//! [`SubGridSky::World`], every voxel that isn't opaque has direct sky, so the
+//! sky of the sub-grid is the top level everywhere, and filters act on its
+//! voxel light alone.
 //!
 //! # What relights
 //!
@@ -50,8 +55,9 @@
 //! world past each face. Under `Enclosed` the reach is the longer of the sky
 //! light reach and the voxel light reach, and under `World` it is the voxel
 //! light reach alone. Under `Enclosed` the edit also relights every chunk
-//! whose solve box holds a voxel whose line test it flipped, however far from
-//! the edit. A solve reads only its box and the line record, so the light of
+//! whose solve box holds a voxel whose line test it flipped, or whose line
+//! through a light filter it changed the drop of, however far from the
+//! edit. A solve reads only its box and the line record, so the light of
 //! no other chunk can change, and these relights relight nothing further when
 //! they land. A commit that leaves a sub-grid with no solid voxel, as a stamp
 //! does, relights none of its chunks, which all retire with it.
@@ -65,6 +71,14 @@
 //! - A change to the light colour of an emissive material relights, in the
 //!   same way, only the sub-grid chunks whose solve box holds an emissive
 //!   voxel of that material.
+//! - A change of a light filter first rebuilds the light filters of each
+//!   sub-grid chunk holding a translucent voxel, and the line record of its
+//!   sub-grid, from their voxel edits. The settings relight then relights
+//!   them.
+//! - Making a material translucent or opaque rebuilds the inputs of every
+//!   sub-grid chunk and every line record from the voxel edits, and relights
+//!   everything. The chunk tasks of the sub-grid chunks run again too, for
+//!   their meshes.
 //!
 //! Nothing else solves the light of a sub-grid again. Moving or turning a
 //! sub-grid, world edits and changes of the light of the world start nothing.
@@ -112,7 +126,8 @@ use super::color::{unpack, ChunkColor, EmissionTable};
 use super::config::SubGridSky;
 use super::edit::{reach_of, within_reach, within_reach_of_box};
 use super::faces::FaceHashes;
-use super::inputs::{is_opaque, EmissiveVoxel, LightInputs, Occupancy};
+use super::filter::{FilterPlanes, FilterTable};
+use super::inputs::{EmissiveVoxel, LightInputs, Occupancy};
 use super::levels::LightLevels;
 use super::relight::LightWork;
 use super::sky::ColumnAnswer;
@@ -124,6 +139,7 @@ use crate::chunk_lifecycle::{ChunkIndex, ChunkRequests};
 use crate::configuration::VoxelWorldConfig;
 use crate::grid::{GridId, GridKey};
 use crate::sub_grid::SubGrids;
+use crate::translucency::LightFilter;
 use crate::voxel::WorldVoxel;
 use crate::voxel_edits::{EditBucket, VoxelEdits};
 
@@ -241,6 +257,7 @@ pub(crate) fn relight_edits<C: VoxelWorldConfig>(
                         key.position(),
                         voxels,
                         &task.emission,
+                        &task.filters,
                     ))
                 });
                 (key, stamp, updated)
@@ -253,12 +270,18 @@ pub(crate) fn relight_edits<C: VoxelWorldConfig>(
                 .buckets_in(key.grid(), std::iter::once(key.position()))
                 .pop()
                 .flatten();
-            *inputs = Some(inputs_of(bucket, key.position(), &task.emission));
+            *inputs = Some(inputs_of(
+                bucket,
+                key.position(),
+                &task.emission,
+                &task.filters,
+            ));
         }
     }
     let flips = {
         let mut view = settings.view.write();
-        let flips = enclosure::follow_edits(&mut view, sets(), &edits, &sub_grids);
+        let flips =
+            enclosure::follow_edits(&mut view, sets(), &edits, &sub_grids, &task.filters);
         for (key, stamp, inputs) in inputs {
             let inputs = Arc::new(inputs.unwrap());
             if let Some(chunk) = view.chunks.get_mut(&key) {
@@ -384,30 +407,45 @@ pub(crate) fn name_new_chunks<C: VoxelWorldConfig>(
 
 /// What the sub-grid chunk at `position` holds for light, from `bucket`, its
 /// voxel edits: every edit is a solid voxel, and every other voxel is air.
-/// Its emissive voxels are found under the emissive list `emission`. It has
-/// no column answer, since a sub-grid's sky never comes from one.
+/// Its emissive voxels are found under the emissive list `emission`, and its
+/// light filters under `filters`, with one lookup per material. It has no
+/// column answer, since the sky of a sub-grid never comes from one.
 fn inputs_of<I: Copy + PartialEq>(
     bucket: Option<EditBucket<I>>,
     position: IVec3,
     emission: &EmissionTable<I>,
+    filters: &FilterTable<I>,
 ) -> LightInputs {
     let mut occupancy = Occupancy::Open;
+    let mut planes = FilterPlanes::default();
     let mut emissive = Vec::new();
     let min = position * CHUNK_SIZE_I;
+    let mut last: Option<(I, Option<LightFilter>)> = None;
     for (at, voxel) in bucket.iter().flat_map(|bucket| bucket.iter()) {
         let WorldVoxel::Solid(material) = voxel else {
             continue;
         };
         let local = (at - min).as_uvec3();
         let (x, y, z) = (local.x as usize, local.y as usize, local.z as usize);
-        occupancy.set(x, y, z, is_opaque(&voxel));
+        let filter = match last {
+            Some((seen, filter)) if seen == material => filter,
+            _ => {
+                let filter = filters.get(material);
+                last = Some((material, filter));
+                filter
+            }
+        };
+        match filter {
+            Some(filter) => planes.add(x, y, z, filter),
+            None => occupancy.set(x, y, z, true),
+        }
         if let Some(emitter) = emission.get(material) {
             emissive.push(EmissiveVoxel::new(x as u8, y as u8, z as u8, emitter));
         }
     }
     occupancy.normalize();
     LightInputs {
-        filters: None,
+        filters: planes.finish(&occupancy).map(Arc::new),
         occupancy,
         emissive: emissive.into(),
         columns: ColumnAnswer::none(),
@@ -420,21 +458,25 @@ fn inputs_of<I: Copy + PartialEq>(
 type VoxelChange<I> = (IVec3, Option<WorldVoxel<I>>);
 
 /// The voxels a commit changed in one chunk, in commit order, and how far
-/// the chunk's edit stamp moved, or `None` where the commit replaced its
+/// the edit stamp of the chunk moved, or `None` where the commit replaced its
 /// edits, so the stamp before it can't be told.
 type ChunkChanges<I> = (Vec<VoxelChange<I>>, Option<u64>);
 
 /// `old`, the inputs of the sub-grid chunk at `position` before a commit,
 /// with the voxels the commit changed there, `voxels`, applied in order. A
-/// voxel whose new edit isn't solid is air. Its cost grows with `voxels`
-/// and the chunk's emissive voxels, on top of copying its occupancy.
+/// voxel whose new edit isn't solid is air. A voxel of a material in
+/// `filters` holds its light filter. Its cost grows with `voxels` and the
+/// emissive voxels of the chunk, on top of copying its occupancy and the
+/// voxels of its light filters.
 fn inputs_updated<I: Copy + PartialEq>(
     old: &LightInputs,
     position: IVec3,
     voxels: &[VoxelChange<I>],
     emission: &EmissionTable<I>,
+    filters: &FilterTable<I>,
 ) -> LightInputs {
     let mut occupancy = old.occupancy.clone();
+    let mut planes = FilterPlanes::of(old.filters.as_deref());
     let min = position * CHUNK_SIZE_I;
     // The last new voxel of each changed position, by its place in the
     // chunk.
@@ -446,7 +488,9 @@ fn inputs_updated<I: Copy + PartialEq>(
             _ => None,
         };
         let (x, y, z) = (local.x as usize, local.y as usize, local.z as usize);
-        occupancy.set(x, y, z, voxel.as_ref().is_some_and(is_opaque));
+        let filter = voxel.as_ref().and_then(|voxel| filters.filter_of(voxel));
+        occupancy.set(x, y, z, material.is_some() && filter.is_none());
+        planes.set(x, y, z, filter);
         placed.insert((x as u8, y as u8, z as u8), material);
     }
     occupancy.normalize();
@@ -462,7 +506,7 @@ fn inputs_updated<I: Copy + PartialEq>(
         }
     }
     LightInputs {
-        filters: None,
+        filters: planes.finish(&occupancy).map(Arc::new),
         occupancy,
         emissive: emissive.into(),
         columns: ColumnAnswer::none(),
