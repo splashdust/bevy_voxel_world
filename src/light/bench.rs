@@ -11,6 +11,7 @@ use bevy::platform::time::Instant;
 use bevy::prelude::*;
 
 pub use super::census::ChangeCounts;
+use super::color::ChunkColor;
 use super::config::{LightPrecision, OpenFill, PathFill, SkyFill};
 use super::faces::{Face, FaceHashes};
 use super::fill::seed::{CellsAround, Seeding};
@@ -711,8 +712,8 @@ pub struct FreshSolve {
 
 /// Solves every chunk and light entry in the world view of world `C` again,
 /// as a relight would, and compares the light each holds with the light of
-/// the fresh solve, voxel by voxel. Levels must match exactly, and light
-/// colours within one step of their packing.
+/// the fresh solve, voxel by voxel. Levels must match exactly, and the light
+/// colours of voxel light and of sky light within one step of their packing.
 ///
 /// In a world whose light has settled, a chunk that differs holds light that
 /// some relight it needed never brought.
@@ -758,22 +759,36 @@ pub fn fresh_solve_check<C: VoxelWorldConfig>(world: &World) -> FreshSolve {
     found
 }
 
-/// Returns whether `held` holds the light colour of `fresh` in every open
-/// voxel where `fresh` has voxel light. Each component may differ by up to one
+/// Returns whether `held` holds the light colours of `fresh` in every open
+/// voxel: the light colour where `fresh` has voxel light, and the sky light
+/// colour where it has sky light. Each component may differ by up to one
 /// step of the packing, 1/127.
 fn same_colors(held: &ChunkLight, fresh: &ChunkLight) -> bool {
-    if held.color == fresh.color {
+    same_color_of(&held.color, &fresh.color, &fresh.voxel, fresh)
+        && same_color_of(&held.sky_color, &fresh.sky_color, &fresh.sky, fresh)
+}
+
+/// Returns whether the colours `held` match the colours `fresh` within one
+/// step of the packing, in every open voxel of `light` where `levels` holds
+/// light.
+fn same_color_of(
+    held: &ChunkColor,
+    fresh: &ChunkColor,
+    levels: &ChunkLevels,
+    light: &ChunkLight,
+) -> bool {
+    if held == fresh {
         return true;
     }
     const STEP: f32 = 1.0 / 127.0 + 1e-5;
-    let opaque = fresh.inputs.opaque();
+    let opaque = light.inputs.opaque();
     (0..CHUNK).all(|z| {
         (0..CHUNK).all(|y| {
             (0..CHUNK).all(|x| {
-                if opaque.holds(x, y, z) || fresh.voxel.at(x, y, z) == 0 {
+                if opaque.holds(x, y, z) || levels.at(x, y, z) == 0 {
                     return true;
                 }
-                let (a, b) = (held.color.at(x, y, z), fresh.color.at(x, y, z));
+                let (a, b) = (held.at(x, y, z), fresh.at(x, y, z));
                 (a.red - b.red).abs() <= STEP
                     && (a.green - b.green).abs() <= STEP
                     && (a.blue - b.blue).abs() <= STEP
