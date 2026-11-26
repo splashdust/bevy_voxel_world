@@ -42,6 +42,11 @@
 //! of leaves casts a dimmer column below it, which direct sky beside the
 //! island fills in sideways.
 //!
+//! A filter with a colour drops each colour component by its own levels, so
+//! a column sums each component on its own. Under red glass with no dim, red
+//! keeps its full strength and green and blue join later: see
+//! [`color`](super::color).
+//!
 //! # Settling a column answer
 //!
 //! A chunk works out its own column answer in its chunk task, settling
@@ -121,21 +126,24 @@ pub(crate) type Columns = [u32; CHUNK];
 pub(crate) type PerColumn<T> = [T; CHUNK * CHUNK];
 
 /// The light filters a chunk takes direct sky through: the columns that pass
-/// one above the chunk, and the summed drop of each column in levels.
+/// one above the chunk, and the summed drop of each column in levels, for
+/// each colour component.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Filtered {
     /// The columns holding a light filter above the chunk, within the window
     /// of the sky rule, even one that drops nothing.
     pub columns: Columns,
-    /// The summed drop of the filters above the chunk in each column.
-    pub drops: PerColumn<f32>,
+    /// The summed drop of the filters above the chunk in each column, for
+    /// red, green and blue. A component that a filter blocks drops by
+    /// infinity.
+    pub drops: PerColumn<[f32; 3]>,
 }
 
 impl Default for Filtered {
     fn default() -> Self {
         Self {
             columns: [0; CHUNK],
-            drops: [0.0; CHUNK * CHUNK],
+            drops: [[0.0; 3]; CHUNK * CHUNK],
         }
     }
 }
@@ -179,12 +187,36 @@ impl ColumnAnswer {
     }
 
     /// Returns the summed drop, in levels, of the light filters the column at
-    /// `x`, `z` passes above the chunk.
+    /// `x`, `z` passes above the chunk, for red, green and blue.
     #[inline]
-    pub fn drop_at(&self, x: usize, z: usize) -> f32 {
+    pub fn drop_at(&self, x: usize, z: usize) -> [f32; 3] {
         self.filtered
             .as_ref()
-            .map_or(0.0, |filtered| filtered.drops[x * CHUNK + z])
+            .map_or([0.0; 3], |filtered| filtered.drops[x * CHUNK + z])
+    }
+
+    /// Returns whether some column with direct sky passes light filters that
+    /// drop its colour components by different levels above the chunk, so
+    /// that its direct sky takes a colour.
+    ///
+    /// Filters whose colours make up for each other, such as red glass above
+    /// cyan glass, drop every component alike and give no colour.
+    pub fn passes_color(&self) -> bool {
+        let Some(filtered) = &self.filtered else {
+            return false;
+        };
+        (0..CHUNK).any(|x| {
+            let mut column = self.sky[x] & filtered.columns[x];
+            while column != 0 {
+                let z = column.trailing_zeros() as usize;
+                column &= column - 1;
+                let [red, green, blue] = filtered.drops[x * CHUNK + z];
+                if red != green || red != blue {
+                    return true;
+                }
+            }
+            false
+        })
     }
 
     /// Returns the columns with direct sky that pass no light filter above

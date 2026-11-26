@@ -355,6 +355,7 @@ pub(crate) fn relight_edits<C: VoxelWorldConfig>(
                     sky: chunk.light.sky.clone(),
                     voxel: chunk.light.voxel.clone(),
                     color: chunk.light.color.clone(),
+                    sky_color: chunk.light.sky_color.clone(),
                     borders: chunk.light.borders.clone(),
                     precision: chunk.light.precision,
                 });
@@ -475,6 +476,7 @@ pub(crate) fn relight_edits<C: VoxelWorldConfig>(
             sky: chunk.light.sky.clone(),
             voxel: chunk.light.voxel.clone(),
             color: chunk.light.color.clone(),
+            sky_color: chunk.light.sky_color.clone(),
             borders: chunk.light.borders.clone(),
             precision: chunk.light.precision,
         });
@@ -683,6 +685,7 @@ pub(crate) fn relight_edits<C: VoxelWorldConfig>(
                             sky: light.sky.clone(),
                             voxel: light.voxel.clone(),
                             color: light.color.clone(),
+                            sky_color: light.sky_color.clone(),
                             borders: light.borders.clone(),
                             precision: light.precision,
                         });
@@ -944,6 +947,7 @@ fn answer_below_again<C: VoxelWorldConfig>(
                     sky: light.sky.clone(),
                     voxel: light.voxel.clone(),
                     color: light.color.clone(),
+                    sky_color: light.sky_color.clone(),
                     borders: light.borders.clone(),
                     precision: light.precision,
                 });

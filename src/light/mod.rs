@@ -511,8 +511,8 @@ pub(crate) struct LightReads<'a, C: VoxelWorldConfig> {
 }
 
 /// Returns the brighter of `a` and `b` in sky light, and separately the
-/// brighter in voxel light. The light colour is that of the brighter voxel
-/// light, or the colour of `a` on a tie.
+/// brighter in voxel light. Each light colour is that of the brighter light,
+/// or the colour of `a` on a tie.
 fn brighter(a: LightLevels, b: LightLevels) -> LightLevels {
     LightLevels {
         sky: a.sky.max(b.sky),
@@ -521,6 +521,11 @@ fn brighter(a: LightLevels, b: LightLevels) -> LightLevels {
             b.voxel_color
         } else {
             a.voxel_color
+        },
+        sky_color: if b.sky > a.sky {
+            b.sky_color
+        } else {
+            a.sky_color
         },
     }
 }
@@ -1139,6 +1144,7 @@ fn refilter<C: VoxelWorldConfig>(
             sky: light.sky.clone(),
             voxel: light.voxel.clone(),
             color: light.color.clone(),
+            sky_color: light.sky_color.clone(),
             borders: light.borders.clone(),
             precision: light.precision,
         });

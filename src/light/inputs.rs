@@ -631,10 +631,11 @@ impl LightInputs {
     /// The voxels of the chunk with direct sky at full strength, as a
     /// [`Plane`]: in each column its answer lets sky light into, the voxels
     /// from the top of the chunk down to the first opaque voxel, while the
-    /// light filters above them drop nothing. `None` if no voxel has direct
-    /// sky.
+    /// light filters above them drop no colour component. `None` if no voxel
+    /// has direct sky.
     pub fn direct_sky(&self) -> Option<Box<Plane>> {
-        let mut direct = self.falling(0, |drop| (drop > 0.0) as u32);
+        let mut direct =
+            self.falling(0, |drops| drops.iter().any(|drop| *drop > 0.0) as u32);
         match direct.first() {
             Some((0, _)) => Some(direct.swap_remove(0).1),
             Some(_) => Some(Box::new([0; CHUNK * CHUNK])),
@@ -642,10 +643,11 @@ impl LightInputs {
         }
     }
 
-    /// The voxels of the chunk with direct sky, as a [`Plane`] for each
-    /// number of rounds of light of `reach` its light filters delay it by,
-    /// fewest rounds first. Voxels whose filters delay direct sky past the
-    /// reach are left out.
+    /// The voxels of the chunk with direct sky in colour component
+    /// `component`, as a [`Plane`] for each number of rounds of light of
+    /// `reach` its light filters delay that component by, fewest rounds
+    /// first. Voxels whose filters delay direct sky past the reach, or block
+    /// the component, are left out.
     ///
     /// A column sums the drops of every filter it passes, above the chunk
     /// and down to the voxel, that voxel included, and turns the sum into
@@ -653,17 +655,31 @@ impl LightInputs {
     /// lose every drop below half a round. For example, water at `dim(0.2)`
     /// would let direct sky through any depth of it at full strength, where
     /// 50 voxels of it drop 10 levels.
-    pub fn direct_sky_by_rounds(&self, reach: u32) -> Vec<(u32, Box<Plane>)> {
-        self.falling(reach, |drop| rounds(drop, reach))
+    ///
+    /// Where no filter around has a colour, every component drops alike, and
+    /// any component gives the direct sky of the one run of sky light.
+    pub fn direct_sky_by_rounds(
+        &self,
+        reach: u32,
+        component: usize,
+    ) -> Vec<(u32, Box<Plane>)> {
+        self.falling(reach, |drops| rounds(drops[component], reach))
+    }
+
+    /// Returns whether the column answer of the chunk lets in direct sky
+    /// that light filters above the chunk give a colour: see
+    /// [`ColumnAnswer::passes_color`].
+    pub fn takes_colored_sky(&self) -> bool {
+        self.columns.passes_color()
     }
 
     /// Returns the voxels of the chunk with direct sky, a [`Plane`] for each
-    /// value up to `last` that `rounds_of` gives the summed drop at a voxel,
-    /// sorted by that value.
+    /// value up to `last` that `rounds_of` gives the summed drops of red,
+    /// green and blue at a voxel, sorted by that value.
     fn falling(
         &self,
         last: u32,
-        rounds_of: impl Fn(f32) -> u32,
+        rounds_of: impl Fn([f32; 3]) -> u32,
     ) -> Vec<(u32, Box<Plane>)> {
         if !self.columns.has_sky() || !self.opaque().has_open_voxel() {
             return Vec::new();
@@ -684,14 +700,15 @@ impl LightInputs {
             planes.push((0, plane));
             return planes;
         }
-        let none = [];
-        let filters = self
+        let filters: Vec<([f32; 3], &Occupancy)> = self
             .filters
-            .as_ref()
-            .map_or(&none[..], |filters| filters.filters());
-        let mut drops: PerColumn<f32> = match &self.columns.filtered {
+            .iter()
+            .flat_map(|filters| filters.filters())
+            .map(|(filter, voxels)| (filter.drops(), voxels))
+            .collect();
+        let mut drops: PerColumn<[f32; 3]> = match &self.columns.filtered {
             Some(filtered) => filtered.drops,
-            None => [0.0; CHUNK * CHUNK],
+            None => [[0.0; 3]; CHUNK * CHUNK],
         };
         for x in 0..CHUNK {
             let mut falling = self.columns.sky[x];
@@ -700,12 +717,15 @@ impl LightInputs {
                 if falling == 0 {
                     break;
                 }
-                for (filter, voxels) in filters {
+                for (filter, voxels) in &filters {
                     let mut held = voxels.column(x, y) & falling;
                     while held != 0 {
                         let z = held.trailing_zeros() as usize;
                         held &= held - 1;
-                        drops[x * CHUNK + z] += filter.dim_levels();
+                        let sums = &mut drops[x * CHUNK + z];
+                        for (sum, drop) in sums.iter_mut().zip(filter) {
+                            *sum += drop;
+                        }
                     }
                 }
                 let mut left = falling;

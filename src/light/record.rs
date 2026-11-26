@@ -28,13 +28,14 @@
 //!   column is the count times the drop of the filter. For example, 3 voxels
 //!   of leaves at `dim(1.0)` drop 3 levels.
 //! - **Summed:** a position mixing filters keeps the summed drop of each
-//!   column in sixteenths of a level, a byte each, with 255 for a column the
-//!   filters block.
+//!   colour component in each column, in sixteenths of a level, a byte each,
+//!   with 255 for a component the filters block.
 //!
 //! Counts are exact, where sums round to sixteenths of a level, and most
 //! positions with filters hold one filter, such as the leaves of a forest.
-//! Both forms keep a byte for each filter column only, so a canopy with gaps
-//! costs less than a full position. All of it counts against the cap, and
+//! Both forms keep bytes for the filter columns only, one a column for
+//! counts and three for sums, so a canopy with gaps costs less than a full
+//! position. All of it counts against the cap, and
 //! grows with the filter columns of the positions seen. The record keeps
 //! levels, not rounds, so a change of sky reach leaves it as it is.
 //!
@@ -133,10 +134,13 @@ pub(crate) enum ColumnFilters {
         counts: Box<[u8]>,
     },
     /// The voxels hold more than one filter. `sums` holds the summed drop of
-    /// each of the `columns`, in the order of their bits, in sixteenths of a
-    /// level. A sum of 255 drops 15.9 levels, more than any light holds, so
-    /// it blocks the column.
-    Summed { columns: Columns, sums: Box<[u8]> },
+    /// red, green and blue in each of the `columns`, in the order of their
+    /// bits, in sixteenths of a level. A sum of 255 blocks the component,
+    /// since it drops 15.9 levels, more than any light holds.
+    Summed {
+        columns: Columns,
+        sums: Box<[[u8; 3]]>,
+    },
 }
 
 impl ColumnFilters {
@@ -154,16 +158,18 @@ impl ColumnFilters {
     /// answer has summed so far: its columns, and the drop of each.
     ///
     /// For example, a column holding 3 voxels of leaves at `dim(1.0)` adds 3
-    /// levels to the drop of that column.
+    /// levels to the drop of each colour component of that column.
     pub fn add_to(&self, filtered: &mut Option<Box<Filtered>>) {
         match self {
             ColumnFilters::None => {}
             ColumnFilters::Uniform(filter) => {
                 let filtered = filtered.get_or_insert_with(Default::default);
-                let drop = CHUNK as f32 * filter.dim_levels();
+                let drops = filter.drops().map(|drop| CHUNK as f32 * drop);
                 filtered.columns = [!0; CHUNK];
-                for sum in filtered.drops.iter_mut() {
-                    *sum += drop;
+                for sums in filtered.drops.iter_mut() {
+                    for (sum, drop) in sums.iter_mut().zip(drops) {
+                        *sum += drop;
+                    }
                 }
             }
             ColumnFilters::Counted {
@@ -171,11 +177,13 @@ impl ColumnFilters {
                 filter,
                 counts,
             } => {
-                let dim = filter.dim_levels();
-                add_each(columns, filtered, |index| counts[index] as f32 * dim);
+                let drops = filter.drops();
+                add_each(columns, filtered, |index| {
+                    drops.map(|drop| counts[index] as f32 * drop)
+                });
             }
             ColumnFilters::Summed { columns, sums } => {
-                add_each(columns, filtered, |index| sums[index] as f32 / 16.0);
+                add_each(columns, filtered, |index| sums[index].map(levels_of_sum));
             }
         }
     }
@@ -184,17 +192,42 @@ impl ColumnFilters {
         match self {
             ColumnFilters::None | ColumnFilters::Uniform(_) => 0,
             ColumnFilters::Counted { counts, .. } => MASK_BYTES + counts.len(),
-            ColumnFilters::Summed { sums, .. } => MASK_BYTES + sums.len(),
+            ColumnFilters::Summed { sums, .. } => MASK_BYTES + 3 * sums.len(),
         }
     }
 }
 
-/// Adds to `filtered` the `columns`, and to the drop of each the levels
-/// `drop` gives for its place in the order of their bits.
+/// The byte of a sum that blocks its colour component.
+const BLOCKED: u8 = 255;
+
+/// Returns a drop of `levels` in sixteenths of a level, as
+/// [`ColumnFilters::Summed`] keeps it, or [`BLOCKED`] past what a byte holds.
+fn sum_of_levels(levels: f32) -> u8 {
+    let sixteenths = (levels * 16.0).round();
+    if sixteenths >= BLOCKED as f32 {
+        BLOCKED
+    } else {
+        sixteenths as u8
+    }
+}
+
+/// Returns the levels a sum of `sixteenths` drops, infinite for
+/// [`BLOCKED`].
+fn levels_of_sum(sixteenths: u8) -> f32 {
+    if sixteenths == BLOCKED {
+        f32::INFINITY
+    } else {
+        sixteenths as f32 / 16.0
+    }
+}
+
+/// Adds to `filtered` the `columns`, and to the drop of each the levels of
+/// each colour component that `drop` gives for its place in the order of
+/// their bits.
 fn add_each(
     columns: &Columns,
     filtered: &mut Option<Box<Filtered>>,
-    drop: impl Fn(usize) -> f32,
+    drop: impl Fn(usize) -> [f32; 3],
 ) {
     let filtered = filtered.get_or_insert_with(Default::default);
     let mut index = 0;
@@ -204,7 +237,10 @@ fn add_each(
         while left != 0 {
             let z = left.trailing_zeros() as usize;
             left &= left - 1;
-            filtered.drops[x * CHUNK + z] += drop(index);
+            let sums = &mut filtered.drops[x * CHUNK + z];
+            for (sum, drop) in sums.iter_mut().zip(drop(index)) {
+                *sum += drop;
+            }
             index += 1;
         }
     }
@@ -279,15 +315,29 @@ impl FilterCounts {
                 counts: in_order(&|index| counts[index]),
             };
         }
-        let sums = in_order(&|index| {
-            let levels: f32 = self
-                .counts
-                .iter()
-                .map(|(filter, counts)| counts[index] as f32 * filter.dim_levels())
-                .sum();
-            (levels * 16.0).round().min(255.0) as u8
-        });
-        ColumnFilters::Summed { columns, sums }
+        let mut sums = Vec::new();
+        for (x, column) in columns.iter().enumerate() {
+            let mut left = *column;
+            while left != 0 {
+                let z = left.trailing_zeros() as usize;
+                left &= left - 1;
+                let mut levels = [0.0f32; 3];
+                for (filter, counts) in &self.counts {
+                    let count = counts[x * CHUNK + z];
+                    if count == 0 {
+                        continue;
+                    }
+                    for (sum, drop) in levels.iter_mut().zip(filter.drops()) {
+                        *sum += count as f32 * drop;
+                    }
+                }
+                sums.push(levels.map(sum_of_levels));
+            }
+        }
+        ColumnFilters::Summed {
+            columns,
+            sums: sums.into_boxed_slice(),
+        }
     }
 }
 

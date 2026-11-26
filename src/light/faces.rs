@@ -50,12 +50,17 @@
 //! Border levels cost one bit plane of a face per bit of a level, for each
 //! run on each face that two or more runs light. So they grow with how many
 //! light colours meet on the faces of a chunk.
+//!
+//! Sky light keeps no border levels. Its three component runs are hashed
+//! keyed by their component, as voxel light runs are, but a neighbour whose
+//! sky light has a colour is counted as reachable wherever sky light lies
+//! beside it: see [`touches_colored_sky`].
 
 use std::sync::Arc;
 
 use bevy::prelude::*;
 
-use super::color::{voxel_index, EmissionTable, WHITE};
+use super::color::{voxel_index, ChunkColor, EmissionTable, WHITE};
 use super::config::LightPrecision;
 use super::filter::LightFilters;
 use super::inputs::Occupancy;
@@ -330,6 +335,9 @@ fn run_level(light: &ChunkLight, face: Face, u: usize, v: usize, color: u16) -> 
 ///   [`emissive_reaches_sooner`].
 /// - At some pair of touching voxels, one holds a light filter with a colour
 ///   and the other holds voxel light: see [`touches_colored_filter`].
+/// - At some pair of touching open voxels, the voxel of `from` holds sky
+///   light and the voxel of `to` holds sky light of a colour: see
+///   [`touches_colored_sky`].
 ///
 /// `sky_scale` is `None` with sky light off. `colors` is the emission table
 /// of the world where it is coloured, and `None` in a white world. With
@@ -382,7 +390,48 @@ pub(crate) fn could_reach_sooner<I>(
     voxel
         || colors.is_some() && touches_colored_filter(from, to, face)
         || emissive_reaches_sooner(from, to, face, voxel_scale, colors)
-        || sky_scale.is_some_and(|scale| reaches(scale, |light| &light.sky))
+        || sky_scale.is_some_and(|scale| {
+            reaches(scale, |light| &light.sky) || touches_colored_sky(from, to, face)
+        })
+}
+
+/// Whether, at some pair of touching open voxels on `face`, the voxel of
+/// `from` holds sky light and the voxel of `to` holds sky light whose colour
+/// isn't white.
+///
+/// A chunk keeps only the highest level of its three component runs of sky
+/// light, so the comparison of levels can't tell whether light from `from`
+/// would raise a dimmer component of `to`. Where the sky light of `to` is
+/// white, its components are all at its level, and the comparison of levels
+/// is exact. Elsewhere this counts the neighbour as reachable whenever
+/// `from` holds sky light beside it, which overestimates near light filters
+/// with a colour.
+fn touches_colored_sky(from: &ChunkLight, to: &ChunkLight, face: Face) -> bool {
+    if to.sky_color == ChunkColor::White {
+        return false;
+    }
+    if let ChunkLevels::Uniform(0) = from.sky {
+        return false;
+    }
+    let back = face.opposite();
+    for u in 0..CHUNK {
+        for v in 0..CHUNK {
+            let (fx, fy, fz) = face.voxel(u, v);
+            let (tx, ty, tz) = back.voxel(u, v);
+            if from.inputs.opaque().holds(fx, fy, fz)
+                || to.inputs.opaque().holds(tx, ty, tz)
+            {
+                continue;
+            }
+            if from.sky.at(fx, fy, fz) > 0
+                && to.sky.at(tx, ty, tz) > 0
+                && to.sky_color.packed_at(tx, ty, tz) != WHITE
+            {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// Whether, at some pair of touching open voxels on `face`, a run of `from`

@@ -2969,6 +2969,7 @@ fn with_fill_cells(light: &Arc<ChunkLight>, fill: &CellFill) -> Arc<ChunkLight> 
         sky: ChunkLevels::Planes(planes.into_boxed_slice()),
         voxel: light.voxel.clone(),
         color: light.color.clone(),
+        sky_color: light.sky_color.clone(),
         borders: light.borders.clone(),
         precision,
     })
@@ -3417,6 +3418,7 @@ mod tests {
             sky: ChunkLevels::Planes(vec![above; precision.bits()].into_boxed_slice()),
             voxel: ChunkLevels::Uniform(0),
             color: Default::default(),
+            sky_color: Default::default(),
             borders: Default::default(),
             precision,
         };
@@ -3447,6 +3449,7 @@ mod tests {
             sky: ChunkLevels::Uniform(precision.top()),
             voxel: ChunkLevels::Uniform(0),
             color: Default::default(),
+            sky_color: Default::default(),
             borders: Default::default(),
             precision,
         };
@@ -3595,6 +3598,7 @@ mod tests {
             sky: light.sky.clone(),
             voxel: ChunkLevels::Uniform(voxel),
             color: light.color.clone(),
+            sky_color: light.sky_color.clone(),
             borders: light.borders.clone(),
             precision: light.precision,
         })
@@ -3640,6 +3644,7 @@ mod tests {
             sky: ChunkLevels::Uniform(precision.top()),
             voxel: ChunkLevels::Uniform(0),
             color: Default::default(),
+            sky_color: Default::default(),
             borders: Default::default(),
             precision,
         })
@@ -3800,6 +3805,7 @@ mod tests {
             sky: ChunkLevels::Planes(sky.into_boxed_slice()),
             voxel: ChunkLevels::Uniform(0),
             color: Default::default(),
+            sky_color: Default::default(),
             borders: Default::default(),
             precision: LightPrecision::Steps16,
         })
@@ -3929,6 +3935,7 @@ mod tests {
             },
             voxel: ChunkLevels::Uniform(0),
             color: Default::default(),
+            sky_color: Default::default(),
             borders: Default::default(),
             precision: LightPrecision::Steps16,
         });
@@ -4017,6 +4024,7 @@ mod tests {
             sky: ChunkLevels::Uniform(0),
             voxel: ChunkLevels::Uniform(5),
             color: ChunkColor::Mixed(colors),
+            sky_color: Default::default(),
             borders: Default::default(),
             precision,
         };
@@ -4144,6 +4152,7 @@ mod tests {
             sky: light.sky.clone(),
             voxel: light.voxel.clone(),
             color: light.color.clone(),
+            sky_color: light.sky_color.clone(),
             borders: light.borders.clone(),
             precision: light.precision,
         });

@@ -42,8 +42,19 @@
 //!   0. The earliest join over all floods wins.
 //!
 //! The component floods run after every other flood, with no emissive voxel
-//! of their own, and mix with the others as any flood does. Sky light meets
-//! every filter by its dim alone.
+//! of their own, and mix with the others as any flood does.
+//!
+//! Sky light floods once for each colour component, never handing off. Each
+//! component flood meets every filter as a delay of the drop of its own
+//! component, or not at all where the filter colour lacks that component.
+//! Direct sky of each component sums the drops of that component down its
+//! column, and joins the flood of that component at the round of its sum.
+//! The sky level of a voxel is the highest of the three, and its sky colour
+//! mixes the three by the same rule as voxel light colours. A world whose
+//! filters lack a colour floods the three alike, so its sky colour is white.
+//!
+//! Sky fill stays colourless: the fill reference reads the filters of a
+//! world by their dim alone.
 
 use bevy::prelude::*;
 
@@ -126,6 +137,8 @@ pub(super) struct Reference {
     sky: Vec<u8>,
     /// The light colour of the voxel light of every voxel, in linear RGB.
     color: Vec<[f32; 3]>,
+    /// The colour of the sky light of every voxel, in linear RGB.
+    sky_color: Vec<[f32; 3]>,
 }
 
 /// Returns `color` scaled so its brightest component is 1, with each negative
@@ -335,6 +348,7 @@ impl Reference {
             voxel: vec![0; count],
             sky: vec![0; count],
             color: vec![[1.0; 3]; count],
+            sky_color: vec![[1.0; 3]; count],
         };
 
         let mut colors: Vec<[f32; 3]> = Vec::new();
@@ -464,7 +478,41 @@ impl Reference {
         voxel_at: impl Fn(IVec3) -> WorldVoxel<I>,
         filter: impl Fn(I) -> Option<f32>,
     ) -> Self {
-        let mut reference = Self::voxel_light_through(
+        Self::colored_sky_light_through(
+            steps,
+            min,
+            max,
+            reach,
+            shape,
+            sky,
+            voxel_at,
+            |material| filter(material).map(|dim| (dim, [1.0; 3])),
+        )
+    }
+
+    /// Works as [`sky_light_through`](Self::sky_light_through) through light
+    /// filters that may have a colour. `filter` gives the dim of a
+    /// translucent material and its colour in linear RGB, which is scaled so
+    /// its brightest component is 1.
+    ///
+    /// Each colour component floods on its own. A component drops by the dim
+    /// plus `log₀.₇` of that component of the filter colour, and a component
+    /// of 0 blocks it. For example, under red glass of `srgb(1.0, 0.5, 0.5)`
+    /// with no dim, the red flood has direct sky at full strength, and the
+    /// green and blue ones about 4.4 levels later. The floor reads sky 15 in
+    /// the mix of the three, which is the red of the glass.
+    #[allow(clippy::too_many_arguments)]
+    pub fn colored_sky_light_through<I: Copy + PartialEq>(
+        steps: u32,
+        min: IVec3,
+        max: IVec3,
+        reach: u32,
+        shape: LightShape,
+        sky: &Sky,
+        voxel_at: impl Fn(IVec3) -> WorldVoxel<I>,
+        filter: impl Fn(I) -> Option<RefFilter>,
+    ) -> Self {
+        let mut reference = Self::colored_voxel_light_through(
             steps,
             min,
             max,
@@ -474,7 +522,17 @@ impl Reference {
             |_| None,
             &filter,
         );
+        // The levels each component of a material drops, `None` for a
+        // component its filter blocks, or `None` for an opaque material.
+        let drops_of = |material: I| -> Option<[Option<f64>; 3]> {
+            let (dim, color) = filter(material)?;
+            let color = brightest_at_1(color).unwrap_or([0.0; 3]);
+            Some(color.map(|c| {
+                (c > 0.0).then(|| dim.max(0.0) as f64 + (c as f64).ln() / 0.7f64.ln())
+            }))
+        };
         let size = reference.size;
+        let count = reference.open.len();
         // The highest voxel each chunk's column must be clear up to.
         let top = |y: i32| -> Option<i32> {
             let chunk = y.div_euclid(32);
@@ -484,7 +542,8 @@ impl Reference {
                 Sky::Off => None,
             }
         };
-        let mut direct = vec![None; reference.open.len()];
+        let mut direct: [Vec<Option<u32>>; 3] =
+            std::array::from_fn(|_| vec![None; count]);
         if let Some(highest) = top(max.y - 1) {
             for z in 0..size.z {
                 for x in 0..size.x {
@@ -493,18 +552,27 @@ impl Reference {
                     // height drop, summed from the highest.
                     let mut opaque_from = i32::MAX;
                     let at = |y: i32| (y - min.y) as usize;
-                    let mut dropped = vec![0.0f64; at(highest + 2)];
-                    let mut sum = 0.0f64;
+                    // For each component, the summed drop and the count of
+                    // voxels blocking it, from the highest down.
+                    let mut dropped = vec![[(0.0f64, 0u32); 3]; at(highest + 2)];
+                    let mut sum = [(0.0f64, 0u32); 3];
                     for y in (min.y..=highest).rev() {
                         let p = IVec3::new(min.x + x, y, min.z + z);
                         let voxel = voxel_at(p);
-                        let levels = match voxel {
-                            WorldVoxel::Solid(material) => filter(material),
+                        let drops = match voxel {
+                            WorldVoxel::Solid(material) => drops_of(material),
                             _ => None,
                         };
-                        sum += levels.unwrap_or(0.0) as f64;
+                        if let Some(drops) = drops {
+                            for (sum, drop) in sum.iter_mut().zip(drops) {
+                                match drop {
+                                    Some(drop) => sum.0 += drop,
+                                    None => sum.1 += 1,
+                                }
+                            }
+                        }
                         dropped[at(y)] = sum;
-                        if voxel.is_solid() && levels.is_none() {
+                        if voxel.is_solid() && drops.is_none() {
                             opaque_from = y;
                             continue;
                         }
@@ -515,30 +583,68 @@ impl Reference {
                         if opaque_from <= window_top {
                             continue;
                         }
-                        let levels = sum - dropped[at(window_top + 1)];
-                        let rounds = (levels * (reach + 1) as f64 / 15.0).round() as u32;
-                        if rounds <= reach {
-                            direct[i] = Some(rounds);
+                        for (c, direct) in direct.iter_mut().enumerate() {
+                            let above = dropped[at(window_top + 1)][c];
+                            if sum[c].1 > above.1 {
+                                continue;
+                            }
+                            let levels = sum[c].0 - above.0;
+                            let rounds =
+                                (levels * (reach + 1) as f64 / 15.0).round() as u32;
+                            if rounds <= reach {
+                                direct[i] = Some(rounds);
+                            }
                         }
                     }
                 }
             }
         }
-        reference.direct = direct;
-        let sources: Vec<(usize, u32)> = (0..reference.direct.len())
-            .filter_map(|i| Some((i, reference.direct[i]?)))
+        let mut levels: [Vec<u8>; 3] = Default::default();
+        for (c, levels) in levels.iter_mut().enumerate() {
+            let sources: Vec<(usize, u32)> = (0..count)
+                .filter_map(|i| Some((i, direct[c][i]?)))
+                .collect();
+            let meets: Vec<Meets> = reference
+                .filter
+                .iter()
+                .map(|filter| match filter {
+                    Some((dim, color)) if color[c] > 0.0 => {
+                        Meets::Delay(rounds_of(dim + color[c].log(0.7), reach))
+                    }
+                    Some(_) => Meets::Closed,
+                    None => Meets::Delay(0),
+                })
+                .collect();
+            let (distances, _) = reference.flood_through(&sources, &[], &meets);
+            *levels = distances
+                .iter()
+                .enumerate()
+                .map(|(i, distance)| match direct[c][i] {
+                    _ if !reference.open[i] => 0,
+                    Some(0) => steps as u8,
+                    Some(rounds) => reference.level((*distance).min(rounds)),
+                    None => reference.level(*distance),
+                })
+                .collect();
+        }
+        reference.direct = (0..count)
+            .map(|i| (0..3).filter_map(|c| direct[c][i]).min())
             .collect();
-        let distances = reference.flood(&sources);
-        reference.sky = distances
-            .iter()
-            .enumerate()
-            .map(|(i, distance)| match reference.direct[i] {
-                Some(0) => steps as u8,
-                _ if !reference.open[i] => 0,
-                Some(rounds) => reference.level((*distance).min(rounds)),
-                None => reference.level(*distance),
-            })
-            .collect();
+        let components = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+        for i in 0..count {
+            let level = levels.iter().map(|levels| levels[i]).max().unwrap_or(0);
+            reference.sky[i] = level;
+            if level == 0 {
+                continue;
+            }
+            let reaching: Vec<([f32; 3], f32)> = components
+                .iter()
+                .zip(&levels)
+                .filter(|(_, levels)| levels[i] > 0)
+                .map(|(color, levels)| (*color, reference.read(levels[i])))
+                .collect();
+            reference.sky_color[i] = mixed(&reaching);
+        }
         reference
     }
 
@@ -607,6 +713,11 @@ impl Reference {
     /// The sky light level at `position`, in steps.
     pub fn sky_at(&self, position: IVec3) -> u8 {
         self.sky[self.index(position).expect("a position in the box")]
+    }
+
+    /// Returns the colour of the sky light at `position`, in linear RGB.
+    pub fn sky_color_at(&self, position: IVec3) -> [f32; 3] {
+        self.sky_color[self.index(position).expect("a position in the box")]
     }
 
     /// `steps` read on the 0 to 15 scale `light_at` reads.

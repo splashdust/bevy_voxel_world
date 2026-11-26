@@ -911,6 +911,7 @@ impl<'a, C: VoxelWorldConfig> GridVoxels<'a, C> {
                     } else {
                         LinearRgba::WHITE
                     },
+                    sky_color: LinearRgba::WHITE,
                 });
             }
             return Some(world);
@@ -926,14 +927,20 @@ impl<'a, C: VoxelWorldConfig> GridVoxels<'a, C> {
             (world.voxel_color, world_voxel),
             (own.voxel_color, own.voxel),
         ]);
+        let sky = if capped {
+            world.sky.min(own.sky)
+        } else {
+            world.sky
+        };
         Some(crate::light::LightLevels {
-            sky: if capped {
-                world.sky.min(own.sky)
-            } else {
-                world.sky
-            },
+            sky,
             voxel: world_voxel.max(own.voxel),
             voxel_color,
+            sky_color: if sky > 0.0 {
+                world.sky_color
+            } else {
+                LinearRgba::WHITE
+            },
         })
     }
 }

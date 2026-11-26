@@ -74,8 +74,7 @@ impl LightPrecision {
 
 /// The light at a voxel, as
 /// [`VoxelWorld::light_at`](crate::prelude::VoxelWorld::light_at) reads it:
-/// a level of sky light, a level of voxel light, and the colour of the voxel
-/// light.
+/// a level of sky light, a level of voxel light, and the colour of each.
 ///
 /// Each level runs from 0, pitch black, to 15. Sky light at 15 means the
 /// voxel has direct sky, as [`direct_sky`](Self::direct_sky) reports. Under
@@ -97,6 +96,20 @@ pub struct LightLevels {
     /// `voxel` is 0, and everywhere in a world whose emissive voxels all give
     /// white light.
     pub voxel_color: LinearRgba,
+    /// The colour sky light took from the light filters it passed, scaled so
+    /// its brightest component is 1, as [`voxel_color`](Self::voxel_color)
+    /// is.
+    ///
+    /// Under a roof of red glass, sky light reaches the floor red. Where sky
+    /// light passed filters of several colours, or came round them, this is
+    /// the colour the light mixes to. The colour is white where `sky` is 0,
+    /// and everywhere in a world whose light filters all lack a colour.
+    ///
+    /// The colour of the sky itself isn't part of it: that comes from the
+    /// scene lighting of the game, such as its ambient light, environment map
+    /// and directional light. To tint an entity as the world tints its faces,
+    /// multiply the colour of the sky light of the scene by this.
+    pub sky_color: LinearRgba,
 }
 
 impl LightLevels {
@@ -106,6 +119,7 @@ impl LightLevels {
             sky: sky as f32,
             voxel: voxel as f32,
             voxel_color: LinearRgba::WHITE,
+            sky_color: LinearRgba::WHITE,
         }
     }
 
@@ -115,6 +129,7 @@ impl LightLevels {
             sky: precision.level_of(sky),
             voxel: precision.level_of(voxel),
             voxel_color: LinearRgba::WHITE,
+            sky_color: LinearRgba::WHITE,
         }
     }
 
@@ -123,6 +138,19 @@ impl LightLevels {
     pub(crate) fn with_voxel_color(self, color: LinearRgba) -> Self {
         Self {
             voxel_color: if self.voxel > 0.0 {
+                color
+            } else {
+                LinearRgba::WHITE
+            },
+            ..self
+        }
+    }
+
+    /// Returns these levels with their sky light in `color`. Where they hold
+    /// no sky light, the colour stays white, since no sky light colour shows.
+    pub(crate) fn with_sky_color(self, color: LinearRgba) -> Self {
+        Self {
+            sky_color: if self.sky > 0.0 {
                 color
             } else {
                 LinearRgba::WHITE

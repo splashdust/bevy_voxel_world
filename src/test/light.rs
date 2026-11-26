@@ -44,6 +44,8 @@ mod route;
 #[cfg(feature = "light_propagation")]
 mod settings;
 #[cfg(feature = "light_propagation")]
+mod sky_colors;
+#[cfg(feature = "light_propagation")]
 mod sky_fill;
 #[cfg(feature = "light_propagation")]
 mod sky_light;

@@ -115,7 +115,10 @@ use std::time::Duration;
 use bevy::platform::time::Instant;
 use bevy::prelude::*;
 
-use super::color::{pack, unpack, ChunkColor, EmissionTable, Emitter, RunMixer, WHITE};
+use super::color::{
+    unpack, ChunkColor, ComponentMixer, EmissionTable, Emitter, RunMixer,
+    COMPONENT_COLORS, WHITE,
+};
 use super::config::LightPrecision;
 use super::config::LightShape;
 use super::faces::{could_reach_sooner, run_hashes, BorderLevels, Face, FaceHashes};
@@ -172,6 +175,10 @@ pub(crate) struct ChunkLight {
     pub voxel: ChunkLevels,
     /// The light colour of its voxel light.
     pub color: ChunkColor,
+    /// The colour its sky light took from the light filters it passed:
+    /// [`ChunkColor::White`] unless its light box ran three component runs
+    /// of sky light.
+    pub sky_color: ChunkColor,
     /// The levels of each light colour on the faces where light of two or
     /// more light colours lights the voxels of the chunk. The arrival
     /// comparison, [`could_reach_sooner`], reads them.
@@ -189,6 +196,7 @@ impl ChunkLight {
             && self.sky == other.sky
             && self.voxel == other.voxel
             && self.color == other.color
+            && self.sky_color == other.sky_color
     }
 
     /// Whether `other` is the [same light](Self::same_light) with the same
@@ -235,6 +243,7 @@ impl ChunkLight {
             self.precision,
         )
         .with_voxel_color(self.color.at(x, y, z))
+        .with_sky_color(self.sky_color.at(x, y, z))
     }
 }
 
@@ -312,6 +321,10 @@ pub(crate) struct LightCounters {
     /// Of those, the component runs that light was handed on to at a light
     /// filter with a colour.
     pub component_runs: AtomicU64,
+    /// Runs of sky light of one colour component each, three in every solve
+    /// whose light box holds a light filter with a colour or takes direct
+    /// sky through one. A solve that runs sky light once isn't counted.
+    pub sky_component_runs: AtomicU64,
     /// Runs of [`colors_reaching`], each on a light box that still held
     /// [`REACH_RUN_COLORS`] or more light colours after the cull, with
     /// `skip_unreached_colors` on.
@@ -770,7 +783,7 @@ fn solve<I>(
     snapshot.neighbours[neighbour_index(IVec3::ZERO)] = Some(inputs.clone());
     let started = Instant::now();
     let fill_seeds = seeding.as_ref().map(|seeding| seeding.hash);
-    let (sky, sky_faces) = match &settings.sky_scale {
+    let (sky, sky_faces, sky_color) = match &settings.sky_scale {
         Some(scale) => solve_sky(
             &snapshot.neighbours,
             snapshot.missing,
@@ -780,7 +793,11 @@ fn solve<I>(
             seeding.as_ref(),
             &settings.counters,
         ),
-        None => (ChunkLevels::Uniform(0), FaceHashes::uniform(0)),
+        None => (
+            ChunkLevels::Uniform(0),
+            FaceHashes::uniform(0),
+            ChunkColor::White,
+        ),
     };
     let colors = settings.emission.is_colored().then_some(&settings.emission);
     let (voxel, voxel_faces, color, borders) = if colors.is_some() {
@@ -823,6 +840,7 @@ fn solve<I>(
         sky,
         voxel,
         color,
+        sky_color,
         borders,
         precision: settings.precision,
     });
@@ -1027,8 +1045,7 @@ pub(crate) fn solve_voxel_colors<I>(
         seeded.retain(|_| *reaches.next().expect("a colour"));
     }
     let reach = scale.reach();
-    let component_colors =
-        [LinearRgba::RED, LinearRgba::GREEN, LinearRgba::BLUE].map(pack);
+    let component_colors = COMPONENT_COLORS;
     // The seeds of each component run, and the voxels where it joins.
     let mut components: [(Vec<Seed>, Vec<Arrival>); 3] = Default::default();
     let mut runs = Vec::new();
@@ -1222,10 +1239,18 @@ fn read_cells(cells: &FillCells, position: IVec3) -> CellsAround {
 /// `direct` gives direct sky and, for a chunk that takes sky fill, the sky
 /// fill seeds `fill` found from the cells around it, and the voxels of the
 /// cells sky fill counts as direct sky. Returns it with its face hashes,
-/// indexed by [`Face`].
+/// indexed by [`Face`], and the colour it took from the light filters it
+/// passed.
 ///
 /// Direct sky holds the top level and doesn't fade. A chunk whose open voxels
 /// all have direct sky needs no spreading, and takes no sky fill.
+///
+/// Sky light runs once, meeting every light filter by its dim, unless sky
+/// light can meet a filter with a colour. It tells this by predicting: the
+/// light box holds such a filter, or takes direct sky through one from the
+/// column answers. Then it runs three times, once for each colour component,
+/// and the colour of each voxel mixes the three: see
+/// [`color`](super::color).
 pub(crate) fn solve_sky(
     neighbours: &Neighbourhood,
     missing: Missing,
@@ -1234,24 +1259,83 @@ pub(crate) fn solve_sky(
     shape: LightShape,
     fill: Option<&Seeding>,
     counters: &LightCounters,
+) -> (ChunkLevels, [u64; 6], ChunkColor) {
+    let centre = centre(neighbours);
+    if !centre.opaque().has_open_voxel() {
+        return (
+            ChunkLevels::Uniform(0),
+            FaceHashes::uniform(0),
+            ChunkColor::White,
+        );
+    }
+    let columns = matches!(direct, DirectSky::Columns);
+    let colored = neighbours.iter().flatten().any(|inputs| {
+        inputs
+            .filters
+            .as_ref()
+            .is_some_and(|filters| filters.any_colored())
+            || columns && inputs.takes_colored_sky()
+    });
+    let run = |component| {
+        sky_run(
+            neighbours, missing, &direct, scale, shape, fill, counters, component,
+        )
+    };
+    if !colored {
+        let (levels, faces) = run(None);
+        return (levels, faces, ChunkColor::White);
+    }
+    counters.sky_component_runs.fetch_add(3, Ordering::Relaxed);
+    let runs = [0, 1, 2].map(|component| run(Some(component)));
+    let faces = run_hashes(
+        COMPONENT_COLORS
+            .into_iter()
+            .zip(&runs)
+            .map(|(color, (_, faces))| (color, *faces)),
+    );
+    let (levels, color) = mixed_components(
+        &runs.map(|(levels, _)| levels),
+        centre.opaque(),
+        scale.precision(),
+    );
+    (levels, faces, color)
+}
+
+/// Runs sky light once over the light box of the chunk at the centre of
+/// `neighbours`, as [`solve_sky`] describes, and returns its levels and face
+/// hashes.
+///
+/// With a `component`, it runs the component run of that colour component:
+/// direct sky joins by the drops of that component in its columns, and every
+/// light filter delays it by the drop of that component, or closes where the
+/// filter blocks it. With none, it runs the one run of a light box where sky
+/// light meets no filter with a colour, which meets every filter by its dim.
+#[allow(clippy::too_many_arguments)]
+fn sky_run(
+    neighbours: &Neighbourhood,
+    missing: Missing,
+    direct: &DirectSky,
+    scale: &LevelScale,
+    shape: LightShape,
+    fill: Option<&Seeding>,
+    counters: &LightCounters,
+    component: Option<usize>,
 ) -> (ChunkLevels, [u64; 6]) {
     let centre = centre(neighbours);
-    let unlit = (ChunkLevels::Uniform(0), FaceHashes::uniform(0));
-    if !centre.opaque().has_open_voxel() {
-        return unlit;
-    }
+    let reach = scale.reach();
     // Direct sky that light filters delay joins the light at the end of the
     // round of its delay, a box of cells for each number of rounds.
     let mut later: Vec<(u32, Box<DirectCells>)> = Vec::new();
     let mut direct: DirectCells = match direct {
         DirectSky::Columns => {
-            let reach = scale.reach();
             let mut direct: DirectCells = std::array::from_fn(|_| None);
             for (index, inputs) in neighbours.iter().enumerate() {
                 let Some(inputs) = inputs else {
                     continue;
                 };
-                for (rounds, plane) in inputs.direct_sky_by_rounds(reach) {
+                // Without a colour near, every component drops alike.
+                let by = component.unwrap_or(0);
+                for (rounds, plane) in inputs.direct_sky_by_rounds(reach, by) {
                     if rounds == 0 {
                         direct[index] = Some(plane);
                         continue;
@@ -1269,7 +1353,7 @@ pub(crate) fn solve_sky(
             later.sort_by_key(|(rounds, _)| *rounds);
             direct
         }
-        DirectSky::Cells(cells) => *cells,
+        DirectSky::Cells(cells) => (**cells).clone(),
     };
     if let Some(seeding) = fill {
         add_sunlit(&mut direct, neighbours, &seeding.sunlit);
@@ -1286,9 +1370,17 @@ pub(crate) fn solve_sky(
     }
     let seeds = fill.and_then(|seeding| Some((seeding.seeds.as_ref()?, seeding.took)));
     if direct.iter().all(Option::is_none) && later.is_empty() && seeds.is_none() {
-        return unlit;
+        return (ChunkLevels::Uniform(0), FaceHashes::uniform(0));
     }
-    let (mut planes, faces) = spread(
+    let pass = |filter: &LightFilter| match component {
+        Some(component) => Pass::of_component(filter, component, reach),
+        None => Pass::by_dim(filter, reach),
+    };
+    let filtering = Filtering {
+        pass: &pass,
+        arrivals: &[],
+    };
+    let (mut planes, faces, _) = spread_through(
         neighbours,
         missing,
         scale,
@@ -1296,6 +1388,7 @@ pub(crate) fn solve_sky(
         &[],
         Some((&direct, &later)),
         seeds.map(|(seeds, took)| (seeds, took, counters)),
+        &filtering,
     );
     if let Some(own) = own {
         for plane in planes.iter_mut() {
@@ -1305,6 +1398,69 @@ pub(crate) fn solve_sky(
         }
     }
     (chunk_levels(planes, centre.opaque()), faces)
+}
+
+/// Returns the levels and sky light colour of a chunk whose open voxels the
+/// three component runs `runs`, of red, green and blue, light, with levels
+/// in steps of `precision`.
+///
+/// The level of a voxel is the highest of the three, and its colour the
+/// three mixed by the fixed mixing curve, through a [`ComponentMixer`]. The
+/// chunk holds one colour where every lit voxel mixes to the same.
+fn mixed_components(
+    runs: &[ChunkLevels; 3],
+    opaque: &Occupancy,
+    precision: LightPrecision,
+) -> (ChunkLevels, ChunkColor) {
+    if let [ChunkLevels::Uniform(red), ChunkLevels::Uniform(green), ChunkLevels::Uniform(blue)] =
+        runs
+    {
+        let (top, color) = ComponentMixer::new(precision).mix([*red, *green, *blue]);
+        let color = if top == 0 {
+            ChunkColor::White
+        } else {
+            ChunkColor::of(color)
+        };
+        return (ChunkLevels::Uniform(top), color);
+    }
+    let levels: Vec<Vec<u8>> = runs.iter().map(levels_by_voxel).collect();
+    let mixer = ComponentMixer::new(precision);
+    let mut packed = vec![WHITE; CHUNK * CHUNK * CHUNK];
+    let mut planes = empty_planes(precision);
+    let (mut one, mut uniform) = (None, true);
+    for column in 0..CHUNK * CHUNK {
+        let mut open = !opaque.column(column % CHUNK, column / CHUNK);
+        while open != 0 {
+            let z = open.trailing_zeros() as usize;
+            open &= open - 1;
+            let index = column + z * CHUNK * CHUNK;
+            let (top, color) =
+                mixer.mix([levels[0][index], levels[1][index], levels[2][index]]);
+            if top == 0 {
+                continue;
+            }
+            packed[index] = color;
+            uniform &= *one.get_or_insert(color) == color;
+            for (bit, plane) in planes.iter_mut().enumerate() {
+                plane[column] |= ((top >> bit & 1) as u32) << z;
+            }
+        }
+    }
+    let color = match one {
+        None => ChunkColor::White,
+        Some(one) if uniform => ChunkColor::of(one),
+        _ => ChunkColor::Mixed(packed.into()),
+    };
+    (chunk_levels(planes, opaque), color)
+}
+
+/// Returns the level of each voxel of the chunk in `levels`, at
+/// [`voxel_index`](super::color::voxel_index).
+fn levels_by_voxel(levels: &ChunkLevels) -> Vec<u8> {
+    match levels {
+        ChunkLevels::Uniform(level) => vec![*level; CHUNK * CHUNK * CHUNK],
+        ChunkLevels::Planes(planes) => voxel_levels(planes),
+    }
 }
 
 /// Adds to `direct` the voxels of the cells `sunlit` holds for each position
@@ -1848,6 +2004,7 @@ fn one_level(planes: &[Plane], opaque: &Occupancy) -> Option<u8> {
 mod tests {
     use super::*;
     use crate::light::fill::CellFill;
+    use crate::light::filter::LightFilters;
     use crate::light::inputs::EmissiveVoxel;
     use crate::light::view::{in_world, Missing};
     use crate::prelude::Emission;
@@ -1895,6 +2052,85 @@ mod tests {
             provisional: [0; CHUNK],
             filtered: None,
         }
+    }
+
+    /// The sky component runs that solving sky light for the chunk at the
+    /// centre of `neighbours` runs, with its sky light colour.
+    fn sky_component_runs(neighbours: &Neighbourhood) -> (u64, ChunkColor) {
+        let counters = LightCounters::default();
+        let (_, _, color) = solve_sky(
+            neighbours,
+            Missing::Solid,
+            DirectSky::Columns,
+            &scale(),
+            LightShape::Round,
+            None,
+            &counters,
+        );
+        (counters.sky_component_runs.load(Ordering::Relaxed), color)
+    }
+
+    /// Returns a column answer of sky in every column, through `filter` in
+    /// each, `count` voxels deep, above the chunk.
+    fn columns_through(filter: LightFilter, count: f32) -> ColumnAnswer {
+        ColumnAnswer {
+            filtered: Some(Box::new(crate::light::sky::Filtered {
+                columns: [!0; CHUNK],
+                drops: [filter.drops().map(|drop| count * drop); CHUNK * CHUNK],
+            })),
+            ..sky_columns()
+        }
+    }
+
+    #[test]
+    fn sky_light_runs_three_times_only_where_its_box_holds_a_coloured_filter_or_takes_sky_through_one(
+    ) {
+        let red = LightFilter::dim(0.0).with_color(Color::srgb(1.0, 0.5, 0.5));
+        let leaves = LightFilter::dim(1.0);
+        // Air with a floor of stone at y = 0, under open sky.
+        let floor = || {
+            let mut occupancy = Occupancy::Open;
+            for x in 0..CHUNK {
+                for z in 0..CHUNK {
+                    occupancy.set(x, 0, z, true);
+                }
+            }
+            occupancy.normalize();
+            occupancy
+        };
+        let plain = inputs(floor(), Vec::new(), sky_columns());
+
+        let (runs, color) = sky_component_runs(&around(&[(IVec3::ZERO, plain.clone())]));
+        assert_eq!((runs, color), (0, ChunkColor::White));
+
+        // A column answer through leaves has no colour.
+        let under_leaves = inputs(floor(), Vec::new(), columns_through(leaves, 3.0));
+        let (runs, color) = sky_component_runs(&around(&[(IVec3::ZERO, under_leaves)]));
+        assert_eq!((runs, color), (0, ChunkColor::White));
+
+        // A neighbour holding red glass puts a coloured filter in the box.
+        let glass = Arc::new(LightInputs {
+            filters: LightFilters::new(vec![(red, Occupancy::Full)], &Occupancy::Open)
+                .map(Arc::new),
+            occupancy: Occupancy::Open,
+            emissive: Vec::new().into(),
+            columns: sky_columns(),
+            ring: true,
+        });
+        let beside = around(&[(IVec3::ZERO, plain), (IVec3::X, glass)]);
+        assert_eq!(sky_component_runs(&beside).0, 3);
+
+        // A chunk under red glass takes coloured columns with no filter in
+        // its own box.
+        let under_red = inputs(floor(), Vec::new(), columns_through(red, 1.0));
+        let (runs, color) = sky_component_runs(&around(&[(IVec3::ZERO, under_red)]));
+        assert_eq!(runs, 3);
+        let ChunkColor::One(packed) = color else {
+            panic!("{color:?}")
+        };
+        let read = unpack(packed);
+        assert_eq!(read.red, 1.0);
+        assert!(read.green < 0.5 && read.green == read.blue, "{read:?}");
     }
 
     #[test]
@@ -2045,7 +2281,7 @@ mod tests {
         cells[neighbour_index(IVec3::ZERO)] = Some(mouth);
         let counters = LightCounters::default();
 
-        let (sky, _) = solve_sky(
+        let (sky, _, _) = solve_sky(
             &neighbours,
             Missing::Solid,
             DirectSky::Cells(Box::new(cells)),
@@ -2059,7 +2295,7 @@ mod tests {
             let expected = if steps > 14 { 0 } else { 15 - steps as u8 };
             assert_eq!(sky.at(31 - steps, 10, 10), expected, "{steps} steps in");
         }
-        let (columns, _) = solve_sky(
+        let (columns, _, _) = solve_sky(
             &neighbours,
             Missing::Solid,
             DirectSky::Columns,

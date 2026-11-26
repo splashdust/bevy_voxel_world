@@ -17,7 +17,9 @@
 //! Each run of the kernel meets a filter as [`Pass`] says: late by some
 //! rounds, closed, or handing its light on to the component runs. Voxel
 //! light reads the colour of a filter that way: see
-//! [`color`](super::color). Sky light meets every filter by its dim alone.
+//! [`color`](super::color). Sky light near a filter with a colour runs as
+//! three component runs, each meeting every filter by the drop of its own
+//! component, and otherwise meets every filter by its dim alone.
 
 use crate::translucency::LightFilter;
 use crate::voxel::WorldVoxel;
@@ -170,6 +172,18 @@ impl Pass {
     /// colour.
     pub fn by_dim(filter: &LightFilter, reach: u32) -> Self {
         Pass::Delay(rounds(filter.dim_levels(), reach))
+    }
+
+    /// Returns how the component run of colour component `component` meets
+    /// `filter`, for light of `reach`: late by the drop of that component,
+    /// or closed where the filter blocks it. Sky light meets filters this
+    /// way in a light box that runs three component runs of sky light.
+    pub fn of_component(filter: &LightFilter, component: usize, reach: u32) -> Self {
+        if filter.components()[component] == 0.0 {
+            Pass::Closed
+        } else {
+            Pass::Delay(rounds(filter.drops()[component], reach))
+        }
     }
 
     /// Returns how a run of voxel light of light colour `light`, with its

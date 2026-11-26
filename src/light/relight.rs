@@ -2053,6 +2053,7 @@ impl<C: VoxelWorldConfig> Relights<C> {
                             sky: light.sky.clone(),
                             voxel: light.voxel.clone(),
                             color: light.color.clone(),
+                            sky_color: light.sky_color.clone(),
                             borders: light.borders.clone(),
                             precision: light.precision,
                         });
@@ -2345,6 +2346,7 @@ fn refilter_landing<I: Copy + PartialEq>(
         sky: light.sky.clone(),
         voxel: light.voxel.clone(),
         color: light.color.clone(),
+        sky_color: light.sky_color.clone(),
         borders: light.borders.clone(),
         precision: light.precision,
     });
@@ -2467,6 +2469,7 @@ fn rebase(landing: &mut Landing, view: &LightView) {
         sky: light.sky.clone(),
         voxel: light.voxel.clone(),
         color: light.color.clone(),
+        sky_color: light.sky_color.clone(),
         borders: light.borders.clone(),
         precision: light.precision,
     });
