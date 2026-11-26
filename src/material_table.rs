@@ -355,7 +355,13 @@ impl<C: VoxelWorldConfig> WorldMaterials<C> {
     /// [`BlendedOrder::Sorted`]. Until the device is known, it also counts as
     /// one that can't.
     pub fn blended_order(&self) -> BlendedOrder {
-        match self.look.blended_order {
+        self.draws_in(self.look.blended_order)
+    }
+
+    /// Returns the order blended faces draw in when the world asks for
+    /// `order`, on the device of the world.
+    fn draws_in(&self, order: BlendedOrder) -> BlendedOrder {
+        match order {
             BlendedOrder::OrderIndependent if self.oit_runs != Some(true) => {
                 BlendedOrder::Sorted
             }
@@ -405,8 +411,10 @@ impl<C: VoxelWorldConfig> WorldMaterials<C> {
     ///
     /// A config change that leaves the materials alone, such as a change of
     /// spawning distance, keeps the version, so nothing keyed by it redoes
-    /// its work. The other look settings change materials and textures, not
-    /// meshes, so they keep it too.
+    /// its work. A change of the blended order remeshes only where it changes
+    /// the order faces draw in, in a world with a blended material. The
+    /// other look settings change materials and textures, not meshes, so
+    /// they keep the version too.
     pub fn follow(
         config: Res<C>,
         mut materials: ResMut<Self>,
@@ -416,7 +424,12 @@ impl<C: VoxelWorldConfig> WorldMaterials<C> {
         let table = MaterialTable::of_config(&*config, version.wrapping_add(1));
         let look = config.translucent_look();
         let mut redo = table.redo_after(&materials.table);
-        if look.blended_order != materials.look.blended_order {
+        let blends = table.materials.values().any(|properties| {
+            properties
+                .drawn
+                .is_some_and(|drawn| matches!(drawn.kind, TranslucentKind::Blended))
+        });
+        if blends && materials.draws_in(look.blended_order) != materials.blended_order() {
             // A remesh is the least a chunk redoes, so an owed regenerate
             // meshes under the new order too.
             redo = Some(redo.unwrap_or(TaskKind::Remesh));

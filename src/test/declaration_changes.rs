@@ -388,6 +388,46 @@ fn a_change_that_draws_nothing_differently_remeshes_nothing() {
 }
 
 #[test]
+fn a_change_of_blended_order_that_draws_nothing_differently_remeshes_nothing() {
+    // Without a device that runs order-independent transparency, blended
+    // faces sort under it as under the sorted order.
+    let no_oit: Change = |world| {
+        world.look.blended_order = BlendedOrder::OrderIndependent;
+    };
+    let fixed: Change = |world| world.look.blended_order = BlendedOrder::Fixed;
+    for (what, world, make) in [
+        (
+            "asking for OIT the device can't run",
+            DrawWorld::default(),
+            no_oit,
+        ),
+        (
+            "a fixed order with no blended material",
+            DrawWorld {
+                glass: None,
+                ..default()
+            },
+            fixed,
+        ),
+    ] {
+        let mut app = settled(world);
+        let start = frame(&app);
+
+        change(&mut app, make);
+        for _ in 0..5 {
+            app.update();
+        }
+
+        assert!(
+            !recorded::<ChunkWillRemesh<DrawWorld>>(&app)
+                .keys()
+                .any(|(at, _)| at >= start),
+            "{what} remeshed"
+        );
+    }
+}
+
+#[test]
 fn an_edit_that_arrives_during_a_remesh_wins() {
     let hold = Arc::new(AtomicBool::new(false));
     let mut app = settled(DrawWorld {
