@@ -312,12 +312,12 @@ impl ChunkLines {
 pub(crate) struct OpenLines(u8);
 
 impl OpenLines {
-    #[cfg(test)]
     pub fn is_open(self, direction: Direction) -> bool {
         self.0 & direction.bit() != 0
     }
 
     /// Whether any line is open, which makes the voxel direct sky.
+    #[cfg(test)]
     pub fn any(self) -> bool {
         self.0 != 0
     }
@@ -426,12 +426,18 @@ impl LineRecord {
     /// tint, so a line through glass counts as closed. The voxel then reads
     /// darker than the truth behind glass, never brighter.
     pub fn has_clear_line(&self, voxel: IVec3) -> bool {
+        // The chunk of the voxel holds no voxel of the sub-grid.
+        let open = self.open_lines(voxel, |_| false);
         Direction::ALL.into_iter().any(|direction| {
             let (along, across) = direction.axis.split(voxel);
             let chunk_along = along >> CHUNK_SHIFT;
-            let past = (direction.axis, across, chunk_along, direction.positive);
-            !self.row_holds_past(past.0, past.1, past.2, past.3)
-                && !self.row_filters_past(past.0, past.1, past.2, past.3)
+            open.is_open(direction)
+                && !self.row_filters_past(
+                    direction.axis,
+                    across,
+                    chunk_along,
+                    direction.positive,
+                )
         })
     }
 
