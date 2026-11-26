@@ -186,13 +186,24 @@ pub type ChunkWillSpawn<C> = ChunkEvent<C, WillSpawn>;
 pub struct WillSpawn;
 impl ChunkEventType for WillSpawn {}
 
-/// Fired every time a chunk's voxel data is published, after which it is
-/// readable through `VoxelWorld`: on its first publish and after every remesh.
+/// Fired every time the voxel data of a chunk is published, after which it is
+/// readable through `VoxelWorld`.
+///
+/// It fires after every chunk task that publishes voxel data: the first one
+/// of the chunk, the ones after voxel edits, and the ones that regenerate the
+/// chunk. A remesh publishes only new meshes, so it doesn't fire after one. A
+/// system that reads voxel data can wait for this message, and one that
+/// cares about how the chunk looks can read [`ChunkWillRemesh`] too.
 pub type ChunkPublished<C> = ChunkEvent<C, Published>;
 pub struct Published;
 impl ChunkEventType for Published {}
 
-/// Fired when a chunk is about to be remeshed.
+/// Fired when a chunk task is about to start for a chunk.
+///
+/// It fires before every chunk task, including a remesh, which meshes the
+/// published voxels of a chunk again after a change of how a material draws.
+/// Only a task that publishes voxel data is followed by [`ChunkPublished`],
+/// so a remesh is a `ChunkWillRemesh` with no `ChunkPublished` after it.
 pub type ChunkWillRemesh<C> = ChunkEvent<C, WillRemesh>;
 pub struct WillRemesh;
 impl ChunkEventType for WillRemesh {}
@@ -756,7 +767,7 @@ impl<C: VoxelWorldConfig> VoxelWorld<'_, '_, C> {
 
     /// Set the voxel at the given position. It replaces the generated voxel there
     /// until it is cleared or forgotten, and `get_voxel` returns it right away. Setting a
-    /// voxel doesn't spawn a chunk: a spawned chunk that contains it remeshes to show
+    /// voxel doesn't spawn a chunk: a spawned chunk that contains it updates to show
     /// it, and a chunk spawned later shows it from the start. When the same position
     /// is set more than once, the last voxel set wins.
     pub fn set_voxel(&mut self, position: IVec3, voxel: WorldVoxel<C::MaterialIndex>) {

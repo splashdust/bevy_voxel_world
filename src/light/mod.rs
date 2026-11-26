@@ -133,8 +133,9 @@ impl<C: VoxelWorldConfig> LightSettings<C> {
     /// 0 or with another data shape.
     ///
     /// A level-0 chunk whose light the world view holds for its current voxel
-    /// edits is being re-meshed after an edit, which relights it without its
-    /// task: the task keeps that light and skips its solve. A task that
+    /// edits is updating after an edit, which relights it without its task:
+    /// the task keeps that light and skips its solve. A remesh never gets
+    /// here, since it takes no light at all. A task that
     /// regenerates its chunk, `from_scratch`, always solves, since the
     /// chunk's voxels can change with no change to its edits, and its light
     /// landing puts the chunk's new occupancy and emissive voxels in the

@@ -35,6 +35,7 @@ use std::sync::Arc;
 use bevy::platform::collections::HashMap;
 use bevy::prelude::*;
 
+use crate::chunk_lifecycle::{ChunkRequests, TaskKind};
 use crate::configuration::VoxelWorldConfig;
 #[cfg(feature = "light_propagation")]
 use crate::light::config::Emission;
@@ -121,8 +122,9 @@ pub(crate) struct MaterialTable<I> {
     materials: HashMap<I, MaterialProperties>,
     /// Whether any material is translucent.
     translucent: bool,
-    /// Counts the changes to the table since the world started, so a cache
-    /// keyed by it never hands back work done under an older table.
+    /// Counts the changes to the table, and to the blended order of the
+    /// world, since the world started. The mesh cache is keyed by it, so it
+    /// never hands back meshes made under an older declaration.
     version: u32,
 }
 
@@ -191,10 +193,37 @@ impl<I: Copy + Eq + std::hash::Hash> MaterialTable<I> {
         !self.translucent
     }
 
-    /// Returns the number of changes made to the table since the world
-    /// started.
+    /// Returns the number of changes made to the table, and to the blended
+    /// order of the world, since the world started.
     pub fn version(&self) -> u32 {
         self.version
+    }
+
+    /// Returns the kind of chunk task every chunk holding a solid voxel needs
+    /// once the table `old` is replaced by this one, or `None` if no chunk
+    /// needs one.
+    ///
+    /// - A material made translucent or opaque changes the opacity counts of
+    ///   the chunks, which only generating works out, so the chunks
+    ///   regenerate.
+    /// - A material that draws in another way, with the same opacity, changes
+    ///   only meshes, so the chunks remesh.
+    ///
+    /// A change of light filter or of emission alone changes no mesh, and
+    /// light follows it on its own.
+    pub(crate) fn redo_after(&self, old: &Self) -> Option<TaskKind> {
+        let materials = self.materials.keys().chain(old.materials.keys());
+        let mut redo = None;
+        for &material in materials {
+            let (new, old) = (self.get(material), old.get(material));
+            if (new.seen == Seen::Opaque) != (old.seen == Seen::Opaque) {
+                return Some(TaskKind::Regenerate);
+            }
+            if new.drawn != old.drawn {
+                redo = Some(TaskKind::Remesh);
+            }
+        }
+        redo
     }
 
     /// Returns the properties of `material`.
@@ -276,21 +305,37 @@ impl<C: VoxelWorldConfig> WorldMaterials<C> {
         }
     }
 
-    /// Reads the lists and the look of the config again, and replaces the
-    /// table with a newer version where its materials changed.
+    /// Reads the lists and the look of the config again, replaces the table
+    /// with a newer version where its materials or the blended order
+    /// changed, and asks the chunks whose meshes or opacity counts changed
+    /// to remesh or regenerate.
     ///
     /// A config change that leaves the materials alone, such as a change of
     /// spawning distance, keeps the version, so nothing keyed by it redoes
-    /// its work.
-    pub fn follow(config: Res<C>, mut materials: ResMut<Self>) {
+    /// its work. The other look settings change materials and textures, not
+    /// meshes, so they keep it too.
+    pub fn follow(
+        config: Res<C>,
+        mut materials: ResMut<Self>,
+        requests: Option<ResMut<ChunkRequests<C>>>,
+    ) {
         let version = materials.table.version;
         let table = MaterialTable::of_config(&*config, version.wrapping_add(1));
-        if table.materials != materials.table.materials {
+        let look = config.translucent_look();
+        let mut redo = table.redo_after(&materials.table);
+        if look.blended_order != materials.look.blended_order {
+            // A remesh is the least a chunk redoes, so an owed regenerate
+            // meshes under the new order too.
+            redo = Some(redo.unwrap_or(TaskKind::Remesh));
+        }
+        if redo.is_some() || table.materials != materials.table.materials {
             materials.table = Arc::new(table);
         }
-        let look = config.translucent_look();
         if look != materials.look {
             materials.look = look;
+        }
+        if let (Some(redo), Some(mut requests)) = (redo, requests) {
+            requests.redo_every_chunk(redo);
         }
     }
 }

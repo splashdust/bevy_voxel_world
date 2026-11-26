@@ -817,6 +817,12 @@ where
     /// Whether the chunk is one translucent material throughout and shows the
     /// faces between its voxels, so it is meshed although it keeps no voxels.
     meshes_uniform: bool,
+    /// Whether the task meshes the published voxels of the chunk again and
+    /// publishes only its meshes: see [`remesh`](Self::remesh).
+    pub remeshes: bool,
+    /// The version of the material table the task meshes under, which keys
+    /// the mesh cache with the voxels.
+    materials_version: u32,
     /// The triangles of the blended mesh the task made, when that mesh
     /// resorts.
     pub blended_triangles: Option<Arc<BlendedTriangles>>,
@@ -857,6 +863,8 @@ impl<C: VoxelWorldConfig + Send + Sync + 'static, I: Hash + Copy + Eq> ChunkTask
             disagrees_with_hint: false,
             meshes: None,
             meshes_uniform: false,
+            remeshes: false,
+            materials_version: 0,
             blended_triangles: None,
             first_sort: None,
             user_bundle: None,
@@ -952,14 +960,10 @@ impl<C: VoxelWorldConfig + Send + Sync + 'static, I: Hash + Copy + Eq> ChunkTask
         self.chunk_data.no_opaque = opaque_count == 0;
         self.chunk_data.all_opaque = opaque_count == voxels.len();
 
-        self.meshes_uniform = false;
         match first_solid {
             Some(voxel) if self.chunk_data.is_full && one_material => {
                 self.chunk_data.fill_type = FillType::Uniform(voxel);
                 self.chunk_data.voxels = None;
-                self.meshes_uniform = !self.chunk_data.all_opaque
-                    && matches!(voxel, WorldVoxel::Solid(material)
-                        if !materials.get(material).hides_inner_faces());
             }
             Some(_) => {
                 self.chunk_data.fill_type = FillType::Mixed;
@@ -970,7 +974,34 @@ impl<C: VoxelWorldConfig + Send + Sync + 'static, I: Hash + Copy + Eq> ChunkTask
                 self.chunk_data.voxels = None;
             }
         }
+        self.hash_for(materials);
+    }
 
+    /// Readies the task to mesh `published`, the voxel data the chunk map
+    /// holds for the chunk, again under `materials`, with no generating and
+    /// no light solve.
+    ///
+    /// A remesh follows a change of how a material draws, which leaves every
+    /// material as opaque or translucent as it was. So the opacity flags of
+    /// the published data still hold, and only what decides the meshes is
+    /// worked out again.
+    pub fn remesh(&mut self, published: ChunkData<I>, materials: &MaterialTable<I>) {
+        self.chunk_data = published;
+        self.remeshes = true;
+        self.hash_for(materials);
+    }
+
+    /// Notes whether the chunk is meshed although it keeps no voxels, and
+    /// hashes its voxels for the mesh cache under `materials`.
+    fn hash_for(&mut self, materials: &MaterialTable<I>) {
+        self.materials_version = materials.version();
+        self.meshes_uniform = match self.chunk_data.fill_type {
+            FillType::Uniform(WorldVoxel::Solid(material)) => {
+                !self.chunk_data.all_opaque
+                    && !materials.get(material).hides_inner_faces()
+            }
+            _ => false,
+        };
         self.chunk_data.generate_hash();
         if self.meshes_uniform {
             self.chunk_data.voxels_hash = self.chunk_data.uniform_hash();
@@ -1003,7 +1034,7 @@ impl<C: VoxelWorldConfig + Send + Sync + 'static, I: Hash + Copy + Eq> ChunkTask
             let _span = bevy::log::info_span!("wait_mesh_cache_read").entered();
             mesh_map.read().unwrap()
         }
-        .contains_key(&self.voxels_hash())
+        .contains_key(&self.mesh_key())
     }
 
     /// Meshes the chunk from its voxels with `chunk_meshing_fn`, unless it has
@@ -1078,7 +1109,7 @@ impl<C: VoxelWorldConfig + Send + Sync + 'static, I: Hash + Copy + Eq> ChunkTask
     /// Sorts the cached blended mesh of the voxels of the chunk for
     /// `camera`, in the frame of the mesh, when that mesh resorts.
     pub fn sort_cached(&mut self, mesh_map: &RwLock<WeakMeshMap>, camera: Vec3) {
-        let cached = mesh_map.read().unwrap().get(&self.voxels_hash());
+        let cached = mesh_map.read().unwrap().get(&self.mesh_key());
         if let Some(triangles) = cached
             .as_ref()
             .and_then(|meshes| meshes.blended_triangles())
@@ -1105,8 +1136,18 @@ impl<C: VoxelWorldConfig + Send + Sync + 'static, I: Hash + Copy + Eq> ChunkTask
             || (self.chunk_data.voxels.is_none() && !self.meshes_uniform)
     }
 
-    pub fn voxels_hash(&self) -> u64 {
-        self.chunk_data.voxels_hash
+    /// Returns the key of the meshes of the chunk in the mesh cache: the hash
+    /// of its voxels and the version of the material table it meshes under.
+    ///
+    /// The version is in the key because the same voxels mesh differently
+    /// once the declaration of how materials draw changes. Without it, a
+    /// chunk meshing again after a change would find the meshes of a chunk of
+    /// the same voxels made before it.
+    pub fn mesh_key(&self) -> u64 {
+        let mut hasher = FixedHasher.build_hasher();
+        self.chunk_data.voxels_hash.hash(&mut hasher);
+        self.materials_version.hash(&mut hasher);
+        hasher.finish()
     }
 }
 

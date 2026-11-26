@@ -463,7 +463,8 @@ pub struct TranslucentLook {
     /// The order in which blended faces draw, so that a pane behind another
     /// shows through it. [`BlendedOrder::Sorted`] by default.
     ///
-    /// A change meshes every chunk with blended faces again. Multiplied faces
+    /// A change meshes every chunk that holds a solid voxel again, from the
+    /// voxels and light it has, nearest the camera first. Multiplied faces
     /// give the same result in any order, and ignore it.
     pub blended_order: BlendedOrder,
 

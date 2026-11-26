@@ -35,7 +35,9 @@ use crate::{
     streaming_policy::{CameraPosition, StartOrder},
     translucency::BlendedOrder,
     voxel::WorldVoxel,
-    voxel_edits::{chunks_including_box, ChangeSet, ChunkRange, EditedBox, VoxelEdits},
+    voxel_edits::{
+        chunks_including_box, ChangeSet, ChunkEdits, ChunkRange, EditedBox, VoxelEdits,
+    },
     voxel_world::{
         ChunkEvent as ChunkMessage, ChunkEventType, ChunkPublished, ChunkWillDespawn,
         ChunkWillRemesh, ChunkWillSpawn, ChunkWillUpdate, VoxelWorldCamera,
@@ -66,21 +68,21 @@ pub enum ChunkStatus {
 #[derive(Component)]
 pub enum ChunkState<T: Send + Sync + 'static> {
     /// `priority` chunks start their chunk task before the others. They are
-    /// the follow-ups of superseded tasks, chunks remeshing after a voxel
-    /// edit and chunks spawned with priority. A `from_scratch` chunk
-    /// regenerates: its task starts with none of the chunk's published voxel
-    /// data.
+    /// the follow-ups of superseded tasks, chunks updating after a voxel
+    /// edit and chunks spawned with priority. `kind` is the kind of task the
+    /// chunk waits for.
     Pending {
         priority: bool,
-        from_scratch: bool,
+        kind: TaskKind,
     },
-    /// `from_scratch` is the running task's own flag, kept for the task that
-    /// starts again if its cached mesh expires. `superseded` turns `Some` when
-    /// a voxel edit or a regenerate request makes the running task's inputs
-    /// stale. A follow-up task starts once this one is published.
+    /// `kind` is the kind of the running task, kept for the task that starts
+    /// again if its cached mesh expires. `superseded` turns `Some` when a
+    /// voxel edit, a regenerate request or a remesh request makes the inputs
+    /// of the running task stale. A follow-up task starts once this one is
+    /// published.
     Generating {
         task: T,
-        from_scratch: bool,
+        kind: TaskKind,
         superseded: Option<FollowUp>,
     },
     Ready,
@@ -90,11 +92,40 @@ pub enum ChunkState<T: Send + Sync + 'static> {
     },
 }
 
+/// What a chunk task starts from and what it publishes.
+///
+/// The kinds are ordered by how much of the chunk they redo, and a chunk
+/// owed two kinds of task owes the larger one, since it redoes the work of
+/// the smaller one too.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum TaskKind {
+    /// Meshes the published voxels of the chunk again, after a change of how
+    /// a material draws. It skips generating and solving light, and publishes
+    /// only the meshes, so the chunk map, the light and `ChunkPublished` see
+    /// nothing.
+    Remesh,
+    /// Generates the chunk over its published voxels and voxel edits, solves
+    /// its light, meshes it and publishes it all. The first task of a chunk
+    /// and the task after a voxel edit are of this kind.
+    Update,
+    /// Generates the chunk with none of its published voxels, as an update
+    /// does otherwise.
+    Regenerate,
+}
+
+impl TaskKind {
+    /// Returns the kind of task that does the work of both `self` and
+    /// `other`.
+    pub(crate) fn and(self, other: Self) -> Self {
+        self.max(other)
+    }
+}
+
 /// The task that follows a superseded task once that one is published.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FollowUp {
-    /// Whether the follow-up regenerates the chunk.
-    pub from_scratch: bool,
+    /// The kind of the follow-up task.
+    pub kind: TaskKind,
 }
 
 /// Something that happens to a chunk.
@@ -110,6 +141,9 @@ pub(crate) enum ChunkEvent<T> {
     /// The chunk must regenerate: its published voxel data is stale and its
     /// next task can't reuse it.
     Regenerate,
+    /// The chunk must mesh again: its meshes were made under a declaration
+    /// of how materials draw that has since changed.
+    Remesh,
     /// The chunk was chosen for despawning.
     Retire,
     /// The despawn step of a frame ran.
@@ -171,39 +205,38 @@ pub(crate) fn transition<T: Send + Sync + 'static>(
         }
         (state @ S::Retiring { .. }, _) => (state, Effect::None),
         (_, E::Retire) => (S::Retiring { kept: false }, Effect::AnnounceRetiring),
-        (S::Pending { from_scratch, .. }, E::TaskStarted(task)) => (
+        (S::Pending { kind, .. }, E::TaskStarted(task)) => (
             S::Generating {
                 task,
-                from_scratch,
+                kind,
                 superseded: None,
             },
             Effect::None,
         ),
+        // A remesh follow-up waits in start order, as the remesh of a Ready
+        // chunk does, since a change of declaration reaches every chunk.
         (S::Generating { superseded, .. }, E::TaskFinished) => {
             let state = match superseded {
-                Some(follow_up) => S::Pending {
-                    priority: true,
-                    from_scratch: follow_up.from_scratch,
+                Some(FollowUp { kind }) => S::Pending {
+                    priority: kind != TaskKind::Remesh,
+                    kind,
                 },
                 None => S::Ready,
             };
             (state, Effect::Publish)
         }
         // The chunk's task already started once, so it shouldn't wait behind
-        // the other Pending chunks again. Nothing was published, so a task
-        // that started from scratch starts from scratch again.
+        // the other Pending chunks again. Nothing was published, so the task
+        // that starts again owes the work of the dropped task too.
         (
             S::Generating {
-                from_scratch,
-                superseded,
-                ..
+                kind, superseded, ..
             },
             E::CachedMeshExpired,
         ) => (
             S::Pending {
                 priority: true,
-                from_scratch: from_scratch
-                    || superseded.is_some_and(|follow_up| follow_up.from_scratch),
+                kind: superseded.map_or(kind, |follow_up| kind.and(follow_up.kind)),
             },
             Effect::None,
         ),
@@ -211,32 +244,39 @@ pub(crate) fn transition<T: Send + Sync + 'static>(
         (
             S::Generating {
                 task,
-                from_scratch,
+                kind,
                 superseded,
             },
-            event @ (E::Edited | E::Regenerate),
-        ) => (
-            S::Generating {
-                task,
-                from_scratch,
-                superseded: Some(FollowUp {
-                    from_scratch: matches!(event, E::Regenerate)
-                        || superseded.is_some_and(|follow_up| follow_up.from_scratch),
-                }),
-            },
-            Effect::None,
-        ),
-        (S::Pending { from_scratch, .. }, E::Edited) => (
+            event @ (E::Edited | E::Regenerate | E::Remesh),
+        ) => {
+            let owed = match event {
+                E::Edited => TaskKind::Update,
+                E::Regenerate => TaskKind::Regenerate,
+                _ => TaskKind::Remesh,
+            };
+            (
+                S::Generating {
+                    task,
+                    kind,
+                    superseded: Some(FollowUp {
+                        kind: superseded
+                            .map_or(owed, |follow_up| follow_up.kind.and(owed)),
+                    }),
+                },
+                Effect::None,
+            )
+        }
+        (S::Pending { kind, .. }, E::Edited) => (
             S::Pending {
                 priority: true,
-                from_scratch,
+                kind: kind.and(TaskKind::Update),
             },
             Effect::None,
         ),
         (S::Ready, E::Edited) => (
             S::Pending {
                 priority: true,
-                from_scratch: false,
+                kind: TaskKind::Update,
             },
             Effect::None,
         ),
@@ -245,14 +285,23 @@ pub(crate) fn transition<T: Send + Sync + 'static>(
         (S::Pending { priority, .. }, E::Regenerate) => (
             S::Pending {
                 priority,
-                from_scratch: true,
+                kind: TaskKind::Regenerate,
             },
             Effect::None,
         ),
         (S::Ready, E::Regenerate) => (
             S::Pending {
                 priority: false,
-                from_scratch: true,
+                kind: TaskKind::Regenerate,
+            },
+            Effect::None,
+        ),
+        // A Pending chunk owes a remesh at least, and its task reads the
+        // declaration when it starts.
+        (S::Ready, E::Remesh) => (
+            S::Pending {
+                priority: false,
+                kind: TaskKind::Remesh,
             },
             Effect::None,
         ),
@@ -634,6 +683,10 @@ pub struct ChunkRequests<C: VoxelWorldConfig> {
     /// Boxes of voxels whose chunks must regenerate: see
     /// [`regenerate`](Self::regenerate).
     regenerate: Mutex<Vec<EditedBox>>,
+    /// The kind of task every chunk of the world holding a solid voxel needs
+    /// after a change of the declaration of materials: see
+    /// [`redo_every_chunk`](Self::redo_every_chunk).
+    redo: Option<TaskKind>,
     /// Whether this frame's commit lands as one handover.
     #[cfg(feature = "sub_grids")]
     handover: bool,
@@ -655,6 +708,7 @@ impl<C: VoxelWorldConfig> Default for ChunkRequests<C> {
             spawn: Vec::new(),
             retire: Vec::new(),
             regenerate: Mutex::default(),
+            redo: None,
             #[cfg(feature = "sub_grids")]
             handover: false,
             #[cfg(all(feature = "sub_grids", feature = "light_propagation"))]
@@ -726,6 +780,16 @@ impl<C: VoxelWorldConfig> ChunkRequests<C> {
     pub(crate) fn regenerate_boxes(&self, boxes: impl IntoIterator<Item = EditedBox>) {
         self.regenerate.lock().unwrap().extend(boxes);
     }
+
+    /// Asks every spawned chunk of the world whose published voxels the
+    /// change of declaration reaches to run a task of `kind`, a remesh or a
+    /// regenerate. Two requests before the next `apply_requests` ask for the
+    /// larger of their kinds.
+    ///
+    /// Sub-grid chunks are left alone.
+    pub(crate) fn redo_every_chunk(&mut self, kind: TaskKind) {
+        self.redo = Some(self.redo.map_or(kind, |redo| redo.and(kind)));
+    }
 }
 
 /// The systems of the chunk lifecycle of the voxel world `C`.
@@ -760,6 +824,7 @@ impl<C: VoxelWorldConfig> ChunkLifecycle<C> {
         mut requests: ResMut<ChunkRequests<C>>,
         mut index: ResMut<ChunkIndex<C>>,
         mut chunks: Query<&mut ChunkStateOf<C>>,
+        chunk_map: Res<ChunkMap<C, C::MaterialIndex>>,
         configuration: Res<C>,
         mut budget: ResMut<PoolBudget<C>>,
         mut messages: (
@@ -805,6 +870,16 @@ impl<C: VoxelWorldConfig> ChunkLifecycle<C> {
             &mut stale,
             ev_update,
         );
+        if let Some(kind) = requests.redo.take() {
+            redo_requested(
+                kind,
+                &mut index,
+                &mut chunks,
+                &chunk_map.get_read_lock(),
+                &stale,
+                ev_update,
+            );
+        }
         for key in stale {
             let Some(entity) = index.get_in(key) else {
                 continue;
@@ -832,7 +907,7 @@ impl<C: VoxelWorldConfig> ChunkLifecycle<C> {
             let mut chunk_entity = commands.spawn((
                 ChunkStateOf::<C>::Pending {
                     priority: request.priority,
-                    from_scratch: false,
+                    kind: TaskKind::Update,
                 },
                 request.transform,
             ));
@@ -1054,7 +1129,7 @@ impl<C: VoxelWorldConfig> ChunkLifecycle<C> {
             let mesh = match mesh_assets.as_mut() {
                 None => MeshDecision::Unchanged,
                 Some(mesh_assets) => {
-                    let hash = chunk_task.voxels_hash();
+                    let hash = chunk_task.mesh_key();
                     let mesh_handle = if chunk_task.skips_mesh() {
                         None
                     } else if let Some(mesh_handle) = mesh_cache.get_mesh_handle(&hash) {
@@ -1123,7 +1198,7 @@ impl<C: VoxelWorldConfig> ChunkLifecycle<C> {
                 let finished = Finished::<C> {
                     entity,
                     key: chunk.grid_key(),
-                    chunk_data: chunk_task.chunk_data,
+                    chunk_data: (!chunk_task.remeshes).then_some(chunk_task.chunk_data),
                     mesh,
                     first_sort: chunk_task.first_sort.take(),
                     user_bundle,
@@ -1304,6 +1379,59 @@ fn regenerate_requested<C: VoxelWorldConfig>(
     }
 }
 
+/// Asks every chunk of the world whose meshes or opacity counts a change of
+/// the declaration of materials can change to run a task of `kind`, and
+/// announces the updates of the chunks that regenerate and aren't in
+/// `stale`.
+///
+/// Those are the chunks whose published voxels hold a solid voxel. A remesh
+/// leaves out the chunks that are opaque throughout too, whose faces are all
+/// hidden whatever the declaration. A running task meshes under the old
+/// declaration, and its chunk may publish solid voxels it hasn't published
+/// yet, so every Generating chunk is asked too. A Pending chunk with no
+/// published voxels needn't be: its first task reads the new declaration.
+///
+/// Each chunk keeps its meshes until its task publishes. A Ready chunk waits
+/// in start order, nearest a camera first.
+fn redo_requested<C: VoxelWorldConfig>(
+    kind: TaskKind,
+    index: &mut ChunkIndex<C>,
+    chunks: &mut Query<&mut ChunkStateOf<C>>,
+    chunk_map: &ChunkMapData<C::MaterialIndex>,
+    stale: &HashSet<GridKey>,
+    ev_update: &mut MessageWriter<ChunkWillUpdate<C>>,
+) {
+    let keys: Vec<GridKey> = index.entities.grid_keys(GridId::WORLD).collect();
+    for key in keys {
+        let Some(entity) = index.get_in(key) else {
+            continue;
+        };
+        let Ok(mut state) = chunks.get_mut(entity) else {
+            continue;
+        };
+        let holds = chunk_map
+            .get_in(&key)
+            .filter(|data| data.entity == entity)
+            .is_some_and(|data| match kind {
+                TaskKind::Remesh => !data.is_empty && !data.all_opaque,
+                _ => !data.is_empty,
+            });
+        if !holds && state.status() != ChunkStatus::Generating {
+            continue;
+        }
+        let event = match kind {
+            TaskKind::Remesh => ChunkEvent::Remesh,
+            _ => ChunkEvent::Regenerate,
+        };
+        index.apply(entity, key.key(), &mut state, event);
+        if kind != TaskKind::Remesh && !stale.contains(&key) {
+            if let Some(message) = index.message(key, entity) {
+                ev_update.write(message);
+            }
+        }
+    }
+}
+
 /// The LOD levels in use on each grid that edits or regenerate requests
 /// reached this frame, each with its padding depth, worked out once per grid.
 #[derive(Default)]
@@ -1353,8 +1481,9 @@ pub(crate) enum MeshDecision {
 pub(crate) struct Finished<C: VoxelWorldConfig> {
     pub entity: Entity,
     pub key: GridKey,
-    /// The voxel data the chunk map takes for the chunk.
-    pub chunk_data: ChunkData<C::MaterialIndex>,
+    /// The voxel data the chunk map takes for the chunk, or `None` for a
+    /// remesh, which publishes only meshes.
+    pub chunk_data: Option<ChunkData<C::MaterialIndex>>,
     pub mesh: MeshDecision,
     /// The order the task sorted a shown blended mesh that resorts in.
     pub first_sort: Option<FirstSort>,
@@ -1370,6 +1499,9 @@ pub(crate) struct Finished<C: VoxelWorldConfig> {
 /// light with `light_work`, and queues its voxel data for the chunk map. The
 /// next `flush_chunk_map_buffers` makes the data readable and writes
 /// `ChunkPublished`.
+///
+/// A remesh has no light and no voxel data, so it gives the chunk only its
+/// mesh, and no `ChunkPublished` follows.
 ///
 /// This is the only place a chunk is published.
 pub(crate) fn publish<C: VoxelWorldConfig>(
@@ -1414,12 +1546,17 @@ pub(crate) fn publish<C: VoxelWorldConfig>(
         }
     }
     // A sub-grid's chunk arrives too, so the light its commit's relight
-    // holds for its mesh lands with it.
+    // holds for its mesh lands with it. A remesh has neither light nor voxel
+    // data to land.
     #[cfg(feature = "light_propagation")]
-    if let (Some(work), Some(solved)) = (light_work, solved_light) {
-        work.arrive(key, entity, solved, &chunk_data);
+    if let (Some(work), Some(solved), Some(chunk_data)) =
+        (light_work, solved_light, chunk_data.as_ref())
+    {
+        work.arrive(key, entity, solved, chunk_data);
     }
-    chunk_map_update_buffer.push((key, chunk_data, entity));
+    if let Some(chunk_data) = chunk_data {
+        chunk_map_update_buffer.push((key, chunk_data, entity));
+    }
 }
 
 /// The Pending chunks of the voxel world `C`, as the [`PoolBudget`] starts
@@ -1511,18 +1648,33 @@ impl<C: VoxelWorldConfig> TaskStarter<'_, C> {
             // index on the next frame at the latest.
             return false;
         };
-        let ChunkState::Pending { from_scratch, .. } = *state else {
+        let ChunkState::Pending { kind, .. } = *state else {
             return false;
         };
+        let from_scratch = kind == TaskKind::Regenerate;
 
         let key = chunk.key;
         let grid_key = chunk.grid_key();
+        // A remesh meshes the published voxels of the chunk. A chunk with no
+        // published data of its own has nothing to remesh, so it updates.
+        let published = (kind == TaskKind::Remesh)
+            .then(|| self.chunk_map.get_in(&grid_key))
+            .flatten()
+            .filter(|data| data.entity == entity)
+            .cloned();
         // A world chunk's voxels come from the world's voxel lookup over its
         // published data. A sub-grid has no generator: its chunk's voxels are
         // its voxel edits over air, worked out afresh each time, since its
         // published data still shows voxels whose edits were removed.
         let in_world = grid_key.is_world();
-        let (previous_chunk_data, voxel_data_fn, hint, lookup_delegate) = if in_world {
+        let (previous_chunk_data, voxel_data_fn, hint, lookup_delegate) = if published
+            .is_some()
+        {
+            // A remesh generates nothing, so it never calls a voxel lookup.
+            let nothing: VoxelLookupFn<C::MaterialIndex> =
+                Box::new(|_, _| WorldVoxel::Unset);
+            (published.clone(), nothing, FillHint::Unknown, None)
+        } else if in_world {
             // Data left by a despawned chunk at this key isn't this
             // chunk's, and a chunk that regenerates reuses none of its own.
             let previous_chunk_data =
@@ -1569,22 +1721,30 @@ impl<C: VoxelWorldConfig> TaskStarter<'_, C> {
         );
         let texture_index_mapper = self.configuration.texture_index_mapper().clone();
 
+        let edits = match published {
+            Some(_) => ChunkEdits::none(key.position),
+            None => self
+                .voxel_edits
+                .chunk_edits_in(grid_key, padding_depth(data_shape, key.lod_level)),
+        };
         let mut chunk_task = ChunkTask::<C, C::MaterialIndex>::new(
             chunk.entity,
             key,
             data_shape,
             mesh_shape,
-            self.voxel_edits
-                .chunk_edits_in(grid_key, padding_depth(data_shape, key.lod_level)),
+            edits,
             hint,
         );
+        if let Some(published) = published {
+            chunk_task.remesh(published, self.materials);
+        }
 
         #[cfg(not(feature = "light_propagation"))]
         let _ = lookup_delegate;
         // A sub-grid's chunk has no lookup delegate, which only the world's
-        // sky walks need.
+        // sky walks need. A remesh keeps the light the chunk has.
         #[cfg(feature = "light_propagation")]
-        if let Some(light) = self.light {
+        if let Some(light) = self.light.filter(|_| !chunk_task.remeshes) {
             chunk_task.light = light.task_for(
                 grid_key,
                 entity,
@@ -1609,10 +1769,12 @@ impl<C: VoxelWorldConfig> TaskStarter<'_, C> {
         let task = self.thread_pool.spawn(async move {
             #[cfg(feature = "trace")]
             let _span = bevy::log::info_span!("chunk_task").entered();
-            chunk_task.generate(voxel_data_fn, previous_chunk_data, &materials);
-            #[cfg(debug_assertions)]
-            chunk_task.check_hint();
-            chunk_task.post_voxel();
+            if !chunk_task.remeshes {
+                chunk_task.generate(voxel_data_fn, previous_chunk_data, &materials);
+                #[cfg(debug_assertions)]
+                chunk_task.check_hint();
+                chunk_task.post_voxel();
+            }
 
             if chunk_task.skips_mesh() {
                 return chunk_task;
@@ -1653,30 +1815,30 @@ mod tests {
         (state.status(), effect)
     }
 
-    fn pending(priority: bool, from_scratch: bool) -> State {
-        ChunkState::Pending {
-            priority,
-            from_scratch,
-        }
+    const KINDS: [TaskKind; 3] =
+        [TaskKind::Remesh, TaskKind::Update, TaskKind::Regenerate];
+
+    fn pending(priority: bool, kind: TaskKind) -> State {
+        ChunkState::Pending { priority, kind }
     }
 
-    /// A Generating chunk whose task started `from_scratch` or not, and whose
-    /// follow-up, if it was superseded, starts from scratch or not.
-    fn generating(from_scratch: bool, follow_up: Option<bool>) -> State {
+    /// A Generating chunk whose task is of `kind`, and whose follow-up, if
+    /// it was superseded, is of the kind `follow_up`.
+    fn generating(kind: TaskKind, follow_up: Option<TaskKind>) -> State {
         ChunkState::Generating {
             task: "task",
-            from_scratch,
-            superseded: follow_up.map(|from_scratch| FollowUp { from_scratch }),
+            kind,
+            superseded: follow_up.map(|kind| FollowUp { kind }),
         }
     }
 
-    /// Every Generating state: with and without a task from scratch, and
-    /// with no follow-up or one from scratch or not.
+    /// Every Generating state: with a task of each kind, and with no
+    /// follow-up or one of each kind.
     fn generating_states() -> Vec<State> {
         let mut states = Vec::new();
-        for from_scratch in [false, true] {
-            for follow_up in [None, Some(false), Some(true)] {
-                states.push(generating(from_scratch, follow_up));
+        for kind in KINDS {
+            for follow_up in [None].into_iter().chain(KINDS.map(Some)) {
+                states.push(generating(kind, follow_up));
             }
         }
         states
@@ -1685,8 +1847,8 @@ mod tests {
     fn pending_states() -> Vec<State> {
         let mut states = Vec::new();
         for priority in [false, true] {
-            for from_scratch in [false, true] {
-                states.push(pending(priority, from_scratch));
+            for kind in KINDS {
+                states.push(pending(priority, kind));
             }
         }
         states
@@ -1699,44 +1861,34 @@ mod tests {
         states
     }
 
-    /// The `priority` and `from_scratch` of a Pending state, or `None` for
-    /// another state.
-    fn pending_flags(state: &State) -> Option<(bool, bool)> {
+    /// The `priority` and `kind` of a Pending state, or `None` for another
+    /// state.
+    fn pending_flags(state: &State) -> Option<(bool, TaskKind)> {
         match state {
-            ChunkState::Pending {
-                priority,
-                from_scratch,
-            } => Some((*priority, *from_scratch)),
+            ChunkState::Pending { priority, kind } => Some((*priority, *kind)),
             _ => None,
         }
     }
 
-    /// The `from_scratch` of a Generating state and its follow-up's, or
+    /// The kind of the task of a Generating state and of its follow-up, or
     /// `None` for another state.
-    fn generating_flags(state: &State) -> Option<(bool, Option<bool>)> {
+    fn generating_flags(state: &State) -> Option<(TaskKind, Option<TaskKind>)> {
         match state {
             ChunkState::Generating {
-                from_scratch,
-                superseded,
-                ..
-            } => Some((
-                *from_scratch,
-                superseded.map(|follow_up| follow_up.from_scratch),
-            )),
+                kind, superseded, ..
+            } => Some((*kind, superseded.map(|follow_up| follow_up.kind))),
             _ => None,
         }
     }
 
     #[test]
-    fn a_started_task_makes_a_pending_chunk_generating_from_scratch_if_it_was() {
+    fn a_started_task_makes_a_pending_chunk_generating_a_task_of_its_kind() {
         for priority in [false, true] {
-            for from_scratch in [false, true] {
-                let (state, effect) = transition(
-                    pending(priority, from_scratch),
-                    ChunkEvent::TaskStarted("task"),
-                );
+            for kind in KINDS {
+                let (state, effect) =
+                    transition(pending(priority, kind), ChunkEvent::TaskStarted("task"));
                 assert!(matches!(state, ChunkState::Generating { task: "task", .. }));
-                assert_eq!(generating_flags(&state), Some((from_scratch, None)));
+                assert_eq!(generating_flags(&state), Some((kind, None)));
                 assert_eq!(effect, Effect::None);
             }
         }
@@ -1744,12 +1896,9 @@ mod tests {
 
     #[test]
     fn a_finished_task_is_published_and_makes_the_chunk_ready() {
-        for from_scratch in [false, true] {
+        for kind in KINDS {
             assert_eq!(
-                status_and_effect(
-                    generating(from_scratch, None),
-                    ChunkEvent::TaskFinished
-                ),
+                status_and_effect(generating(kind, None), ChunkEvent::TaskFinished),
                 (ChunkStatus::Ready, Effect::Publish)
             );
         }
@@ -1758,10 +1907,10 @@ mod tests {
     #[test]
     fn an_expired_cached_mesh_sends_the_chunk_back_to_the_front_unpublished() {
         for state in generating_states() {
-            let (from_scratch, follow_up) = generating_flags(&state).unwrap();
+            let (kind, follow_up) = generating_flags(&state).unwrap();
             let (state, effect) = transition(state, ChunkEvent::CachedMeshExpired);
-            // Nothing was published, so a task from scratch is still owed.
-            let owed = from_scratch || follow_up == Some(true);
+            // Nothing was published, so the larger of the two tasks is owed.
+            let owed = follow_up.map_or(kind, |follow_up| kind.max(follow_up));
             assert_eq!(pending_flags(&state), Some((true, owed)));
             assert_eq!(effect, Effect::None);
         }
@@ -1770,40 +1919,60 @@ mod tests {
     #[test]
     fn an_edit_supersedes_a_running_task_without_dropping_it() {
         for state in generating_states() {
-            let (from_scratch, follow_up) = generating_flags(&state).unwrap();
+            let (kind, follow_up) = generating_flags(&state).unwrap();
             let (state, effect) = transition(state, ChunkEvent::Edited);
             assert!(matches!(state, ChunkState::Generating { task: "task", .. }));
-            // A follow-up from scratch asked for earlier stays from scratch.
+            // A follow-up that regenerates, asked for earlier, still does.
+            let owed = match follow_up {
+                Some(TaskKind::Regenerate) => TaskKind::Regenerate,
+                _ => TaskKind::Update,
+            };
+            assert_eq!(generating_flags(&state), Some((kind, Some(owed))));
+            assert_eq!(effect, Effect::None);
+        }
+    }
+
+    #[test]
+    fn a_regenerate_request_supersedes_a_running_task_with_a_follow_up_that_regenerates()
+    {
+        for state in generating_states() {
+            let (kind, _) = generating_flags(&state).unwrap();
+            let (state, effect) = transition(state, ChunkEvent::Regenerate);
+            assert!(matches!(state, ChunkState::Generating { task: "task", .. }));
             assert_eq!(
                 generating_flags(&state),
-                Some((from_scratch, Some(follow_up == Some(true))))
+                Some((kind, Some(TaskKind::Regenerate)))
             );
             assert_eq!(effect, Effect::None);
         }
     }
 
     #[test]
-    fn a_regenerate_request_supersedes_a_running_task_with_a_follow_up_from_scratch() {
+    fn a_remesh_request_supersedes_a_running_task_unless_a_follow_up_is_owed() {
         for state in generating_states() {
-            let (from_scratch, _) = generating_flags(&state).unwrap();
-            let (state, effect) = transition(state, ChunkEvent::Regenerate);
+            let (kind, follow_up) = generating_flags(&state).unwrap();
+            let (state, effect) = transition(state, ChunkEvent::Remesh);
             assert!(matches!(state, ChunkState::Generating { task: "task", .. }));
-            assert_eq!(generating_flags(&state), Some((from_scratch, Some(true))));
+            // An owed update or regenerate meshes under the new declaration
+            // too, so it stays as it was.
+            let owed = follow_up.unwrap_or(TaskKind::Remesh);
+            assert_eq!(generating_flags(&state), Some((kind, Some(owed))));
             assert_eq!(effect, Effect::None);
         }
     }
 
     #[test]
-    fn a_superseded_task_is_published_then_followed_up_first() {
-        for from_scratch in [false, true] {
-            for follow_up in [false, true] {
+    fn a_superseded_task_is_published_then_followed_up_first_unless_it_remeshes() {
+        for kind in KINDS {
+            for follow_up in KINDS {
                 let (state, effect) = transition(
-                    generating(from_scratch, Some(follow_up)),
+                    generating(kind, Some(follow_up)),
                     ChunkEvent::TaskFinished,
                 );
-                // The task's own data is published, so only the follow-up's
-                // flag counts.
-                assert_eq!(pending_flags(&state), Some((true, follow_up)));
+                // The data of the task is published, so only the follow-up
+                // counts. A remesh follow-up waits in start order.
+                let priority = follow_up != TaskKind::Remesh;
+                assert_eq!(pending_flags(&state), Some((priority, follow_up)));
                 assert_eq!(effect, Effect::Publish);
             }
         }
@@ -1812,19 +1981,44 @@ mod tests {
     #[test]
     fn an_edited_chunk_waits_for_a_task_at_the_front() {
         for state in pending_states().into_iter().chain([ChunkState::Ready]) {
-            let from_scratch = pending_flags(&state).is_some_and(|(_, f)| f);
+            let regenerates = pending_flags(&state)
+                .is_some_and(|(_, kind)| kind == TaskKind::Regenerate);
             let (state, effect) = transition(state, ChunkEvent::Edited);
-            assert_eq!(pending_flags(&state), Some((true, from_scratch)));
+            let owed = match regenerates {
+                true => TaskKind::Regenerate,
+                false => TaskKind::Update,
+            };
+            assert_eq!(pending_flags(&state), Some((true, owed)));
             assert_eq!(effect, Effect::None);
         }
     }
 
     #[test]
-    fn a_regenerated_chunk_waits_for_a_task_from_scratch_in_its_place() {
+    fn a_regenerated_chunk_waits_for_a_task_that_regenerates_in_its_place() {
         for state in pending_states().into_iter().chain([ChunkState::Ready]) {
             let priority = pending_flags(&state).is_some_and(|(p, _)| p);
             let (state, effect) = transition(state, ChunkEvent::Regenerate);
-            assert_eq!(pending_flags(&state), Some((priority, true)));
+            assert_eq!(
+                pending_flags(&state),
+                Some((priority, TaskKind::Regenerate))
+            );
+            assert_eq!(effect, Effect::None);
+        }
+    }
+
+    #[test]
+    fn a_ready_chunk_waits_for_a_remesh_in_start_order() {
+        let (state, effect) = transition(ChunkState::Ready, ChunkEvent::Remesh);
+        assert_eq!(pending_flags(&state), Some((false, TaskKind::Remesh)));
+        assert_eq!(effect, Effect::None);
+    }
+
+    #[test]
+    fn a_pending_chunk_keeps_its_task_on_a_remesh_request() {
+        for state in pending_states() {
+            let flags = pending_flags(&state);
+            let (state, effect) = transition(state, ChunkEvent::Remesh);
+            assert_eq!(pending_flags(&state), flags);
             assert_eq!(effect, Effect::None);
         }
     }
@@ -1867,6 +2061,7 @@ mod tests {
             ChunkEvent::CachedMeshExpired,
             ChunkEvent::Edited,
             ChunkEvent::Regenerate,
+            ChunkEvent::Remesh,
         ] {
             assert_eq!(
                 status_and_effect(ChunkState::Retiring { kept: false }, event),
