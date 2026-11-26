@@ -5,8 +5,8 @@
 //!
 //! Both modes take a picture from each place with every setting at its
 //! default, once the world has settled: every chunk is Ready, light has
-//! settled in a lit world, and every pipeline has compiled. The shots mode
-//! saves them and stops.
+//! settled in a lit world, and every pipeline has compiled. A lit build also
+//! takes one of the west front at night. The shots mode saves them and stops.
 //!
 //! The audit mode then changes each setting to each of its other options,
 //! one at a time, for each material where the setting means something. It
@@ -47,7 +47,7 @@ use bevy_voxel_world::prelude::*;
 use crate::{
     add_world, camera_transform,
     scene::Place,
-    settings::{Glass, Settings, SETTINGS},
+    settings::{Glass, Settings, Tab, SETTINGS},
     TranslucencyWorld,
 };
 
@@ -163,11 +163,30 @@ fn steps(mode: Mode) -> Vec<Step> {
             change: None,
         })
         .collect();
+    // The west front at night, where the windows glow outwards.
+    if Tab::ALL.contains(&Tab::Light) {
+        let mut settings = Settings::default();
+        settings.light.night = true;
+        steps.push(Step {
+            settings,
+            place: Place::WestFront,
+            name: format!(
+                "{}-{}-night",
+                Place::WestFront.key(),
+                slug(Place::WestFront.name())
+            ),
+            change: None,
+        });
+    }
     if mode == Mode::Shots {
         return steps;
     }
     let base_of = |place: Place| Place::ALL.iter().position(|of| *of == place).unwrap();
-    for setting in &SETTINGS {
+    // Only the settings of the tabs this build shows.
+    for setting in SETTINGS
+        .iter()
+        .filter(|setting| Tab::ALL.contains(&setting.tab))
+    {
         // A setting of the world is the same for every material, so it runs
         // once.
         let glasses: &[Glass] = if setting.of_material() {

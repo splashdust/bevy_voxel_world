@@ -97,7 +97,8 @@ struct Overlay;
 #[derive(Component, Default, Clone, Copy)]
 struct RowOf(usize);
 
-/// The row that picks the material, shown on the Faces tab.
+/// The row that picks the material, shown on a tab with settings of a
+/// material.
 #[derive(Component, Default, Clone, Copy)]
 struct PickerRow;
 
@@ -638,8 +639,12 @@ fn show_tab(
             setting.tab == panel.tab && setting.shown(&world.settings, glass),
         );
     }
+    // The picker shows on a tab with settings of a material.
+    let picks = SETTINGS
+        .iter()
+        .any(|setting| setting.tab == panel.tab && setting.of_material());
     for node in &mut picker {
-        show_node(node, panel.tab == Tab::Faces);
+        show_node(node, picks);
     }
     for (&TabButton(index), mut variant) in &mut tabs {
         variant.set_if_neq(ButtonVariant::selected(Tab::ALL[index] == panel.tab));

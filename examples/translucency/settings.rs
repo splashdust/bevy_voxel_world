@@ -42,30 +42,81 @@ impl Glass {
         }
     }
 
-    /// The materials of the world it stands for, each with its light filter.
+    /// The materials of the world it stands for, each with its light filter
+    /// at `strength`.
     ///
-    /// Each colour of stained glass takes the pale filter of its hue. The
-    /// tile sets how a pane looks, and the filter sets the light.
-    pub fn materials(self) -> Vec<(u8, LightFilter)> {
-        let tinted = |r, g, b| LightFilter::dim(0.0).with_color(Color::srgb(r, g, b));
+    /// Each colour of stained glass takes a filter of its hue, pale at the
+    /// default. The tile sets how a pane looks, and the filter sets the light.
+    pub fn materials(self, strength: Strength) -> Vec<(u8, LightFilter)> {
+        let filter = |filter: LightFilter| match strength {
+            Strength::None => LightFilter::default(),
+            _ => filter,
+        };
+        // The weak components of the stained glass, in sRGB.
+        let weak = match strength {
+            Strength::Pale => 0.7,
+            Strength::Deep => 0.25,
+            Strength::None | Strength::Medium => 0.5,
+        };
+        let tinted =
+            |r, g, b| filter(LightFilter::dim(0.0).with_color(Color::srgb(r, g, b)));
+        let by_strength = |pale, medium, deep| {
+            filter(match strength {
+                Strength::Pale => pale,
+                Strength::Deep => deep,
+                Strength::None | Strength::Medium => medium,
+            })
+        };
         match self {
-            Glass::Leaves => vec![(LEAVES, LightFilter::dim(1.0))],
+            Glass::Leaves => vec![(
+                LEAVES,
+                by_strength(
+                    LightFilter::dim(0.5),
+                    LightFilter::dim(1.0),
+                    LightFilter::dim(2.0),
+                ),
+            )],
             Glass::Water => vec![(
                 WATER,
-                LightFilter::dim(0.2).with_color(Color::srgb(0.75, 0.88, 1.0)),
+                by_strength(
+                    LightFilter::dim(0.1).with_color(Color::srgb(0.87, 0.94, 1.0)),
+                    LightFilter::dim(0.2).with_color(Color::srgb(0.75, 0.88, 1.0)),
+                    LightFilter::dim(0.4).with_color(Color::srgb(0.5, 0.76, 1.0)),
+                ),
             )],
-            Glass::Clear => vec![(CLEAR_GLASS, LightFilter::default())],
+            Glass::Clear => vec![(
+                CLEAR_GLASS,
+                by_strength(
+                    LightFilter::dim(0.25),
+                    LightFilter::dim(0.5),
+                    LightFilter::dim(1.0),
+                ),
+            )],
             Glass::Stained => vec![
-                (RED_GLASS, tinted(1.0, 0.5, 0.5)),
-                (BLUE_GLASS, tinted(0.5, 0.5, 1.0)),
-                (GREEN_GLASS, tinted(0.5, 1.0, 0.5)),
-                (AMBER_GLASS, tinted(1.0, 0.75, 0.5)),
+                (RED_GLASS, tinted(1.0, weak, weak)),
+                (BLUE_GLASS, tinted(weak, weak, 1.0)),
+                (GREEN_GLASS, tinted(weak, 1.0, weak)),
+                (AMBER_GLASS, tinted(1.0, 0.5 + weak / 2.0, weak)),
                 (PALE_GLASS, LightFilter::default()),
             ],
+            // Each strength dims, so the roof shuts the sun, apart from none.
             Glass::Lantern => vec![(
                 LANTERN_ROOF,
-                LightFilter::dim(0.5).with_color(Color::srgb(1.0, 0.8, 0.5)),
+                by_strength(
+                    LightFilter::dim(0.5).with_color(Color::srgb(1.0, 0.9, 0.75)),
+                    LightFilter::dim(0.5).with_color(Color::srgb(1.0, 0.8, 0.5)),
+                    LightFilter::dim(1.0).with_color(Color::srgb(1.0, 0.6, 0.25)),
+                ),
             )],
+        }
+    }
+
+    /// How strongly it filters light at first: clear glass not at all, and
+    /// every other material at medium.
+    fn default_strength(self) -> Strength {
+        match self {
+            Glass::Clear => Strength::None,
+            _ => Strength::Medium,
         }
     }
 
@@ -87,6 +138,25 @@ impl Glass {
             Glass::Lantern => Place::Crossing,
         }
     }
+}
+
+/// How strongly a material filters the light passing through it, as the
+/// Light tab offers it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Strength {
+    None,
+    Pale,
+    Medium,
+    Deep,
+}
+
+impl Strength {
+    pub const ALL: [Strength; 4] = [
+        Strength::None,
+        Strength::Pale,
+        Strength::Medium,
+        Strength::Deep,
+    ];
 }
 
 /// How the faces of a material draw, as the panel shows it: opaque, or one
@@ -171,14 +241,15 @@ impl Faces {
         &self.materials[glass_index(glass)]
     }
 
-    /// The translucent materials of the world.
-    pub fn translucent_materials(&self) -> Vec<(u8, Translucency)> {
+    /// The translucent materials of the world, each with the light filter
+    /// `light` gives it.
+    pub fn translucent_materials(&self, light: &Light) -> Vec<(u8, Translucency)> {
         Glass::ALL
             .into_iter()
             .flat_map(|glass| {
                 let faces = *self.of(glass);
                 glass
-                    .materials()
+                    .materials(light.filter_of(glass))
                     .into_iter()
                     .filter_map(move |(material, filter)| {
                         faces
@@ -189,13 +260,44 @@ impl Faces {
             .collect()
     }
 
-    pub fn translucent_look(&self) -> TranslucentLook {
+    /// The look of the translucent faces, with the shadows `light` asks
+    /// for.
+    pub fn translucent_look(&self, light: &Light) -> TranslucentLook {
         TranslucentLook {
             mips: self.mips,
             alpha_to_coverage: self.alpha_to_coverage,
             blended_order: self.blended_order,
-            ..default()
+            blended_shadows: light.blended_shadows,
         }
+    }
+}
+
+/// The settings of the Light tab.
+#[derive(Clone, PartialEq, Debug)]
+pub struct Light {
+    /// How strongly each of [`Glass::ALL`] filters light, in that order.
+    pub filters: [Strength; 5],
+    pub blended_shadows: bool,
+    pub tinted_reflections: bool,
+    /// Whether it is night: the sun and the sky dim, and the hanging lamps
+    /// light up.
+    pub night: bool,
+}
+
+impl Default for Light {
+    fn default() -> Self {
+        Self {
+            filters: Glass::ALL.map(Glass::default_strength),
+            blended_shadows: false,
+            tinted_reflections: true,
+            night: false,
+        }
+    }
+}
+
+impl Light {
+    pub fn filter_of(&self, glass: Glass) -> Strength {
+        self.filters[glass_index(glass)]
     }
 }
 
@@ -208,6 +310,17 @@ fn glass_index(glass: Glass) -> usize {
 #[derive(Clone, PartialEq, Debug, Default)]
 pub struct Settings {
     pub faces: Faces,
+    pub light: Light,
+}
+
+impl Settings {
+    pub fn translucent_materials(&self) -> Vec<(u8, Translucency)> {
+        self.faces.translucent_materials(&self.light)
+    }
+
+    pub fn translucent_look(&self) -> TranslucentLook {
+        self.faces.translucent_look(&self.light)
+    }
 }
 
 /// The tabs of the panel, each a group of settings about one thing.
@@ -215,14 +328,21 @@ pub struct Settings {
 pub enum Tab {
     #[default]
     Faces,
+    Light,
 }
 
 impl Tab {
+    /// The tabs the panel shows. Only a world with light propagation has
+    /// light to tune.
+    #[cfg(feature = "light_propagation")]
+    pub const ALL: [Tab; 2] = [Tab::Faces, Tab::Light];
+    #[cfg(not(feature = "light_propagation"))]
     pub const ALL: [Tab; 1] = [Tab::Faces];
 
     pub fn label(self) -> &'static str {
         match self {
             Tab::Faces => "Faces",
+            Tab::Light => "Light",
         }
     }
 
@@ -231,6 +351,7 @@ impl Tab {
     pub fn subtitle(self) -> &'static str {
         match self {
             Tab::Faces => "How translucent faces draw. Light doesn't change.",
+            Tab::Light => "How light passes each material, and night.",
         }
     }
 }
@@ -245,8 +366,10 @@ pub enum Applies {
     Kind,
     /// The texture gets new mip levels.
     NewTexture,
-    /// Cutout faces get a new material, with no remesh.
+    /// It shows on the next frame, with no remesh.
     NextFrame,
+    /// Light is worked out again where it changes.
+    Relight,
 }
 
 impl Applies {
@@ -256,6 +379,7 @@ impl Applies {
             Applies::Kind => "Remesh or regenerate",
             Applies::NewTexture => "New texture",
             Applies::NextFrame => "Next frame",
+            Applies::Relight => "Relight",
         }
     }
 
@@ -265,6 +389,7 @@ impl Applies {
             Applies::Kind => Color::srgb(0.70, 0.27, 0.22),
             Applies::NewTexture => Color::srgb(0.42, 0.36, 0.52),
             Applies::NextFrame => Color::srgb(0.22, 0.55, 0.32),
+            Applies::Relight => Color::srgb(0.25, 0.42, 0.66),
         }
     }
 }
@@ -284,6 +409,14 @@ pub enum Access {
     World {
         get: fn(&Faces) -> usize,
         set: fn(&mut Faces, usize),
+    },
+    /// The light filter of the material picked in the panel, one of
+    /// [`Strength::ALL`].
+    Filter,
+    /// A setting of the light of the world.
+    Light {
+        get: fn(&Light) -> usize,
+        set: fn(&mut Light, usize),
     },
 }
 
@@ -311,6 +444,11 @@ impl Setting {
         match self.access {
             Access::Material { get, .. } => get(settings.faces.of(glass)),
             Access::World { get, .. } => get(&settings.faces),
+            Access::Filter => Strength::ALL
+                .iter()
+                .position(|strength| *strength == settings.light.filter_of(glass))
+                .unwrap_or(0),
+            Access::Light { get, .. } => get(&settings.light),
         }
     }
 
@@ -321,6 +459,10 @@ impl Setting {
                 set(&mut settings.faces.materials[glass_index(glass)], option)
             }
             Access::World { set, .. } => set(&mut settings.faces, option),
+            Access::Filter => {
+                settings.light.filters[glass_index(glass)] = Strength::ALL[option]
+            }
+            Access::Light { set, .. } => set(&mut settings.light, option),
         }
     }
 
@@ -334,7 +476,9 @@ impl Setting {
     pub fn shown(&self, settings: &Settings, glass: Glass) -> bool {
         match self.access {
             Access::Material { shown, .. } => shown(settings.faces.of(glass)),
-            Access::World { .. } => true,
+            // An opaque material filters no light.
+            Access::Filter => not_opaque(settings.faces.of(glass)),
+            Access::World { .. } | Access::Light { .. } => true,
         }
     }
 
@@ -345,7 +489,7 @@ impl Setting {
 
     /// Whether it is a setting of the picked material.
     pub fn of_material(&self) -> bool {
-        matches!(self.access, Access::Material { .. })
+        matches!(self.access, Access::Material { .. } | Access::Filter)
     }
 }
 
@@ -356,7 +500,7 @@ fn not_opaque(faces: &MaterialFaces) -> bool {
 }
 
 /// Every setting the panel offers, in the order it lists them.
-pub const SETTINGS: [Setting; 8] = [
+pub const SETTINGS: [Setting; 12] = [
     Setting {
         label: "Kind",
         rust: "Translucency::cutout(), ::blended() or none",
@@ -524,6 +668,71 @@ pub const SETTINGS: [Setting; 8] = [
             },
         },
     },
+    Setting {
+        label: "Light filter",
+        rust: "Translucency::with_light_filter(LightFilter::dim(..).with_color(..))",
+        tab: Tab::Light,
+        applies: Applies::Relight,
+        about: "How much light the material holds back, and of which colours. The \
+                stained windows lay bands of their colours on the aisle floors, \
+                deeper as their filters deepen, while their tiles stay as they \
+                are. Leaves and water darken what lies under them. A lantern roof \
+                that dims shuts the sun; at None the sun falls through it.",
+        place: |glass| match glass {
+            Glass::Stained => Place::Nave,
+            glass => glass.place(),
+        },
+        options: &["None", "Pale", "Medium", "Deep"],
+        access: Access::Filter,
+    },
+    Setting {
+        label: "Glass shadows",
+        rust: "TranslucentLook::blended_shadows",
+        tab: Tab::Light,
+        applies: Applies::NextFrame,
+        about: "Whether blended and multiplied faces cast shadows from the sun, as \
+                stone does. The sun reaches only faces under open sky or glass \
+                that doesn't dim, so set the filter of the lantern roof to None \
+                to see its shadow on the crossing floor.",
+        place: |_| Place::Crossing,
+        options: ON_OFF,
+        access: Access::Light {
+            get: |light| light.blended_shadows as usize,
+            set: |light, option| light.blended_shadows = option == 1,
+        },
+    },
+    Setting {
+        label: "Tinted refl.",
+        rust: "LightLook::tinted_reflections",
+        tab: Tab::Light,
+        applies: Applies::NextFrame,
+        about: "Whether the reflections of the sky on a face take the colour of \
+                the sky light there, as its diffuse light does. The default \
+                material is rough and reflects little, so here the tint barely \
+                shows; a polished custom material shows it on coloured floors.",
+        place: |_| Place::Nave,
+        options: ON_OFF,
+        access: Access::Light {
+            get: |light| light.tinted_reflections as usize,
+            set: |light, option| light.tinted_reflections = option == 1,
+        },
+    },
+    Setting {
+        label: "Night",
+        rust: "a setting of the example",
+        tab: Tab::Light,
+        applies: Applies::Relight,
+        about: "Dims the sun and the sky, and lights the hanging lamps in the nave \
+                and the towers by giving their material an emission, which \
+                relights. From the square the windows glow outwards in their \
+                colours. The lamp in red glass on the altar burns by day too.",
+        place: |_| Place::WestFront,
+        options: ON_OFF,
+        access: Access::Light {
+            get: |light| light.night as usize,
+            set: |light, option| light.night = option == 1,
+        },
+    },
 ];
 
 #[cfg(test)]
@@ -555,7 +764,7 @@ mod tests {
 
     #[test]
     fn the_defaults_declare_the_materials_of_the_world_as_drawn() {
-        let materials = Settings::default().faces.translucent_materials();
+        let materials = Settings::default().translucent_materials();
         let of = |material| {
             materials
                 .iter()
@@ -589,10 +798,51 @@ mod tests {
     }
 
     #[test]
+    fn each_filter_strength_declares_the_filters_of_its_material() {
+        let filter_of = |settings: &Settings, material| {
+            settings
+                .translucent_materials()
+                .into_iter()
+                .find(|(of, _)| *of == material)
+                .map(|(_, translucency)| translucency)
+        };
+        // Stained glass is multiplied, clear glass blended and leaves cutout.
+        let stained = |filter| Some(Translucency::multiplied().with_light_filter(filter));
+        let mut settings = Settings::default();
+        let filter = &SETTINGS[8];
+        assert_eq!(filter.label, "Light filter");
+        filter.set(&mut settings, Glass::Stained, 0);
+        assert_eq!(
+            filter_of(&settings, RED_GLASS),
+            stained(LightFilter::default())
+        );
+        filter.set(&mut settings, Glass::Stained, 3);
+        assert_eq!(
+            filter_of(&settings, RED_GLASS),
+            stained(LightFilter::dim(0.0).with_color(Color::srgb(1.0, 0.25, 0.25)))
+        );
+        // Pale glass stays clear whatever the strength.
+        assert_eq!(
+            filter_of(&settings, PALE_GLASS),
+            stained(LightFilter::default())
+        );
+        filter.set(&mut settings, Glass::Clear, 2);
+        assert_eq!(
+            filter_of(&settings, CLEAR_GLASS),
+            Some(Translucency::blended().with_light_filter(LightFilter::dim(0.5)))
+        );
+        // The other materials keep their defaults.
+        assert_eq!(
+            filter_of(&settings, LEAVES),
+            Some(Translucency::cutout().with_light_filter(LightFilter::dim(1.0)))
+        );
+    }
+
+    #[test]
     fn an_opaque_material_is_left_out_of_the_declaration() {
         let mut settings = Settings::default();
         SETTINGS[0].set(&mut settings, Glass::Stained, 0);
-        let materials = settings.faces.translucent_materials();
+        let materials = settings.translucent_materials();
         assert!(materials.iter().all(|(material, _)| *material != RED_GLASS));
         assert_eq!(materials.len(), 4);
     }
@@ -601,7 +851,7 @@ mod tests {
     fn picking_a_kind_starts_from_its_defaults() {
         let mut settings = Settings::default();
         SETTINGS[0].set(&mut settings, Glass::Leaves, 2);
-        let (_, leaves) = settings.faces.translucent_materials()[0];
+        let (_, leaves) = settings.translucent_materials()[0];
         assert_eq!(
             leaves,
             Translucency::blended().with_light_filter(LightFilter::dim(1.0))

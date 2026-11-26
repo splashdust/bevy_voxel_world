@@ -5,33 +5,43 @@
 //! Built without the `light_propagation` feature, the example shows the faces
 //! alone, lit by the sun and the ambient light of Bevy. Built with it, light
 //! also passes through each material by its light filter, at the light
-//! defaults: the stained windows lay bands of their colours on the floor, and
-//! direct sky falls through the amber roof of the lantern over the crossing.
+//! defaults: the aisle windows lay bands of their colours on the floor in
+//! front of them, direct sky falls through the amber roof of the lantern over
+//! the crossing, and a lamp inside red glass lights the high altar red.
 //!
-//! The panel on the right holds the settings of the faces. The settings of a
-//! material apply to the material picked at the top: its kind, whether it
-//! draws multiplied, its inner faces and its ambient occlusion. The settings
-//! below them apply to every translucent face: mips, alpha to coverage and
-//! the order blended faces draw in. Hover over a setting to see what it does,
-//! what a change to it redoes and where it shows best. A dot marks each
-//! setting changed from its default, and the cross beside it resets it.
+//! The panel on the right holds the settings, in tabs:
+//!
+//! - **Faces:** how the faces of each material draw. The settings of a
+//!   material apply to the material picked at the top: its kind, whether it
+//!   draws multiplied, its inner faces and its ambient occlusion. The
+//!   settings below them apply to every translucent face: mips, alpha to
+//!   coverage and the order blended faces draw in.
+//! - **Light**, built with `light_propagation` only: the light filter of the
+//!   picked material, shadows from blended faces, tinted reflections, and
+//!   Night. Night is a setting of the example, not of the crate. It dims the
+//!   sun, the sky and the environment map of Bevy, opens up the exposure of
+//!   the camera, and gives the hanging lamps in the nave and the towers an
+//!   emission, so their light is worked out again.
+//!
+//! Hover over a setting to see what it does, what a change to it redoes and
+//! where it shows best. A dot marks each setting changed from its default,
+//! and the cross beside it resets it.
 //!
 //! The bar at the bottom moves the camera to the places where the settings
 //! show best, as do the keys 1 to 7:
 //!
-//! 1. The nave, from its west end down to the apse, past the aisle windows,
-//!    each mostly of one colour.
+//! 1. The nave, from its west end, looking across the arcade at the floor
+//!    of the north aisle, where each window lays a band of its colour.
 //! 2. The crossing, under the lantern roofed with amber glass drawn
 //!    multiplied.
 //! 3. The west front, from the square: the towers and their spires, the
 //!    portal and the rose window. By day multiplied windows look dark from
-//!    outside, as stained glass does.
+//!    outside, as stained glass does. At night they glow in their colours.
 //! 4. The tree on its ledge over the river, for inner faces, ambient
 //!    occlusion and alpha to coverage, and the water below it.
 //! 5. The south aisle, inside by its windows of clear glass, with the river
 //!    and the tree beyond them.
-//! 6. The high altar, under the windows of the apse round the great east
-//!    window.
+//! 6. The high altar, with the sanctuary lamp inside red glass on it.
 //! 7. The cathedral and the tree from across the river and far off, where
 //!    mips show.
 //!
@@ -41,7 +51,8 @@
 //!
 //! Run with `cargo run --release --example translucency`, and add
 //! `--features light_propagation` for filtered light. On WASM the world
-//! starts with a sky reach of 16, as a WASM application should.
+//! starts with a sky reach of 16, as a WASM application should. Sky light
+//! then spreads less far in from the windows, so the nave is darker.
 //!
 //! Two arguments render offscreen instead:
 //!
@@ -55,7 +66,7 @@
 use std::sync::Arc;
 
 use bevy::{
-    core_pipeline::oit::OrderIndependentTransparencySettings,
+    camera::Exposure, core_pipeline::oit::OrderIndependentTransparencySettings,
     light::CascadeShadowConfigBuilder, prelude::*,
 };
 use bevy_panorbit_camera::{PanOrbitCamera, PanOrbitCameraPlugin};
@@ -69,6 +80,8 @@ mod settings;
 
 use panel::PanelPlugin;
 use scene::{texture_indices, Place, ROCK, TEXTURE, TILE_COUNT};
+#[cfg(feature = "light_propagation")]
+use scene::{HANGING_LAMP, SANCTUARY_LAMP};
 use settings::Settings;
 
 /// The world, whose face settings are the values being tuned.
@@ -117,11 +130,11 @@ impl VoxelWorldConfig for TranslucencyWorld {
     }
 
     fn translucent_materials(&self) -> Vec<(Self::MaterialIndex, Translucency)> {
-        self.settings.faces.translucent_materials()
+        self.settings.translucent_materials()
     }
 
     fn translucent_look(&self) -> TranslucentLook {
-        self.settings.faces.translucent_look()
+        self.settings.translucent_look()
     }
 
     // The light defaults, with the sky reach of 16 a WASM application should
@@ -131,20 +144,87 @@ impl VoxelWorldConfig for TranslucencyWorld {
         Some(LightPropagation {
             #[cfg(target_arch = "wasm32")]
             sky_reach: 16,
+            look: LightLook {
+                tinted_reflections: self.settings.light.tinted_reflections,
+                ..default()
+            },
             ..default()
         })
     }
+
+    // The sanctuary lamp burns day and night. The hanging lamps give off
+    // light only at night, so turning night on or off relights
+    // round them.
+    #[cfg(feature = "light_propagation")]
+    fn emissive_materials(&self) -> Vec<(Self::MaterialIndex, Emission)> {
+        let lamp = Emission::level(15.0).with_color(LAMP_LIGHT);
+        let mut lamps = vec![(SANCTUARY_LAMP, lamp)];
+        if self.settings.light.night {
+            lamps.push((HANGING_LAMP, lamp));
+        }
+        lamps
+    }
 }
 
-const SKY: Color = Color::srgb(0.58, 0.74, 0.92);
+/// The warm light of the lamps.
+#[cfg(feature = "light_propagation")]
+const LAMP_LIGHT: Color = Color::srgb(1.0, 0.85, 0.6);
 
-/// The brightness of the ambient light of Bevy. Propagated light scales it
-/// down in shade, so a lit world wants more of it.
-const AMBIENT: f32 = if cfg!(feature = "light_propagation") {
-    600.0
-} else {
-    400.0
+/// The sky and the lights of Bevy by day or at night.
+struct Sky {
+    /// The colour of the sky, as the clear colour of the camera.
+    color: Color,
+    /// The illuminance of the sun.
+    sun: f32,
+    /// The brightness of the ambient light. Propagated light scales it down
+    /// in shade, so a lit world wants more of it.
+    ambient: f32,
+    /// The intensity of the environment map, the sky that faces reflect.
+    /// Propagated light scales it down in shade, as it does the ambient
+    /// light.
+    reflections: f32,
+    /// The exposure of the camera. At night it opens up, as eyes adjust to
+    /// the dark, so the lamps light the nave as brightly as the sky does by
+    /// day.
+    exposure: Exposure,
+}
+
+const DAY: Sky = Sky {
+    color: Color::srgb(0.58, 0.74, 0.92),
+    sun: light_consts::lux::AMBIENT_DAYLIGHT,
+    ambient: if cfg!(feature = "light_propagation") {
+        450.0
+    } else {
+        300.0
+    },
+    reflections: if cfg!(feature = "light_propagation") {
+        300.0
+    } else {
+        200.0
+    },
+    exposure: Exposure::BLENDER,
 };
+
+const NIGHT: Sky = Sky {
+    color: Color::srgb(0.02, 0.03, 0.07),
+    sun: 0.0,
+    ambient: 3.0,
+    reflections: 2.0,
+    exposure: Exposure { ev100: 5.0 },
+};
+
+/// The colour of the environment map, scaled by [`Sky::reflections`].
+const SKY_MAP: Color = Color::srgb(0.75, 0.85, 1.0);
+
+impl Sky {
+    fn of(world: &TranslucencyWorld) -> Sky {
+        if world.settings.light.night {
+            NIGHT
+        } else {
+            DAY
+        }
+    }
+}
 
 fn main() {
     #[cfg(not(target_arch = "wasm32"))]
@@ -171,24 +251,33 @@ fn main() {
         .run();
 }
 
-/// Adds the world, the sky and the lights, and keeps the camera ready for
-/// the blended order of the world.
+/// Adds the world, the sky and the lights, and keeps the cameras ready for
+/// the blended order of the world and the time of day.
 fn add_world(app: &mut App) {
     app.add_plugins(VoxelWorldPlugin::with_config(TranslucencyWorld::default()))
-        .insert_resource(ClearColor(SKY))
+        .insert_resource(ClearColor(DAY.color))
         .add_systems(Startup, add_lights)
         .add_systems(
             Update,
-            follow_blended_order.run_if(resource_changed::<TranslucencyWorld>),
+            (
+                follow_blended_order.run_if(resource_changed::<TranslucencyWorld>),
+                give_sky_map,
+                follow_night.run_if(resource_changed::<TranslucencyWorld>),
+            ),
         );
 }
 
+/// The environment map every camera of the world gets.
+#[derive(Resource)]
+struct SkyMap(EnvironmentMapLight);
+
 /// The sun, high in the south-west so it lights the west front and the river
-/// side, and the ambient light of Bevy.
-fn add_lights(mut commands: Commands) {
+/// side, the ambient light of Bevy, and the environment map.
+fn add_lights(mut commands: Commands, mut images: ResMut<Assets<Image>>) {
     commands.spawn((
         DirectionalLight {
             color: Color::srgb(0.98, 0.95, 0.86),
+            illuminance: DAY.sun,
             shadow_maps_enabled: true,
             ..default()
         },
@@ -201,9 +290,57 @@ fn add_lights(mut commands: Commands) {
     ));
     commands.insert_resource(GlobalAmbientLight {
         color: Color::srgb(0.9, 0.94, 1.0),
-        brightness: AMBIENT,
+        brightness: DAY.ambient,
         affects_lightmapped_meshes: true,
     });
+    commands.insert_resource(SkyMap(EnvironmentMapLight::solid_color(
+        &mut images,
+        SKY_MAP,
+    )));
+}
+
+/// Gives each new camera of the world the environment map, and the
+/// exposure of the time of day.
+fn give_sky_map(
+    world: Res<TranslucencyWorld>,
+    sky_map: Res<SkyMap>,
+    cameras: Query<
+        Entity,
+        (
+            With<VoxelWorldCamera<TranslucencyWorld>>,
+            Without<EnvironmentMapLight>,
+        ),
+    >,
+    mut commands: Commands,
+) {
+    let sky = Sky::of(&world);
+    for camera in &cameras {
+        commands.entity(camera).insert((
+            sky_map.0.clone().with_intensity(sky.reflections),
+            sky.exposure,
+        ));
+    }
+}
+
+/// Keeps the sky, the lights of Bevy and the exposure of the cameras in step
+/// with night.
+fn follow_night(
+    world: Res<TranslucencyWorld>,
+    mut cameras: Query<(&mut EnvironmentMapLight, &mut Exposure)>,
+    mut suns: Query<&mut DirectionalLight>,
+    mut ambient: ResMut<GlobalAmbientLight>,
+    mut clear: ResMut<ClearColor>,
+) {
+    let sky = Sky::of(&world);
+    for (mut map, mut exposure) in &mut cameras {
+        map.intensity = sky.reflections;
+        *exposure = sky.exposure;
+    }
+    for mut sun in &mut suns {
+        sun.illuminance = sky.sun;
+    }
+    ambient.brightness = sky.ambient;
+    clear.0 = sky.color;
 }
 
 /// A camera of the world, and whether it draws with OIT.
@@ -327,5 +464,21 @@ mod tests {
             orbit.target_yaw += 0.01;
             assert_eq!(place_in_view(&orbit), None);
         }
+    }
+
+    #[cfg(feature = "light_propagation")]
+    #[test]
+    fn the_hanging_lamps_give_off_light_only_at_night() {
+        let mut world = TranslucencyWorld::default();
+        let lamps = |world: &TranslucencyWorld| -> Vec<u8> {
+            world
+                .emissive_materials()
+                .into_iter()
+                .map(|(material, _)| material)
+                .collect()
+        };
+        assert_eq!(lamps(&world), [SANCTUARY_LAMP]);
+        world.settings.light.night = true;
+        assert_eq!(lamps(&world), [SANCTUARY_LAMP, HANGING_LAMP]);
     }
 }

@@ -41,6 +41,10 @@ pub const PALE_GLASS: u8 = 17;
 pub const LANTERN_ROOF: u8 = 18;
 pub const DOOR: u8 = 19;
 pub const SAND: u8 = 20;
+/// The hanging lamps of the nave and the towers, lit at night.
+pub const HANGING_LAMP: u8 = 21;
+/// The lamp inside red glass by the high altar, lit day and night.
+pub const SANCTUARY_LAMP: u8 = 22;
 
 /// The stained glass of the windows: four colours and a pale white.
 pub const STAINED: [u8; 5] =
@@ -48,7 +52,7 @@ pub const STAINED: [u8; 5] =
 
 /// The texture of the example, and how many tiles it holds.
 pub const TEXTURE: &str = "translucency_texture.png";
-pub const TILE_COUNT: u32 = 22;
+pub const TILE_COUNT: u32 = 24;
 
 // Tiles of `TEXTURE`, from the top. Most materials have a tile of their own,
 // at the index of the material plus 2, after the grass top and side.
@@ -112,10 +116,10 @@ impl Place {
     /// Where the camera stands, and what it looks at.
     pub fn view(self) -> (Vec3, Vec3) {
         let (eye, target) = match self {
-            // From the west end of the nave, past the arcades, down to the
-            // apse. The aisle windows lay bands of their colours on the floor
+            // From the west end of the nave, across the arcade at the floor
+            // of the north aisle, where each window lays a band of its colour
             // in a lit world.
-            Place::Nave => ([6.0, 13.0, 0.0], [110.0, 5.0, 0.0]),
+            Place::Nave => ([8.0, 5.0, 5.0], [38.0, 1.0, -13.0]),
             // From the floor of the crossing, up the lantern to its roof of
             // amber glass, through which direct sky falls to the floor.
             Place::Crossing => ([71.0, 2.0, 5.0], [86.0, 40.0, -2.0]),
@@ -128,8 +132,8 @@ impl Place {
             // Inside the south aisle, by its windows of clear glass, looking
             // out at the river and the tree.
             Place::RiverAisle => ([42.5, 6.5, 10.0], [40.0, 8.0, 50.0]),
-            // In the choir, by the high altar under the apse windows.
-            Place::SanctuaryLamp => ([95.0, 6.0, 4.0], [112.0, 10.0, 0.0]),
+            // In the choir, at the sanctuary lamp on the high altar.
+            Place::SanctuaryLamp => ([94.0, 6.0, 7.0], [108.0, 3.0, -1.0]),
             // Across the river and far off: the cathedral and the tree.
             Place::FromAfar => ([-70.0, 50.0, 200.0], [55.0, 35.0, 0.0]),
         };
@@ -644,7 +648,7 @@ fn window(p: IVec3) -> Option<Window> {
         if let Some((centre, bay)) = clerestory_bay(x) {
             if yf > 4.0 && under_arch(from(x, centre), yf, WINDOW_HALF, 11.0) {
                 let outer = side >= AISLE_OUT + 1.0;
-                return pane(outer, aisle_glass(p, bay, south));
+                return pane(outer, aisle_glass(bay, south));
             }
         }
     }
@@ -754,10 +758,16 @@ fn window(p: IVec3) -> Option<Window> {
 const ROSE_HEIGHT: f32 = 29.0;
 
 /// The glass of the aisle window of bay `bay`, on the south side or the
-/// north. Each window is mostly one colour, so it lays a band of it on the
-/// floor, with a pale white border. Two windows on the river side have clear
-/// glass, to see the river and the tree through.
-fn aisle_glass(p: IVec3, bay: usize, south: bool) -> u8 {
+/// north. Each window is all one colour, so it lays a band of it on the
+/// floor. Two windows on the river side have clear glass, to see the river
+/// and the tree through.
+///
+/// A pane of pale white glass would undo the band. At the default sky reach,
+/// sky light loses a level only every second voxel it spreads, while the
+/// pale filter of a coloured pane holds its weak components back by about 4
+/// levels. So white light through a pale pane beside the coloured ones
+/// reaches the floor in front of them first, with every component whole.
+fn aisle_glass(bay: usize, south: bool) -> u8 {
     const NORTH: [u8; 8] = [
         RED_GLASS,
         BLUE_GLASS,
@@ -778,21 +788,10 @@ fn aisle_glass(p: IVec3, bay: usize, south: bool) -> u8 {
         BLUE_GLASS,
         RED_GLASS,
     ];
-    let main = if south { SOUTH[bay] } else { NORTH[bay] };
-    if main == CLEAR_GLASS {
-        return CLEAR_GLASS;
-    }
-    // A pale border at the edges of the window, and a few pale panes.
-    let centre = NAVE_BAYS
-        .into_iter()
-        .chain(CHOIR_BAYS)
-        .nth(bay)
-        .map_or(0.0, |start| start as f32 + 6.5);
-    let edge = from(p.x, centre) > 1.5 || p.y == 5;
-    if edge || hash(p) < 0.08 {
-        PALE_GLASS
+    if south {
+        SOUTH[bay]
     } else {
-        main
+        NORTH[bay]
     }
 }
 
@@ -843,9 +842,52 @@ fn floor(p: IVec3) -> u8 {
     }
 }
 
-/// The high altar in the apse, on a step.
+/// The sanctuary lamp, in the middle of a cube of red glass 3 across on
+/// the high altar.
+pub const SANCTUARY: IVec3 = IVec3::new(108, 4, -1);
+
+/// The hanging lamps of the nave: two rows, either side of the axis, one
+/// lamp in the middle of each bay but the last, at this height. The last bay
+/// and the crossing beyond it stay clear, so nothing hangs in front of the
+/// lantern.
+const LAMP_HEIGHT: i32 = 12;
+const LAMP_ROWS: [i32; 2] = [-4, 3];
+const LAMP_XS: [i32; 5] = [22, 32, 42, 52, 62];
+
+/// A lamp in each tower, behind its tall west window. From the square, the
+/// lamps of the nave light only what lies far behind the rose, so the
+/// windows of the towers need lamps of their own to glow at night.
+const TOWER_LAMPS: [IVec3; 2] = [IVec3::new(7, 26, 14), IVec3::new(7, 26, -15)];
+
+/// Every hanging lamp, each on a chain up to the vault or the ceiling of
+/// its tower.
+fn hanging_lamps() -> impl Iterator<Item = IVec3> {
+    LAMP_XS
+        .into_iter()
+        .flat_map(|x| LAMP_ROWS.map(|z| IVec3::new(x, LAMP_HEIGHT, z)))
+        .chain(TOWER_LAMPS)
+}
+
+/// The high altar in the apse on a step, the sanctuary lamp on it, and the
+/// hanging lamps on their chains.
 fn furnishing(p: IVec3) -> Option<u8> {
     let side = across(p.z);
+    let from_lamp = p - SANCTUARY;
+    if from_lamp.abs().max_element() <= 1 {
+        return Some(if from_lamp == IVec3::ZERO {
+            SANCTUARY_LAMP
+        } else {
+            RED_GLASS
+        });
+    }
+    if let Some(lamp) = hanging_lamps().find(|lamp| lamp.x == p.x && lamp.z == p.z) {
+        if p.y == lamp.y {
+            return Some(HANGING_LAMP);
+        }
+        if p.y > lamp.y && interior(p) {
+            return Some(LEAD);
+        }
+    }
     match p.y {
         0 if (104..112).contains(&p.x) && side < 5.0 => Some(SANDSTONE),
         1 if (107..110).contains(&p.x) && side < 3.0 => Some(WHITE_MARBLE),
@@ -942,7 +984,7 @@ mod tests {
     }
 
     #[test]
-    fn each_aisle_window_is_mostly_one_colour() {
+    fn each_aisle_window_is_one_colour() {
         for (bay, start) in NAVE_BAYS.into_iter().chain(CHOIR_BAYS).enumerate() {
             for z in [-18, 17] {
                 let mut counts = [0; 32];
@@ -956,17 +998,11 @@ mod tests {
                     }
                 }
                 let panes: i32 = counts.iter().sum();
-                let most = counts
-                    .iter()
-                    .enumerate()
-                    .filter(|(material, _)| *material as u8 != PALE_GLASS)
-                    .map(|(_, count)| *count)
-                    .max()
-                    .unwrap_or(0);
+                let colours = counts.iter().filter(|count| **count > 0).count();
                 assert!(panes > 20, "bay {bay} at z = {z} has {panes} panes");
-                assert!(
-                    most * 2 > panes,
-                    "bay {bay} at z = {z} is not mostly one colour: {counts:?}"
+                assert_eq!(
+                    colours, 1,
+                    "bay {bay} at z = {z} is not one colour: {counts:?}"
                 );
             }
         }
@@ -982,6 +1018,39 @@ mod tests {
         }
         assert_eq!(met, [LANTERN_ROOF]);
         assert!(voxel(IVec3::new(83, -1, 0)).is_solid());
+    }
+
+    #[test]
+    fn the_sanctuary_lamp_lets_light_out_only_through_red_glass() {
+        assert_eq!(voxel(SANCTUARY), WorldVoxel::Solid(SANCTUARY_LAMP));
+        for step in [
+            IVec3::X,
+            IVec3::NEG_X,
+            IVec3::Y,
+            IVec3::NEG_Y,
+            IVec3::Z,
+            IVec3::NEG_Z,
+        ] {
+            assert_eq!(voxel(SANCTUARY + step), WorldVoxel::Solid(RED_GLASS));
+        }
+        // It stands on the altar, in open air.
+        assert!(voxel(SANCTUARY - IVec3::Y * 2).is_solid());
+        assert_eq!(voxel(SANCTUARY + IVec3::Y * 2), WorldVoxel::Air);
+    }
+
+    #[test]
+    fn each_hanging_lamp_hangs_in_open_air_on_a_chain_to_the_ceiling() {
+        assert_eq!(hanging_lamps().count(), 12);
+        for lamp in hanging_lamps() {
+            assert_eq!(voxel(lamp), WorldVoxel::Solid(HANGING_LAMP));
+            assert_eq!(voxel(lamp - IVec3::Y), WorldVoxel::Air);
+            let mut above = lamp + IVec3::Y;
+            while voxel(above) == WorldVoxel::Solid(LEAD) {
+                above += IVec3::Y;
+            }
+            assert!(above.y > 30, "the chain at {lamp} ends at {above}");
+            assert_eq!(voxel(above), WorldVoxel::Solid(SANDSTONE));
+        }
     }
 
     #[test]
