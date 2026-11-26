@@ -10,8 +10,6 @@
 
 use std::collections::{HashMap, HashSet};
 
-use bevy::asset::AssetEvent;
-use bevy::ecs::message::Messages;
 use bevy::prelude::*;
 
 use super::{chunk_keys, chunk_status_of, meshing_app, move_cameras, update_until};
@@ -428,9 +426,11 @@ fn with_two_cameras_a_chunk_sorts_for_the_nearer() {
 
 #[test]
 fn in_the_wasm_mode_at_most_one_resort_starts_a_frame_nearest_chunk_first() {
+    use crate::blended_order::{ResortStarts, ResortsPerFrame};
+
     let mut app = app_of(OrderWorld::of(glass_boxes, Vec3::new(8.5, 8.5, 8.5)));
     app.world_mut()
-        .resource_mut::<crate::blended_order::ResortsPerFrame<OrderWorld>>()
+        .resource_mut::<ResortsPerFrame<OrderWorld>>()
         .one_a_frame();
     settle(&mut app);
     let chunks: Vec<IVec3> = chunk_keys::<OrderWorld>(&mut app)
@@ -438,55 +438,48 @@ fn in_the_wasm_mode_at_most_one_resort_starts_a_frame_nearest_chunk_first() {
         .map(|key| key.position)
         .collect();
     assert!(chunks.len() > 2, "too few chunks");
-    let handles: HashMap<IVec3, Handle<Mesh>> = chunks
+    let children: HashMap<Entity, IVec3> = chunks
         .iter()
-        .map(|&position| (position, blended_handle(&mut app, position)))
+        .map(|&position| {
+            let chunk = chunk_entity(&mut app, position);
+            let child = blended_child(&mut app, chunk).expect("a blended child");
+            (child, position)
+        })
         .collect();
-    let mut cursor = app
-        .world()
-        .resource::<Messages<AssetEvent<Mesh>>>()
-        .get_cursor();
-    cursor
-        .read(app.world().resource::<Messages<AssetEvent<Mesh>>>())
-        .count();
+    app.init_resource::<ResortStarts<OrderWorld>>();
 
     // The voxel of the camera, clamped to each chunk, changes for every
-    // chunk.
+    // chunk. Resorts run on the task pool, so a resort that starts later may
+    // land first. The test reads the order in which they start instead.
     let camera = Vec3::new(6.5, 9.5, 7.5);
     move_cameras::<OrderWorld>(&mut app, Transform::from_translation(camera));
-    let mut resorted: Vec<IVec3> = Vec::new();
-    let mut frames = 0;
-    update_until(&mut app, "every chunk to resort", |app| {
-        frames += 1;
-        let modified: HashSet<AssetId<Mesh>> = cursor
-            .read(app.world().resource::<Messages<AssetEvent<Mesh>>>())
-            .filter_map(|event| match event {
-                AssetEvent::Modified { id } => Some(*id),
-                _ => None,
-            })
-            .collect();
-        for &position in &chunks {
-            let handle = blended_handle(app, position);
-            if !resorted.contains(&position)
-                && (handle != handles[&position] || modified.contains(&handle.id()))
-            {
-                resorted.push(position);
-            }
-        }
-        assert!(
-            resorted.len() <= frames,
-            "{} chunks resorted in {frames} frames",
-            resorted.len()
+    let mut started: Vec<IVec3> = Vec::new();
+    update_until(&mut app, "every chunk to start a resort", |app| {
+        let now = std::mem::take(
+            &mut app
+                .world_mut()
+                .resource_mut::<ResortStarts<OrderWorld>>()
+                .children,
         );
-        resorted.len() == chunks.len()
+        assert!(now.len() <= 1, "{} resorts started in a frame", now.len());
+        for child in now {
+            let position = children
+                .get(&child)
+                .unwrap_or_else(|| panic!("a resort started on {child}, a new child"));
+            assert!(
+                !started.contains(position),
+                "the chunk at {position} started a second resort"
+            );
+            started.push(*position);
+        }
+        started.len() == chunks.len()
     });
-    assert_eq!(resorted[0], IVec3::ZERO, "the nearest chunk resorted first");
-    for position in chunks {
-        assert!(back_to_front(
-            &blended_triangles(&mut app, position),
-            camera
-        ));
-    }
+    assert_eq!(started[0], IVec3::ZERO, "the nearest chunk resorted first");
+    update_until(&mut app, "every chunk to show its resort", |app| {
+        chunks
+            .iter()
+            .all(|&position| back_to_front(&blended_triangles(app, position), camera))
+    });
 }
 
 /// The cameras the tests of fixed and order-independent orders look from,

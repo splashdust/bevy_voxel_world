@@ -396,6 +396,29 @@ impl<C> ResortsPerFrame<C> {
     }
 }
 
+/// The blended children of world `C` whose resorts started, in the order they
+/// started.
+///
+/// Resorts run on the task pool, so one that starts later may land first.
+/// Tests of the order of resorts read this record instead of the order in
+/// which meshes change. A test inserts it, and nothing records without it.
+#[cfg(test)]
+#[derive(Resource)]
+pub(crate) struct ResortStarts<C> {
+    pub children: Vec<Entity>,
+    _marker: PhantomData<C>,
+}
+
+#[cfg(test)]
+impl<C> Default for ResortStarts<C> {
+    fn default() -> Self {
+        Self {
+            children: Vec::new(),
+            _marker: PhantomData,
+        }
+    }
+}
+
 /// Writes the resorts that landed to the blended meshes of world `C`, then
 /// starts resorts for the children whose clamped camera voxel changed,
 /// nearest first.
@@ -409,6 +432,7 @@ pub(crate) fn resort_blended_faces<C: VoxelWorldConfig>(
     cameras: Query<&GlobalTransform, With<VoxelWorldCamera<C>>>,
     mut meshes: ResMut<Assets<Mesh>>,
     per_frame: Res<ResortsPerFrame<C>>,
+    #[cfg(test)] mut starts: Option<ResMut<ResortStarts<C>>>,
 ) {
     #[cfg(feature = "trace")]
     let _span = bevy::log::info_span!("resort_blended_faces").entered();
@@ -449,6 +473,10 @@ pub(crate) fn resort_blended_faces<C: VoxelWorldConfig>(
         let voxel = camera_voxel(camera, resorts.extent);
         resorts.task =
             Some(pool.spawn(async move { (voxel, triangles.sorted_for(camera)) }));
+        #[cfg(test)]
+        if let Some(starts) = &mut starts {
+            starts.children.push(entity);
+        }
     }
 }
 

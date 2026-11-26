@@ -31,11 +31,11 @@ use crate::rendering::VoxelWorldMaterial;
 use crate::test::{chunk_materials, update_until, DefaultVoxelMaterial};
 
 /// Red glass that drops no light: `srgb(1.0, 0.5, 0.5)`.
-const RED_GLASS: u8 = 10;
+pub(super) const RED_GLASS: u8 = 10;
 /// Blue glass that dims light by 1 level.
-const BLUE_GLASS: u8 = 11;
+pub(super) const BLUE_GLASS: u8 = 11;
 /// Green glass that dims light by half a level.
-const GREEN_GLASS: u8 = 12;
+pub(super) const GREEN_GLASS: u8 = 12;
 /// Pale blue water that dims light by 0.1 levels for each voxel crossed.
 const WATER: u8 = 13;
 /// Leaves, which dim light by 1 level and have no colour.
@@ -57,7 +57,7 @@ fn filter_of(material: u8) -> Option<(f32, Color)> {
 }
 
 /// The light filters of [`filter_of`] as the reference reads them.
-fn reference_filter(material: u8) -> Option<RefFilter> {
+pub(super) fn reference_filter(material: u8) -> Option<RefFilter> {
     filter_of(material).map(|(dim, color)| {
         let color = color.to_linear();
         (dim, [color.red, color.green, color.blue])
@@ -66,7 +66,7 @@ fn reference_filter(material: u8) -> Option<RefFilter> {
 
 /// The translucent materials of these scenes, declared as a world declares
 /// them.
-fn translucent() -> Vec<(u8, Translucency)> {
+pub(super) fn translucent() -> Vec<(u8, Translucency)> {
     [RED_GLASS, BLUE_GLASS, GREEN_GLASS, WATER, LEAVES, GLASS]
         .into_iter()
         .map(|material| {
@@ -213,7 +213,7 @@ fn fully_loaded(app: &mut App) -> Vec<IVec3> {
 /// `app` holds the sky level of `reference` exactly, and its sky light
 /// colour within the step of the packing. Returns how many voxels hold sky
 /// light of a colour.
-fn assert_matches(
+pub(super) fn assert_matches(
     app: &mut App,
     reference: &Reference,
     precision: LightPrecision,

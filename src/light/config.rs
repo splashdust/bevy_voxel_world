@@ -154,10 +154,23 @@ use bevy::reflect::Reflect;
 /// [`wasm_relight_budget`](Self::wasm_relight_budget) each frame. At most one
 /// sky probe starts per frame. So a big edit costs time instead of a hitch.
 /// The light of a single voxel edit still lands as quickly as on native: see
-/// [Voxel edits](#voxel-edits). A chunk with emissive voxels of two or more
-/// light colours within voxel reach solves once for each colour, so its
-/// relight uses up the budget faster. A big edit among coloured light then
-/// lands over more frames.
+/// [Voxel edits](#voxel-edits).
+///
+/// Some relights use up the budget faster, so a big edit among them lands
+/// over more frames:
+///
+/// - A chunk with emissive voxels of two or more light colours within voxel
+///   reach solves voxel light once for each colour.
+/// - A chunk within sky reach of a
+///   [`LightFilter`](crate::prelude::LightFilter) with a colour, or below
+///   one, solves sky light three times, once for each colour component.
+///
+/// Translucent materials draw on WebGL2 as on native, with no setting of
+/// their own. WebGL2 can't run order-independent transparency, so
+/// [`BlendedOrder::OrderIndependent`](crate::prelude::BlendedOrder::OrderIndependent)
+/// draws as [`BlendedOrder::Sorted`](crate::prelude::BlendedOrder::Sorted)
+/// there. At most one chunk starts sorting its blended faces again each
+/// frame, nearest the camera first.
 ///
 /// A WASM application should choose a [`sky_reach`](Self::sky_reach) of 16.
 /// It is the largest reach at which each row of voxels that sky light spreads
@@ -178,10 +191,23 @@ use bevy::reflect::Reflect;
 /// material and its camera. A pipeline over the limit fails to build, and the
 /// default render error handler of Bevy then quits the app.
 ///
-/// Light colour works on WebGL2 too. To keep the light of a world white
-/// there, return white emissions from
-/// [`emissive_materials`](crate::prelude::VoxelWorldConfig::emissive_materials)
-/// under `cfg(target_arch = "wasm32")`:
+/// Light colour works on WebGL2 too, from emissive voxels and from light
+/// filters. Both take colour slots, from one pool. At the WebGL2 minimum of
+/// 256 texels a side, that pool holds at most 64 colour slots, though browsers
+/// usually give more. When the pool runs out, the chunks farthest from the
+/// cameras give theirs up, and each shows its most common light colour on
+/// every face.
+///
+/// To keep the light of a world white on WebGL2, drop the colours under
+/// `cfg(target_arch = "wasm32")`:
+///
+/// - return white emissions from
+///   [`emissive_materials`](crate::prelude::VoxelWorldConfig::emissive_materials);
+/// - drop `with_color` from the light filters of
+///   [`translucent_materials`](crate::prelude::VoxelWorldConfig::translucent_materials).
+///
+/// The crate doesn't do this itself. White sky light also saves the three
+/// solves of sky light.
 ///
 /// ```
 /// # use bevy::prelude::*;
@@ -196,6 +222,13 @@ use bevy::reflect::Reflect;
 ///     #[cfg(not(target_arch = "wasm32"))]
 ///     let torch = torch.with_color(LinearRgba::rgb(1.0, 0.6, 0.2));
 ///     vec![(3, torch)]
+/// }
+///
+/// fn translucent_materials(&self) -> Vec<(u8, Translucency)> {
+///     let red_glass = LightFilter::dim(0.0);
+///     #[cfg(not(target_arch = "wasm32"))]
+///     let red_glass = red_glass.with_color(Color::srgb(1.0, 0.5, 0.5));
+///     vec![(4, Translucency::blended().with_light_filter(red_glass))]
 /// }
 /// # }
 /// ```
