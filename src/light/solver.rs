@@ -115,15 +115,17 @@ use std::time::Duration;
 use bevy::platform::time::Instant;
 use bevy::prelude::*;
 
-use super::color::{unpack, ChunkColor, EmissionTable, Emitter, RunMixer, WHITE};
+use super::color::{pack, unpack, ChunkColor, EmissionTable, Emitter, RunMixer, WHITE};
 use super::config::LightPrecision;
 use super::config::LightShape;
 use super::faces::{could_reach_sooner, run_hashes, BorderLevels, Face, FaceHashes};
 use super::fill::seed::{CellsAround, FillSeeds, Seeding};
 use super::fill::{FillCells, CELL};
-use super::filter::{rounds, FilterTable};
+use super::filter::{hand_off_rounds, FilterTable, Pass};
 use super::inputs::{is_opaque, EmissiveVoxel, LightInputs, Occupancy, Rescan};
-use super::kernel::{LightBox, Plane, Row, Seed, TwoWords, Waiting, MAX_ONE_WORD_REACH};
+use super::kernel::{
+    LightBox, Plane, Row, Seed, TwoWords, Waiting, HAND_OFF, MAX_ONE_WORD_REACH,
+};
 use super::levels::{LevelScale, LightLevels};
 use super::sky::{ColumnAnswer, SkyFound, SkyWalk, WalkCounters};
 use super::slot::{
@@ -301,9 +303,12 @@ pub(crate) struct LightCounters {
     pub solves: AtomicU64,
     /// Runs of voxel light of one light colour each, in solves where the
     /// chunks around the chunk note emissive materials of two or more light
-    /// colours. A solve with one light colour runs as in a white world, and
-    /// isn't counted.
+    /// colours, or hold a light filter with a colour. A solve with one light
+    /// colour and no such filter runs as in a white world, and isn't counted.
     pub color_runs: AtomicU64,
+    /// Of those, the component runs that light was handed on to at a light
+    /// filter with a colour.
+    pub component_runs: AtomicU64,
     /// Runs of [`colors_reaching`], each on a light box that still held
     /// [`REACH_RUN_COLORS`] or more light colours after the cull, with
     /// `skip_unreached_colors` on.
@@ -930,21 +935,32 @@ pub(crate) fn solve_voxel(
 /// that the chunks of `neighbours` note, without reading their emissive
 /// voxels:
 ///
-/// - With one light colour or none, it solves in one run, as in a white world.
-/// - With more, it runs once per light colour, from the emissive voxels of
+/// - With one light colour or none, and no light filter with a colour in its
+///   light box, it solves in one run, as in a white world.
+/// - Otherwise it runs once per light colour, from the emissive voxels of
 ///   that light colour alone, and drops the runs that light no voxel of the
 ///   chunk. The level of a voxel is the highest level the runs give it, which
 ///   is the level one run of all the emissive voxels would give. The light
 ///   colour of a voxel mixes the light colours of the runs at their levels:
 ///   see [`RunMixer`].
 ///
+/// A run that meets a light filter with a colour may hand off there, and the
+/// component runs then carry its light on: see [`color`](super::color). The
+/// three component runs come after every colour run, and only those that
+/// something handed on to run at all. The emissive voxels of a light colour
+/// of one pure component run in its component run, which they would match
+/// anyway. So a light box of K light colours pays at most K + 3 runs.
+///
 /// With `skip_unreached`, a light box that still holds [`REACH_RUN_COLORS`]
 /// or more light colours after the cull first runs [`colors_reaching`]. Only
 /// the light colours it finds then run. Every run it skips would have been
-/// dropped, so skipping changes nothing the solve returns.
+/// dropped, so skipping changes nothing the solve returns. The reach run
+/// counts every light filter as open with no delay. So it also keeps every
+/// light colour whose hand-offs could light the chunk, since light handed on
+/// at a filter is never earlier than light passing the filter as air.
 ///
 /// The face hashes mix the hashes of every run, each keyed by its light
-/// colour: see [`run_hashes`].
+/// colour, and each component run by its component: see [`run_hashes`].
 pub(crate) fn solve_voxel_colors<I>(
     neighbours: &Neighbourhood,
     missing: Missing,
@@ -955,7 +971,13 @@ pub(crate) fn solve_voxel_colors<I>(
     counters: &LightCounters,
 ) -> (ChunkLevels, [u64; 6], ChunkColor, BorderLevels) {
     let colors = light_colors(neighbours, emission);
-    if colors.len() <= 1 {
+    let colored_filters = neighbours.iter().flatten().any(|inputs| {
+        inputs
+            .filters
+            .as_ref()
+            .is_some_and(|filters| filters.any_colored())
+    });
+    if colors.len() <= 1 && !colored_filters {
         let (voxel, faces) = solve_voxel(neighbours, missing, scale, shape, counters);
         let color = colors.first().copied().unwrap_or(WHITE);
         let faces = run_hashes([(color, faces)]);
@@ -1001,10 +1023,21 @@ pub(crate) fn solve_voxel_colors<I>(
         let mut reaches = reaching.iter();
         seeded.retain(|_| *reaches.next().expect("a colour"));
     }
+    let reach = scale.reach();
+    let component_colors =
+        [LinearRgba::RED, LinearRgba::GREEN, LinearRgba::BLUE].map(pack);
+    // The seeds of each component run, and the voxels where it joins.
+    let mut components: [(Vec<Seed>, Vec<Arrival>); 3] = Default::default();
     let mut runs = Vec::new();
-    for (color, seeds) in colors.into_iter().zip(seeded) {
-        let (planes, faces) =
-            spread(neighbours, missing, scale, shape, &seeds, None, None);
+    let mut run = |color: u16, light: [f32; 3], seeds: &[Seed], arrivals: &[Arrival]| {
+        let pass = |filter: &LightFilter| Pass::of_run(filter, light, reach);
+        let filtering = Filtering {
+            pass: &pass,
+            arrivals,
+        };
+        let (planes, faces, hand_offs) = spread_through(
+            neighbours, missing, scale, shape, seeds, None, None, &filtering,
+        );
         counters.color_runs.fetch_add(1, Ordering::Relaxed);
         if lights_any(&planes, centre.opaque()) {
             runs.push(Run {
@@ -1013,6 +1046,37 @@ pub(crate) fn solve_voxel_colors<I>(
                 faces,
             });
         }
+        hand_offs
+    };
+    for (color, seeds) in colors.into_iter().zip(seeded) {
+        if let Some(c) = component_colors
+            .iter()
+            .position(|component| *component == color)
+        {
+            components[c].0 = seeds;
+            continue;
+        }
+        let light = unpack(color).to_f32_array_no_alpha();
+        for (round, filter, row, z) in run(color, light, &seeds, &[]) {
+            let after = hand_off_rounds(&filter, light, reach);
+            for ((_, arrivals), after) in components.iter_mut().zip(after) {
+                if let Some(after) = after {
+                    arrivals.push((round + after, row, z));
+                }
+            }
+        }
+    }
+    for (c, (seeds, arrivals)) in components.iter().enumerate() {
+        if seeds.is_empty() && arrivals.is_empty() {
+            continue;
+        }
+        let mut light = [0.0; 3];
+        light[c] = 1.0;
+        if !arrivals.is_empty() {
+            counters.component_runs.fetch_add(1, Ordering::Relaxed);
+        }
+        let hand_offs = run(component_colors[c], light, seeds, arrivals);
+        debug_assert!(hand_offs.is_empty(), "a component run never hands off");
     }
     match runs.len() {
         0 => unlit,
@@ -1283,9 +1347,11 @@ type Filling<'a> = (&'a FillSeeds, Duration, &'a LightCounters);
 type Lit<'a> = (&'a DirectCells, &'a [(u32, Box<DirectCells>)]);
 
 /// Spreads light through the box around the chunk at the centre of
-/// `neighbours`, from `seeds`, from the voxels set in `lit`, and from sky
-/// fill's seeds in `fill`. The positions of `neighbours` that hold nothing
-/// read as `missing` says. Returns the chunk's levels and face hashes.
+/// `neighbours`, from `seeds`, from the voxels set in `lit`, a plane per
+/// chunk of the neighbourhood, and from sky fill's seeds in `fill`. The
+/// positions of `neighbours` that hold nothing read as `missing` says.
+/// Light meets every light filter by its dim alone. Returns the chunk's
+/// levels and face hashes.
 ///
 /// A voxel `lit` sets at the end of a round joins the light then, as sky
 /// fill's seeds do, even where it holds a light filter. It holds the level
@@ -1299,23 +1365,75 @@ fn spread(
     lit: Option<Lit<'_>>,
     fill: Option<Filling<'_>>,
 ) -> (Box<[Plane]>, [u64; 6]) {
+    let reach = scale.reach();
+    let by_dim = |filter: &LightFilter| Pass::by_dim(filter, reach);
+    let filtering = Filtering {
+        pass: &by_dim,
+        arrivals: &[],
+    };
+    let (planes, faces, _) = spread_through(
+        neighbours, missing, scale, shape, seeds, lit, fill, &filtering,
+    );
+    (planes, faces)
+}
+
+/// How one run meets the light filters of its light box.
+struct Filtering<'a> {
+    /// How the run meets each light filter.
+    pass: &'a dyn Fn(&LightFilter) -> Pass,
+    /// The voxels that join the light at the end of a round whether or not
+    /// light reaches them, each as the round, the index of its row in the box
+    /// and its bit along the row.
+    arrivals: &'a [Arrival],
+}
+
+/// A voxel of a light box that joins the light at the end of a round: the
+/// round, the index of its row in the box and its bit along the row.
+type Arrival = (u32, u32, u32);
+
+/// A voxel of a light box where a run handed off, as the step first touched
+/// it: the round, the light filter of the voxel, the index of its row in the
+/// box and its bit along the row.
+type HandOff = (u32, LightFilter, u32, u32);
+
+/// Spreads light as [`spread`] does, meeting each light filter as
+/// `filtering` says and joining its arrivals. Returns the levels and face
+/// hashes of the chunk, and the voxels where the run handed off.
+#[allow(clippy::too_many_arguments)]
+fn spread_through(
+    neighbours: &Neighbourhood,
+    missing: Missing,
+    scale: &LevelScale,
+    shape: LightShape,
+    seeds: &[Seed],
+    lit: Option<Lit<'_>>,
+    fill: Option<Filling<'_>>,
+    filtering: &Filtering<'_>,
+) -> (Box<[Plane]>, [u64; 6], Vec<HandOff>) {
     let around = (neighbours, missing);
+    let run = (seeds, lit, fill, filtering);
     if scale.reach() <= MAX_ONE_WORD_REACH {
-        spread_in(&ONE_WORD_BOX, around, scale, shape, seeds, lit, fill)
+        spread_in(&ONE_WORD_BOX, around, scale, shape, run)
     } else {
-        spread_in(&TWO_WORD_BOX, around, scale, shape, seeds, lit, fill)
+        spread_in(&TWO_WORD_BOX, around, scale, shape, run)
     }
 }
+
+/// The sources of one run and how it meets light filters.
+type RunSources<'a> = (
+    &'a [Seed],
+    Option<Lit<'a>>,
+    Option<Filling<'a>>,
+    &'a Filtering<'a>,
+);
 
 fn spread_in<R: Row>(
     cached: &'static LocalKey<RefCell<Option<LightBox<R>>>>,
     (neighbours, missing): (&Neighbourhood, Missing),
     scale: &LevelScale,
     shape: LightShape,
-    seeds: &[Seed],
-    lit: Option<Lit<'_>>,
-    fill: Option<Filling<'_>>,
-) -> (Box<[Plane]>, [u64; 6]) {
+    (seeds, lit, fill, filtering): RunSources<'_>,
+) -> (Box<[Plane]>, [u64; 6], Vec<HandOff>) {
     cached.with_borrow_mut(|light_box| {
         let light_box = open_box(light_box, (neighbours, missing), scale);
         let reach = light_box.reach();
@@ -1331,7 +1449,7 @@ fn spread_in<R: Row>(
         // Sky fill sees no light filter, so its seeds run with every filter
         // voxel closed. Filters that delay light by no rounds open again
         // after that, and the others stay closed for the waiting list.
-        let filters = filter_rows::<R>(neighbours, reach);
+        let filters = filter_rows::<R>(neighbours, reach, filtering.pass);
         for (_, rows) in &filters {
             for (open, filter) in light_box.open_rows_mut().iter_mut().zip(rows) {
                 *open &= !*filter;
@@ -1362,22 +1480,39 @@ fn spread_in<R: Row>(
             joining.sort_by_key(|(round, _)| *round);
         }
         let mut waiting = Waiting::default();
-        for (delay, rows) in filters {
-            if delay == 0 {
-                for (open, filter) in light_box.open_rows_mut().iter_mut().zip(&rows) {
-                    *open |= *filter;
+        let mut handing = Vec::new();
+        for (meets, rows) in filters {
+            let delay = match meets {
+                Meets::Pass(Pass::Delay(0)) => {
+                    for (open, filter) in light_box.open_rows_mut().iter_mut().zip(&rows)
+                    {
+                        *open |= *filter;
+                    }
+                    continue;
                 }
-                continue;
-            }
+                Meets::Pass(Pass::Delay(delay)) => delay,
+                Meets::HandOff(filter) => {
+                    handing.push(filter);
+                    HAND_OFF + handing.len() as u32 - 1
+                }
+                // A closed filter stays closed, and nothing watches it.
+                Meets::Pass(_) => continue,
+            };
             let held = rows.into_iter().enumerate();
             waiting.watch.extend(
                 held.filter(|(_, bits)| *bits != R::ZERO)
                     .map(|(row, bits)| (row as u32, delay, bits)),
             );
         }
+        waiting.arrivals.extend(
+            filtering
+                .arrivals
+                .iter()
+                .map(|&(round, row, z)| (round, row, R::ONE << z as usize)),
+        );
         let mut planes = empty_planes(scale.precision());
         let mut faces = [0; 6];
-        if waiting.watch.is_empty() {
+        if waiting.watch.is_empty() && waiting.arrivals.is_empty() {
             light_box.spread(
                 seeds,
                 lit.is_some(),
@@ -1387,39 +1522,76 @@ fn spread_in<R: Row>(
                 &mut planes,
                 &mut faces,
             );
-        } else {
-            light_box.spread_filtered(
-                seeds,
-                lit.is_some(),
-                &joining,
-                shape,
-                scale,
-                &mut planes,
-                &mut faces,
-                &mut waiting,
-            );
+            return (planes, faces, Vec::new());
         }
-        (planes, faces)
+        light_box.spread_filtered(
+            seeds,
+            lit.is_some(),
+            &joining,
+            shape,
+            scale,
+            &mut planes,
+            &mut faces,
+            &mut waiting,
+        );
+        let mut hand_offs = Vec::new();
+        for &(round, filter, row, bits) in &waiting.hand_offs {
+            for z in bits_of(bits) {
+                hand_offs.push((round, handing[filter as usize], row, z));
+            }
+        }
+        (planes, faces, hand_offs)
     })
 }
 
+/// Returns the index of each bit set in `row`.
+fn bits_of<R: Row>(row: R) -> impl Iterator<Item = u32> {
+    (0..R::BITS as u32 / 32).flat_map(move |word| {
+        let mut bits = (row >> (word as usize * 32)).low_u32();
+        std::iter::from_fn(move || {
+            (bits != 0).then(|| {
+                let z = bits.trailing_zeros();
+                bits &= bits - 1;
+                word * 32 + z
+            })
+        })
+    })
+}
+
+/// How a run meets the voxels of one group of light filter rows.
+#[derive(Clone, Copy, PartialEq)]
+enum Meets {
+    /// As a delay, or closed. Filters that meet a run alike share a group.
+    Pass(Pass),
+    /// As a hand-off at this filter. Each filter where a run hands off has a
+    /// group of its own, since what it hands on depends on its colour.
+    HandOff(LightFilter),
+}
+
 /// Returns the voxels of the light filters of the chunks of `neighbours` as
-/// rows of a box of light of `reach`, by the rounds each delays that light,
-/// one box of rows per number of rounds. A box with no filter returns none.
-fn filter_rows<R: Row>(neighbours: &Neighbourhood, reach: usize) -> Vec<(u32, Vec<R>)> {
-    let delay = |filter: &LightFilter| rounds(filter.dim_levels(), reach as u32);
-    let mut delays: Vec<u32> = Vec::new();
+/// rows of a box of light of `reach`, grouped by how a run meets them, as
+/// `pass` says. A box with no filter returns none.
+fn filter_rows<R: Row>(
+    neighbours: &Neighbourhood,
+    reach: usize,
+    pass: &dyn Fn(&LightFilter) -> Pass,
+) -> Vec<(Meets, Vec<R>)> {
+    let meets = |filter: &LightFilter| match pass(filter) {
+        Pass::HandOff => Meets::HandOff(*filter),
+        pass => Meets::Pass(pass),
+    };
+    let mut groups: Vec<Meets> = Vec::new();
     for inputs in neighbours.iter().flatten() {
         for (filter, _) in inputs.filters.iter().flat_map(|filters| filters.filters()) {
-            if !delays.contains(&delay(filter)) {
-                delays.push(delay(filter));
+            if !groups.contains(&meets(filter)) {
+                groups.push(meets(filter));
             }
         }
     }
     let side = CHUNK + 2 * reach;
-    delays
+    groups
         .into_iter()
-        .map(|rounds| {
+        .map(|group| {
             let mut rows = vec![R::ZERO; side * side];
             fill_rows(&mut rows, reach, |index, x, y| {
                 let filters = neighbours[index].as_ref()?.filters.as_ref()?;
@@ -1427,11 +1599,11 @@ fn filter_rows<R: Row>(neighbours: &Neighbourhood, reach: usize) -> Vec<(u32, Ve
                     filters
                         .filters()
                         .iter()
-                        .filter(|(filter, _)| delay(filter) == rounds)
+                        .filter(|(filter, _)| meets(filter) == group)
                         .fold(0, |held, (_, voxels)| held | voxels.column(x, y)),
                 )
             });
-            (rounds, rows)
+            (group, rows)
         })
         .collect()
 }

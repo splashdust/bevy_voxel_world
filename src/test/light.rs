@@ -16,6 +16,8 @@ mod color;
 #[cfg(feature = "light_propagation")]
 mod color_relights;
 #[cfg(feature = "light_propagation")]
+mod colored_filters;
+#[cfg(feature = "light_propagation")]
 mod edits;
 #[cfg(feature = "light_propagation")]
 mod filters;

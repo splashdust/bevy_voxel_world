@@ -26,6 +26,24 @@
 //! own included, over the column the sky rule looks at, and turns the sum
 //! into rounds once. Its direct sky joins the light at the end of that
 //! round, as a source starting there.
+//!
+//! A filter with a colour drops each colour component by its own levels: the
+//! dim plus `log₀.₇` of that component of the filter colour. Voxel light
+//! meets it flood by flood:
+//!
+//! - A flood whose light colour the filter keeps, such as any flood at a
+//!   colourless filter or red light at a red filter, passes it late, by the
+//!   drop of the brightest component the filter passes.
+//! - Any other flood stops at the filter voxel and hands its light on to the
+//!   three component floods, of pure red, green and blue. Component `c` joins
+//!   at the filter voxel at the end of round `d + rounds(dim + log₀.₇(L_c ×
+//!   T_c))`, for a flood of light colour `L` that first reached the voxel in
+//!   round `d`, through a filter of colour `T`, wherever `L_c × T_c` is above
+//!   0. The earliest join over all floods wins.
+//!
+//! The component floods run after every other flood, with no emissive voxel
+//! of their own, and mix with the others as any flood does. Sky light meets
+//! every filter by its dim alone.
 
 use bevy::prelude::*;
 
@@ -40,6 +58,45 @@ pub(super) use fill::{
 /// Not reached by any source.
 const UNREACHED: u32 = u32::MAX;
 
+/// A light filter as these floods read it: the levels it drops every
+/// component by, and its colour in linear RGB.
+pub(super) type RefFilter = (f32, [f32; 3]);
+
+/// How one flood meets a voxel.
+#[derive(Clone, Copy, PartialEq)]
+enum Meets {
+    /// Light passes, late by these rounds.
+    Delay(u32),
+    /// Light never enters.
+    Closed,
+    /// Light stops and hands on to the component floods.
+    HandOff,
+}
+
+/// Returns the rounds of light of `reach` that a drop of `levels` takes.
+fn rounds_of(levels: f32, reach: u32) -> u32 {
+    (levels * (reach + 1) as f32 / 15.0).round() as u32
+}
+
+/// Returns how a flood of light colour `light` meets a voxel of `filter`,
+/// for light of `reach`.
+fn meets(filter: RefFilter, light: [f32; 3], reach: u32) -> Meets {
+    let (dim, color) = filter;
+    let passed: [f32; 3] = std::array::from_fn(|c| light[c] * color[c]);
+    let Some(kept) = brightest_at_1(passed) else {
+        return Meets::Closed;
+    };
+    let keeps_hue = kept
+        .iter()
+        .zip(light)
+        .all(|(kept, light)| (kept - light).abs() < 1e-5);
+    if !keeps_hue {
+        return Meets::HandOff;
+    }
+    let brightest = passed[0].max(passed[1]).max(passed[2]);
+    Meets::Delay(rounds_of(dim + brightest.log(0.7), reach))
+}
+
 /// The voxels of a box of the world and the light worked out in it.
 pub(super) struct Reference {
     min: IVec3,
@@ -48,13 +105,15 @@ pub(super) struct Reference {
     open: Vec<bool>,
     /// Whether each voxel holds a material, translucent or not.
     solid: Vec<bool>,
-    /// The rounds by which each translucent voxel delays light, 0 for every
-    /// other voxel.
+    /// The rounds by which each translucent voxel delays sky light, 0 for
+    /// every other voxel.
     delay: Vec<u32>,
     /// The rounds by which light filters delay the direct sky of each voxel,
     /// or `None` for a voxel without direct sky within reach. Set only for
     /// sky light.
     direct: Vec<Option<u32>>,
+    /// The light filter of each translucent voxel.
+    filter: Vec<Option<RefFilter>>,
     /// The declared level of each emissive voxel, rounded to a whole level.
     emissive: Vec<Option<u8>>,
     reach: u32,
@@ -168,7 +227,7 @@ impl Reference {
         voxel_at: impl Fn(IVec3) -> WorldVoxel<I>,
         emission: impl Fn(I) -> Option<(f32, [f32; 3])>,
     ) -> Self {
-        Self::filtered_voxel_light(
+        Self::colored_voxel_light_through(
             top,
             min,
             max,
@@ -194,7 +253,7 @@ impl Reference {
         emission: impl Fn(I) -> Option<f32>,
         filter: impl Fn(I) -> Option<f32>,
     ) -> Self {
-        Self::filtered_voxel_light(
+        Self::colored_voxel_light_through(
             top,
             min,
             max,
@@ -202,12 +261,17 @@ impl Reference {
             shape,
             voxel_at,
             |material| emission(material).map(|level| (level, [1.0; 3])),
-            filter,
+            |material| filter(material).map(|dim| (dim, [1.0; 3])),
         )
     }
 
+    /// Works as
+    /// [`colored_voxel_light_in_steps`](Self::colored_voxel_light_in_steps)
+    /// through light filters that may have a colour. `filter` gives the dim
+    /// of a translucent material and its colour in linear RGB. The colour is
+    /// scaled so its brightest component is 1, and black blocks all light.
     #[allow(clippy::too_many_arguments)]
-    fn filtered_voxel_light<I: Copy + PartialEq>(
+    pub fn colored_voxel_light_through<I: Copy + PartialEq>(
         top: u32,
         min: IVec3,
         max: IVec3,
@@ -215,28 +279,31 @@ impl Reference {
         shape: LightShape,
         voxel_at: impl Fn(IVec3) -> WorldVoxel<I>,
         emission: impl Fn(I) -> Option<(f32, [f32; 3])>,
-        filter: impl Fn(I) -> Option<f32>,
+        filter: impl Fn(I) -> Option<RefFilter>,
     ) -> Self {
         let size = max - min;
         let count = (size.x * size.y * size.z) as usize;
         let mut open = Vec::with_capacity(count);
         let mut solid = Vec::with_capacity(count);
         let mut delay = Vec::with_capacity(count);
+        let mut filters = Vec::with_capacity(count);
         let mut emissive = Vec::with_capacity(count);
         let mut own_color = Vec::with_capacity(count);
         for z in 0..size.z {
             for y in 0..size.y {
                 for x in 0..size.x {
                     let voxel = voxel_at(min + IVec3::new(x, y, z));
-                    let drop = match voxel {
+                    let held = match voxel {
                         WorldVoxel::Solid(material) => filter(material),
                         _ => None,
-                    };
-                    open.push(!voxel.is_solid() || drop.is_some());
+                    }
+                    .map(|(dim, color)| {
+                        (dim.max(0.0), brightest_at_1(color).unwrap_or([0.0; 3]))
+                    });
+                    open.push(!voxel.is_solid() || held.is_some());
                     solid.push(voxel.is_solid());
-                    delay.push(drop.map_or(0, |levels| {
-                        (levels * (reach + 1) as f32 / 15.0).round() as u32
-                    }));
+                    delay.push(held.map_or(0, |(dim, _)| rounds_of(dim, reach)));
+                    filters.push(held);
                     let declared = match voxel {
                         WorldVoxel::Solid(material) => emission(material),
                         _ => None,
@@ -260,6 +327,7 @@ impl Reference {
             solid,
             delay,
             direct: vec![None; count],
+            filter: filters,
             emissive,
             reach,
             shape,
@@ -275,34 +343,46 @@ impl Reference {
                 colors.push(*color);
             }
         }
-        // The level of every voxel in the flood of each light colour.
-        let floods: Vec<([f32; 3], Vec<u8>)> = colors
-            .iter()
-            .map(|color| {
-                let sources: Vec<(usize, u32)> = (0..count)
-                    .filter(|&i| own_color[i] == *color)
-                    .filter_map(|i| {
-                        let level = reference.emissive[i]?;
-                        reference
-                            .start_distance(level as u32 * top / 15)
-                            .map(|start| (i, start))
-                    })
-                    .collect();
-                let distances = reference.flood(&sources);
-                let levels = distances
-                    .iter()
-                    .enumerate()
-                    .map(|(i, distance)| {
-                        if reference.open[i] {
-                            reference.level(*distance)
-                        } else {
-                            0
-                        }
-                    })
-                    .collect();
-                (*color, levels)
-            })
-            .collect();
+        // The level of every voxel in the flood of each light colour, and the
+        // earliest join of each component flood at each voxel.
+        let mut joins: [Vec<u32>; 3] = std::array::from_fn(|_| vec![UNREACHED; count]);
+        let mut floods: Vec<([f32; 3], Vec<u8>)> = Vec::new();
+        for color in &colors {
+            let sources: Vec<(usize, u32)> = (0..count)
+                .filter(|&i| own_color[i] == *color)
+                .filter_map(|i| {
+                    let level = reference.emissive[i]?;
+                    reference
+                        .start_distance(level as u32 * top / 15)
+                        .map(|start| (i, start))
+                })
+                .collect();
+            let (distances, hand_offs) = reference.flood_of(*color, &sources, &[]);
+            for (i, round) in hand_offs {
+                let (dim, filter) = reference.filter[i].expect("a filter voxel");
+                for (c, joins) in joins.iter_mut().enumerate() {
+                    let passed = color[c] * filter[c];
+                    if passed > 0.0 {
+                        let at = round + rounds_of(dim + passed.log(0.7), reach);
+                        joins[i] = joins[i].min(at);
+                    }
+                }
+            }
+            floods.push((*color, reference.levels_of(&distances)));
+        }
+        for (c, joins) in joins.iter().enumerate() {
+            let joins: Vec<(usize, u32)> = (0..count)
+                .filter(|&i| joins[i] != UNREACHED)
+                .map(|i| (i, joins[i]))
+                .collect();
+            if joins.is_empty() {
+                continue;
+            }
+            let mut color = [0.0; 3];
+            color[c] = 1.0;
+            let (distances, _) = reference.flood_of(color, &[], &joins);
+            floods.push((color, reference.levels_of(&distances)));
+        }
         for i in 0..count {
             if let Some(level) = reference.emissive[i] {
                 reference.voxel[i] = (level as u32 * top / 15) as u8;
@@ -567,7 +647,52 @@ impl Reference {
             .find(|&distance| self.level(distance) as u32 <= level && level > 0)
     }
 
-    /// The distance at which light first reaches each voxel from `sources`.
+    /// The level of each voxel at the distances `distances`, 0 for a voxel
+    /// that holds no light.
+    fn levels_of(&self, distances: &[u32]) -> Vec<u8> {
+        distances
+            .iter()
+            .enumerate()
+            .map(|(i, distance)| {
+                if self.open[i] {
+                    self.level(*distance)
+                } else {
+                    0
+                }
+            })
+            .collect()
+    }
+
+    /// The distance at which light first reaches each voxel from `sources`,
+    /// passing every light filter by its dim alone.
+    fn flood(&self, sources: &[(usize, u32)]) -> Vec<u32> {
+        let meets: Vec<Meets> = self.delay.iter().map(|k| Meets::Delay(*k)).collect();
+        self.flood_through(sources, &[], &meets).0
+    }
+
+    /// The distance at which voxel light of light colour `color` first
+    /// reaches each voxel from `sources` and `joins`, and the voxels where it
+    /// hands off, each with the round light first reached it.
+    fn flood_of(
+        &self,
+        color: [f32; 3],
+        sources: &[(usize, u32)],
+        joins: &[(usize, u32)],
+    ) -> (Vec<u32>, Vec<(usize, u32)>) {
+        let meets: Vec<Meets> = self
+            .filter
+            .iter()
+            .map(|filter| match filter {
+                Some(filter) => meets(*filter, color, self.reach),
+                None => Meets::Delay(0),
+            })
+            .collect();
+        self.flood_through(sources, joins, &meets)
+    }
+
+    /// The distance at which light first reaches each voxel from `sources`
+    /// and `joins`, meeting each voxel as `meets` says, and the voxels where
+    /// it hands off, each with the round light first reached it.
     ///
     /// Light starts at a source's voxel at its distance, then spreads one round
     /// at a time into open voxels. A diamond round is one face step. A round
@@ -576,12 +701,20 @@ impl Reference {
     ///
     /// A translucent voxel that delays light is reached at the end of the
     /// round its delay names, counted from the round a pass first spread
-    /// into it, and spreads from the next round on.
-    fn flood(&self, sources: &[(usize, u32)]) -> Vec<u32> {
+    /// into it, and spreads from the next round on. Each of `joins` is a
+    /// voxel reached at the end of the round it names, unless light reached
+    /// it sooner.
+    fn flood_through(
+        &self,
+        sources: &[(usize, u32)],
+        joins: &[(usize, u32)],
+        meets: &[Meets],
+    ) -> (Vec<u32>, Vec<(usize, u32)>) {
         let count = self.open.len();
         let mut distance = vec![UNREACHED; count];
-        if sources.is_empty() {
-            return distance;
+        let mut hand_offs = Vec::new();
+        if sources.is_empty() && joins.is_empty() {
+            return (distance, hand_offs);
         }
         // When each voxel was reached, as a count of passes, so a pass spreads
         // only from voxels reached before it began.
@@ -589,6 +722,11 @@ impl Reference {
         // The round at whose end each delaying voxel is reached, once light
         // has spread into it.
         let mut joins_at = vec![UNREACHED; count];
+        for &(i, round) in joins {
+            joins_at[i] = joins_at[i].min(round);
+        }
+        // Whether light has spread into each voxel that delays it or hands off.
+        let mut touched = vec![false; count];
         let mut pass = 0;
         for round in 1..=self.reach {
             for &(i, start) in sources {
@@ -604,22 +742,31 @@ impl Reference {
             };
             for &axis in axes {
                 for i in 0..count {
-                    if !self.open[i] || reached_at[i] != UNREACHED {
-                        continue;
-                    }
-                    if joins_at[i] != UNREACHED {
+                    if !self.open[i] || reached_at[i] != UNREACHED || touched[i] {
                         continue;
                     }
                     let from_before =
-                        self.neighbours(i, axis).any(|n| reached_at[n] < pass);
-                    if !from_before {
-                        continue;
-                    }
-                    if self.delay[i] > 0 {
-                        joins_at[i] = round + self.delay[i];
-                    } else {
-                        reached_at[i] = pass;
-                        distance[i] = round;
+                        || self.neighbours(i, axis).any(|n| reached_at[n] < pass);
+                    match meets[i] {
+                        Meets::Closed => {}
+                        Meets::HandOff => {
+                            if from_before() {
+                                touched[i] = true;
+                                hand_offs.push((i, round));
+                            }
+                        }
+                        Meets::Delay(0) => {
+                            if from_before() {
+                                reached_at[i] = pass;
+                                distance[i] = round;
+                            }
+                        }
+                        Meets::Delay(delay) => {
+                            if from_before() {
+                                touched[i] = true;
+                                joins_at[i] = joins_at[i].min(round + delay);
+                            }
+                        }
                     }
                 }
                 pass += 1;
@@ -631,7 +778,7 @@ impl Reference {
                 }
             }
         }
-        distance
+        (distance, hand_offs)
     }
 
     /// The voxels a step from voxel `i` along `axis`, or along every axis for

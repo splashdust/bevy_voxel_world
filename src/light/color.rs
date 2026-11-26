@@ -11,9 +11,11 @@
 //! [`ChunkColor`].
 //!
 //! A light colour is linear RGB scaled so that its brightest component is 1.
-//! Only voxel light has one. Where every emissive material around a chunk
-//! gives white, the chunk solves and stores its light as it would with no
-//! colour at all.
+//! Only voxel light has one. A world is coloured when an emissive material
+//! gives a light colour other than white, or a light filter has a colour.
+//! Where every emissive material around a chunk gives white and no light
+//! filter with a colour is near, the chunk solves and stores its light as it
+//! would with no colour at all.
 //!
 //! # Why the level alone sets brightness
 //!
@@ -41,6 +43,47 @@
 //! the emissive voxels gives the same level, so everything that reads levels
 //! sees what it would see in a white world. The cost of a solve grows with the
 //! light colours in its light box.
+//!
+//! # Hand-offs and component runs
+//!
+//! A light filter with a colour drops each colour component of the light
+//! passing it by its own levels: see
+//! [`LightFilter`](crate::prelude::LightFilter). Light past the filter then
+//! has another hue, and a run carries one light colour. So each run meets
+//! each filter in one of two ways:
+//!
+//! - As a delay, where the filter keeps the hue of the run. A filter with no
+//!   colour keeps every hue, and red glass keeps the hue of pure red light.
+//!   The run passes late, as it passes any filter: see
+//!   [`kernel`](super::kernel).
+//! - As a hand-off otherwise. The run stops at the filter voxel and gives its
+//!   light to the component runs, one for each of red, green and blue. For
+//!   each component `c` that both the light colour `L` of the run and the
+//!   filter colour `T` hold, the voxel joins component run `c` at round
+//!   `d + rounds(drop + log₀.₇(L_c × T_c))`. Here `d` is the round the run
+//!   first touched the voxel, and `drop` the dim of the filter. The earliest
+//!   join over all the runs wins.
+//!
+//! For example, white light at red glass of `srgb(1.0, 0.5, 0.5)` with no dim
+//! joins the red component run at once, and the green and blue ones about 4
+//! levels later. The room behind the glass is lit by the three, and their mix
+//! is red.
+//!
+//! Joining at the filter voxel alone is enough. The voxels beside it that
+//! light came from already hold brighter light than any that spreads back
+//! from the filter.
+//!
+//! Component runs of pure red, green and blue keep their hue at every filter,
+//! so a further pane only delays them, and they never hand off. They run
+//! after every colour run of a solve, and mix with the colour runs as any run
+//! does. A light box of K light colours runs at most K + 3 times, and only a
+//! box where some run reached a filter with a colour runs a component run at
+//! all. The emissive voxels of a light colour of one pure component run in
+//! that component run.
+//!
+//! A world whose light filters all lack a colour, and whose emissive
+//! materials all give white, runs voxel light once, with every filter a
+//! delay. Sky light meets every filter by its dim alone.
 //!
 //! # Why a fixed mixing curve
 //!
@@ -415,6 +458,15 @@ impl<I: Copy + PartialEq> EmissionTable<I> {
         table
     }
 
+    /// Returns this table, made coloured if `colored_filters` is true: a
+    /// world with a light filter of some colour is coloured even where every
+    /// emissive material gives white, since light passing the filter takes
+    /// its colour.
+    pub fn with_colored_filters(mut self, colored_filters: bool) -> Self {
+        self.colored |= colored_filters;
+        self
+    }
+
     /// Returns a table of white materials at the whole levels `levels`.
     pub fn white(levels: &[(I, u8)]) -> Self {
         let emission: Vec<(I, Emission)> = levels
@@ -459,9 +511,10 @@ impl<I: Copy + PartialEq> EmissionTable<I> {
 }
 
 impl<I> EmissionTable<I> {
-    /// Returns whether any material gives a light colour other than white. A
-    /// world whose table gives only white solves and stores its light with no
-    /// colour.
+    /// Returns whether any material gives a light colour other than white,
+    /// or the world has a light filter with a colour. A world whose table
+    /// gives only white, with no such filter, solves and stores its light
+    /// with no colour.
     #[inline]
     pub fn is_colored(&self) -> bool {
         self.colored

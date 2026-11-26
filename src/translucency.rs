@@ -366,10 +366,33 @@ impl LightFilter {
     /// Returns how many levels the red, green and blue components of light
     /// drop for each voxel of this filter crossed. A component the filter
     /// blocks drops by infinity.
-    #[allow(dead_code, reason = "light reads it once filters pass light")]
+    #[cfg_attr(
+        not(feature = "light_propagation"),
+        allow(dead_code, reason = "only light reads filters")
+    )]
     pub(crate) fn drops(&self) -> [f32; 3] {
-        [self.color.red, self.color.green, self.color.blue]
+        self.components()
             .map(|component| self.dim + component.log(0.7))
+    }
+
+    /// Returns the red, green and blue components of the colour of this
+    /// filter, scaled so that the brightest is 1, or all 0 for black.
+    #[cfg_attr(
+        not(feature = "light_propagation"),
+        allow(dead_code, reason = "only light reads filters")
+    )]
+    pub(crate) fn components(&self) -> [f32; 3] {
+        [self.color.red, self.color.green, self.color.blue]
+    }
+
+    /// Returns whether this filter has a colour other than white, so that it
+    /// passes some colour components less than others or blocks them.
+    #[cfg_attr(
+        not(feature = "light_propagation"),
+        allow(dead_code, reason = "only light reads filters")
+    )]
+    pub(crate) fn is_colored(&self) -> bool {
+        self.components() != [1.0; 3]
     }
 }
 

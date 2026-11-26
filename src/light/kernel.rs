@@ -48,6 +48,13 @@
 //! filter voxel on a path adds its own delay, and a wall of glass two voxels
 //! thick delays light twice as long as one. A filter of no rounds is open.
 //!
+//! A run of voxel light can also hand off at a filter with a colour, which
+//! stops the run there: see [`color`](super::color). A voxel where the run
+//! hands off is watched as a delaying one is. When a step first touches it,
+//! the kernel notes the round and the voxel instead of joining it, so the
+//! solver can join it to the component runs. A component run starts from
+//! such arrivals, which join the waiting list before the first round.
+//!
 //! [`LightBox::spread_filtered`] runs a box holding a filter that delays.
 //! After each step it scans the rows holding a waiting voxel for the voxels
 //! the step touched, and drops a row once every voxel of it is touched or it
@@ -389,6 +396,11 @@ impl<R: Row> LightBox<R> {
     /// delay. It holds the level of that round, and from the next round it
     /// spreads as an open voxel. A voxel that would join past the reach never
     /// does.
+    ///
+    /// Each of the `arrivals` of `waiting` joins at the end of its round, as
+    /// a touched voxel would. A watched voxel whose delay is [`HAND_OFF`] or
+    /// more never joins. The step that first touches it puts it on the
+    /// `hand_offs` of `waiting` instead.
     #[allow(clippy::too_many_arguments)]
     pub fn spread_filtered(
         &mut self,
@@ -405,7 +417,14 @@ impl<R: Row> LightBox<R> {
         for joins in waiting.joins.iter_mut() {
             joins.clear();
         }
+        waiting.hand_offs.clear();
         waiting.left = 0;
+        for &(round, row, bits) in &waiting.arrivals {
+            if (round as usize) <= self.reach {
+                waiting.joins[round as usize].push((row, bits));
+                waiting.left += 1;
+            }
+        }
         self.run::<true>(seeds, lit, fill, shape, scale, planes, faces, Some(waiting));
     }
 
@@ -547,7 +566,11 @@ impl<R: Row> LightBox<R> {
         let side = self.side;
         let (reached, after_x, after_y) = (&self.reached, &self.pass, &self.next);
         let Waiting {
-            watch, joins, left, ..
+            watch,
+            joins,
+            left,
+            hand_offs,
+            ..
         } = waiting;
         let mut kept = 0;
         for index in 0..watch.len() {
@@ -578,10 +601,14 @@ impl<R: Row> LightBox<R> {
             let hit = step & untouched;
             if hit != R::ZERO {
                 untouched &= !hit;
-                let at = round + delay as usize;
-                if at <= self.reach {
-                    joins[at].push((row, hit));
-                    *left += 1;
+                if delay >= HAND_OFF {
+                    hand_offs.push((round as u32, delay - HAND_OFF, row, hit));
+                } else {
+                    let at = round + delay as usize;
+                    if at <= self.reach {
+                        joins[at].push((row, hit));
+                        *left += 1;
+                    }
                 }
             }
             if untouched != R::ZERO {
@@ -1160,17 +1187,32 @@ impl<R: Row> LightBox<R> {
 pub(crate) struct Waiting<R> {
     /// The filter voxels no step has touched yet, as rows of the box: the
     /// index of the row, the rounds of delay of its voxels, and their bits.
+    /// A delay of [`HAND_OFF`] or more marks voxels where the run hands off,
+    /// and the rest of it names their light filter to the caller.
     pub watch: Vec<(u32, u32, R)>,
+    /// Voxels that join the light at the end of a round, whether or not a
+    /// step touches them: the round, the index of the row, and the bits.
+    /// Component runs start from these.
+    pub arrivals: Vec<(u32, u32, R)>,
+    /// The voxels where the run handed off, as the step first touched them:
+    /// the round, the filter named by the delay of their watch entry, the
+    /// index of the row and the bits.
+    pub hand_offs: Vec<(u32, u32, u32, R)>,
     /// By round, the voxels that join the light at its end, as rows.
     joins: Vec<Vec<(u32, R)>>,
     /// How many entries of `joins` are still to join.
     left: usize,
 }
 
+/// The least delay of a watch entry of [`Waiting`] that marks a hand-off.
+pub(crate) const HAND_OFF: u32 = 1 << 31;
+
 impl<R> Default for Waiting<R> {
     fn default() -> Self {
         Self {
             watch: Vec::new(),
+            arrivals: Vec::new(),
+            hand_offs: Vec::new(),
             joins: Vec::new(),
             left: 0,
         }

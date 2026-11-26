@@ -57,6 +57,7 @@ use bevy::prelude::*;
 
 use super::color::{voxel_index, EmissionTable, WHITE};
 use super::config::LightPrecision;
+use super::filter::LightFilters;
 use super::inputs::Occupancy;
 use super::levels::LevelScale;
 use super::solver::{ChunkLevels, ChunkLight};
@@ -327,11 +328,13 @@ fn run_level(light: &ChunkLight, face: Face, u: usize, v: usize, color: u16) -> 
 /// - An emissive voxel of `from` on the face could light the open voxel of
 ///   `to` across it sooner than the voxel light of `to` there says: see
 ///   [`emissive_reaches_sooner`].
+/// - At some pair of touching voxels, one holds a light filter with a colour
+///   and the other holds voxel light: see [`touches_colored_filter`].
 ///
 /// `sky_scale` is `None` with sky light off. `colors` is the emission table
-/// of the world where it holds a light colour other than white, and `None`
-/// in a white world. With `colors`, voxel light is compared run by run, each
-/// run with the run of the same light colour across the face.
+/// of the world where it is coloured, and `None` in a white world. With
+/// `colors`, voxel light is compared run by run, each run with the run of
+/// the same light colour across the face.
 pub(crate) fn could_reach_sooner<I>(
     from: &ChunkLight,
     to: &ChunkLight,
@@ -377,6 +380,7 @@ pub(crate) fn could_reach_sooner<I>(
         _ => reaches(voxel_scale, |light| &light.voxel),
     };
     voxel
+        || colors.is_some() && touches_colored_filter(from, to, face)
         || emissive_reaches_sooner(from, to, face, voxel_scale, colors)
         || sky_scale.is_some_and(|scale| reaches(scale, |light| &light.sky))
 }
@@ -420,6 +424,49 @@ fn runs_reach_sooner(
                 ),
             };
             if reaches {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Whether, at some pair of touching voxels on `face`, one holds a light
+/// filter with a colour and the other holds voxel light.
+///
+/// Light that meets such a filter can hand off to the component runs, which
+/// run apart from the run that brought it. Comparing runs of the same light
+/// colour across the face can then miss a change, so the comparison counts
+/// the filter as reachable whenever the voxel across from it is lit. This
+/// only decides whether the neighbour relights, so it may relight more than
+/// it needs to near coloured filters, never less.
+///
+/// It looks only at chunks that hold such a filter, so it costs nothing in a
+/// world whose filters have no colour.
+fn touches_colored_filter(from: &ChunkLight, to: &ChunkLight, face: Face) -> bool {
+    fn colored(light: &ChunkLight) -> Option<&LightFilters> {
+        light
+            .inputs
+            .filters
+            .as_deref()
+            .filter(|filters| filters.any_colored())
+    }
+    let (from_filters, to_filters) = (colored(from), colored(to));
+    if from_filters.is_none() && to_filters.is_none() {
+        return false;
+    }
+    let back = face.opposite();
+    for u in 0..CHUNK {
+        for v in 0..CHUNK {
+            let (fx, fy, fz) = face.voxel(u, v);
+            let (tx, ty, tz) = back.voxel(u, v);
+            let from_lit = from.voxel.at(fx, fy, fz) > 0;
+            let to_lit = to.voxel.at(tx, ty, tz) > 0;
+            let in_from =
+                from_filters.is_some_and(|filters| filters.holds_colored(fx, fy, fz));
+            let in_to =
+                to_filters.is_some_and(|filters| filters.holds_colored(tx, ty, tz));
+            if in_to && from_lit || in_from && to_lit {
                 return true;
             }
         }

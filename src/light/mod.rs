@@ -753,8 +753,10 @@ pub(crate) fn follow_config<C: VoxelWorldConfig>(
     let sky_changed = config.sky != applied.sky;
     // A change of light colours alone takes the recolour relight instead of
     // the settings relight.
-    let new_emission = (emissive != settings.emissive_materials)
-        .then(|| color::EmissionTable::new(&emissive));
+    let new_emission = (emissive != settings.emissive_materials).then(|| {
+        color::EmissionTable::new(&emissive)
+            .with_colored_filters(settings.task.filters.is_colored())
+    });
     let recolored = new_emission
         .as_ref()
         .and_then(|table| settings.task.emission.recolored(table));
@@ -1206,19 +1208,22 @@ fn relight_settings<C: VoxelWorldConfig>(
 }
 
 /// Makes `route` read the light colours of the emissive materials of world
-/// `C`. The material setup calls it before [`build`] runs, so a world that
-/// is coloured at startup makes its material with the `LIGHT_COLOR` shader
-/// def already set.
+/// `C`, and whether a light filter of the world has a colour. The material
+/// setup calls it before [`build`] runs, so a world that is coloured at
+/// startup makes its material with the `LIGHT_COLOR` shader def already set.
 pub(crate) fn read_light_colors<C: VoxelWorldConfig>(
     route: &mut route::LightRoute<C>,
     world: &C,
 ) {
-    let table = color::EmissionTable::new(&clamped_emission(world));
+    let filters =
+        crate::material_table::MaterialTable::of_config(world, 0).light_filters();
+    let table = color::EmissionTable::new(&clamped_emission(world))
+        .with_colored_filters(filter::FilterTable::new(filters).is_colored());
     route.set_light_colors(light_colors(&table));
 }
 
 /// Returns the packed light colour of each material index of `emission`, for
-/// the route of a world, or `None` where every one is white.
+/// the route of a world, or `None` where the table isn't coloured.
 fn light_colors<I>(emission: &color::EmissionTable<I>) -> Option<&[u16]> {
     emission.is_colored().then(|| emission.colors())
 }
@@ -1258,7 +1263,8 @@ fn task_settings<C: VoxelWorldConfig>(
             .then(|| LevelScale::new(config.sky_reach as u32, precision)),
         shape: config.shape,
         routed,
-        emission: color::EmissionTable::new(emissive_materials),
+        emission: color::EmissionTable::new(emissive_materials)
+            .with_colored_filters(filters.is_colored()),
         filters,
         counters: Arc::new(LightCounters::default()),
         generation: 0,
