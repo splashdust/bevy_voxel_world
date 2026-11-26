@@ -64,7 +64,7 @@ use bevy::platform::collections::HashSet;
 
 use crate::chunk::{ChunkKey, FillType};
 use crate::chunk_lifecycle::ChunkLifecycle;
-use crate::chunk_map::{ChunkMap, ChunkMapData};
+use crate::chunk_map::{ChunkMap, ChunkMapData, ChunkMapUpdateBuffer};
 use crate::configuration::{VoxelLookupDelegate, VoxelWorldConfig};
 use crate::grid::GridKey;
 use crate::pool_budget::{JobKind, PoolBudget};
@@ -814,6 +814,7 @@ pub(crate) fn follow_config<C: VoxelWorldConfig>(
     materials: Res<crate::material_table::WorldMaterials<C>>,
     #[cfg(feature = "sub_grids")] sub_grids: Option<Res<crate::sub_grid::SubGrids<C>>>,
     mut commands: Commands,
+    update_buffer: Res<ChunkMapUpdateBuffer<C, C::MaterialIndex>>,
 ) {
     let Some(config) = world.light_propagation() else {
         warn_once!(
@@ -986,7 +987,7 @@ pub(crate) fn follow_config<C: VoxelWorldConfig>(
     match filter_change {
         filter::FilterChange::None => {}
         filter::FilterChange::Filters => {
-            refilter(settings, &old.filters, &chunk_map, &edits);
+            refilter(settings, &old.filters, (&chunk_map, &update_buffer), &edits);
             #[cfg(feature = "sub_grids")]
             sub_grid::enclosure::follow_filters::<C>(
                 &settings.view,
@@ -1195,10 +1196,17 @@ pub(crate) fn follow_config<C: VoxelWorldConfig>(
 /// edits again, at a cost that grows with its voxels. A chunk that holds no
 /// light filter keeps its inputs, so the cost grows with the chunks holding
 /// one.
+///
+/// The voxels of a chunk whose light has landed may still wait in
+/// `update_buffer`, when a flush found the chunk map read by another thread.
+/// The chunk then reads the newest of them there.
 fn refilter<C: VoxelWorldConfig>(
     settings: &LightSettings<C>,
     old: &filter::FilterTable<C::MaterialIndex>,
-    chunk_map: &ChunkMap<C, C::MaterialIndex>,
+    (chunk_map, update_buffer): (
+        &ChunkMap<C, C::MaterialIndex>,
+        &ChunkMapUpdateBuffer<C, C::MaterialIndex>,
+    ),
     edits: &VoxelEdits<C, C::MaterialIndex>,
 ) {
     let new = &settings.task.filters;
@@ -1219,7 +1227,14 @@ fn refilter<C: VoxelWorldConfig>(
                 ..inputs.with_columns(inputs.columns.clone())
             });
         let refiltered = mapped.or_else(|| {
-            let data = chunk_map.get_in(key)?.clone();
+            let unflushed = || {
+                update_buffer
+                    .iter()
+                    .rev()
+                    .find(|(held, _, entity)| held == key && *entity == chunk.entity)
+                    .map(|(_, data, _)| data)
+            };
+            let data = unflushed().or_else(|| chunk_map.get_in(key))?.clone();
             let bucket = edits
                 .buckets_in(key.grid(), std::iter::once(key.position()))
                 .pop()
