@@ -662,6 +662,14 @@ where
                 (ConfigCopy::<C>::follow, WorldMaterials::<C>::follow)
                     .run_if(resource_changed::<C>),
             )
+            // A config changed by a system in `Update` reaches `First` only
+            // in the next frame. The light settings follow the config in
+            // `PostUpdate` of this frame, and read the material table, so the
+            // table follows it here too.
+            .add_systems(
+                PostUpdate,
+                WorldMaterials::<C>::follow.run_if(resource_changed::<C>),
+            )
             // A config inserted after the plugin replaces the one it was built
             // with, so the copy and the materials follow it before any startup
             // system runs.

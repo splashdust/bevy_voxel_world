@@ -34,7 +34,8 @@
 //! - Bit 31 is set when the chunk has a slot.
 //! - With a slot, bits 0–23 hold the slot index. Bits 24–27 hold the LOD
 //!   level of a coarse chunk. Bit 29 is set when the chunk shows a light
-//!   colour other than white, and bit 28 stays clear.
+//!   colour other than white. Bit 28 is set when the faces of the chunk see
+//!   a sky light colour other than white.
 //! - Without a slot, bits 0–15 hold the one sky light level and voxel light
 //!   level that every face of the chunk sees. At 16 steps each takes 4 bits,
 //!   sky light in bits 0–3 and voxel light in bits 4–7. At 256 steps each
@@ -148,10 +149,10 @@
 //!   cuts to 0, so a white chunk in a coloured world has the tag it would
 //!   have in a white world.
 //! - **The colour texture** is an `R16Uint` 3D texture beside the light
-//!   texture. It holds an entry for every slot, and then the colour slots. It
-//!   is made when the first chunk with a slot shows a light colour other than
-//!   white, and until then the route offers a one-texel placeholder in its
-//!   place. An entry and a colour slot are written in the same frame as the
+//!   texture. It holds an entry for every slot, then a sky entry for every
+//!   slot, and then the colour slots. It is made when the first chunk with a
+//!   slot shows a light colour or sky light colour other than white, and
+//!   until then the route offers a one-texel placeholder in its place. An entry and a colour slot are written in the same frame as the
 //!   bytes of their slot and the tag of their chunk, so the mesh, the tag and
 //!   the colour show together. Replacing the light texture replaces the
 //!   colour texture too.
@@ -171,8 +172,9 @@
 //!   would read as white. The shader reads the colour of a cell only where it
 //!   reads voxel light above 0, though, and the edge and corner cells of a
 //!   slot hold none.
-//! - **The colour slots start past the entries** along z, at `n.z`. Colour
-//!   slot `i` starts at `34 × color_slot_place(i) + (0, 0, n.z)`.
+//! - **The colour slots start past both blocks of entries** along z, at
+//!   `2 × n.z`. Colour slot `i` starts at
+//!   `34 × color_slot_place(i) + (0, 0, 2 × n.z)`.
 //!   [`color_slot_place`] deals the bits of `i` to x, y and z in turn: bit 0
 //!   to x, bit 1 to y, bit 2 to z, bit 3 to x again, and so on.
 //!
@@ -189,16 +191,47 @@
 //! again when one comes free.
 //!
 //! The colour texture is first made for no colour slots, then for one, and
-//! it doubles as chunks take more. It holds at most one colour slot for each
-//! slot, so `slot_capacity` bounds it, and at most [`MAX_COLOR_SLOTS`], the
-//! most an entry can name. Each new texture is filled on the GPU from the old
+//! it doubles as chunks take more. It holds at most two colour slots for each
+//! slot, one of light colour and one of sky light colour, so `slot_capacity`
+//! bounds it, and at most [`MAX_COLOR_SLOTS`], the most an entry can name.
+//! Each new texture is filled on the GPU from the old
 //! one, so no colour slot moves and no tag or entry changes. Materials bind
 //! the new texture from then on. The GL backend of wgpu copies only the first
 //! layer of a 3D texture, so there every entry and colour slot is written
 //! into the new texture again instead. The colour texture never shrinks. The
 //! largest 3D texture of the device bounds it too, and past that the colour
 //! slots give way as above. Its GPU memory grows with the most chunks at once
-//! whose faces see more than one light colour.
+//! whose faces see more than one light colour or sky light colour.
+//!
+//! # Sky light colour
+//!
+//! Sky light takes a colour only from light filters with a colour, and only
+//! a world with such a filter reads sky light colours. It shows them through
+//! the same slots, entries and colour slots as light colours, kept apart from
+//! them, since the shader colours what sky light lights and never mixes the
+//! two colours. The rule of a chunk follows the rule of light colour, with
+//! one difference: a tag with no slot has no room for a sky light colour, so
+//! a chunk whose faces see one other than white takes a slot.
+//!
+//! - **A tag with a slot** sets bit 28 when the faces of the chunk see a sky
+//!   light colour other than white. The shader reads the sky entry only for
+//!   those chunks.
+//! - **A sky entry** is one texel of the second block of entries, at the
+//!   place of its slot plus `(0, 0, n.z)`. It holds the one sky light colour
+//!   the faces of the chunk see, or names a colour slot of sky light colour
+//!   as an entry names a colour slot.
+//! - **A colour slot of sky light colour** is a colour slot holding, at each
+//!   open voxel with sky light, the packed colour of that sky light, and 0
+//!   elsewhere. Its shell holds the border sky light colours of the face
+//!   neighbours. A chunk takes one where its faces see more than one sky
+//!   light colour. It comes from the one pool of colour slots, so a chunk may
+//!   hold two colour slots, and the pool holds at most two for each slot.
+//! - **When the pool runs out,** the holder farthest from the cameras gives
+//!   way, whichever kind it holds. A chunk that gave up its colour slot of
+//!   sky light colour keeps its slot, and its sky entry shows the most common
+//!   sky light colour among the voxels its faces read.
+//!
+//! Coarse chunks show white sky light.
 //!
 //! # Writing the texture
 //!
@@ -257,19 +290,23 @@ use bevy::render::{
 };
 
 use super::coarse::{takes_coarse_path, CoarseColor};
-use super::color::{color_slot_entry, tag_cut, unpack, MAX_COLOR_SLOTS, WHITE};
+use super::color::{
+    color_slot_entry, tag_cut, unpack, ChunkColor, MAX_COLOR_SLOTS, WHITE,
+};
 use super::config::{LightPrecision, LightPropagation};
 use super::faces::Face;
 use super::fill::{cell_level, CellFill, FillCells, CELL};
 use super::kernel::Plane;
 use super::levels::LightLevels;
 use super::slot::{
-    across, across_voxels, border_colors, border_plane, border_sees, border_voxels,
-    cell_index, color_slot_bytes, color_texel_at, colors_seen, convert_texels,
-    count_colors, in_front_of_faces, most_common, most_common_open, open_colors_seen,
-    open_voxels, open_voxels_see, own_colors_seen, shell_cell, slot_bytes, texel_at,
-    texel_bytes, texel_levels, texture_format, write_shell, BorderPlane, ChunkBorders,
-    FacesSee, Seen, ShellPlane, SlotParts, COLOR_TEXEL_BYTES, PLANE_TEXELS,
+    across, across_voxels, border_colors, border_plane, border_sees, border_sky_colors,
+    border_voxels, cell_index, color_slot_bytes, color_texel_at, colors_seen,
+    convert_texels, count_colors, count_sky_colors, in_front_of_faces, most_common,
+    most_common_open, open_colors_seen, open_sky_colors_seen, open_voxels,
+    open_voxels_see, own_colors_seen, own_faces_see, shell_cell, sky_color_slot_bytes,
+    sky_colors_seen, slot_bytes, texel_at, texel_bytes, texel_levels, texture_format,
+    white_colors, write_shell, BorderPlane, ChunkBorders, FacesSee, Seen, ShellPlane,
+    SlotParts, COLOR_TEXEL_BYTES, PLANE_TEXELS,
 };
 use super::slot_pool::{Holders, SlotPool};
 use super::solver::{ChunkLevels, ChunkLight};
@@ -300,6 +337,14 @@ pub(crate) const SUB_GRID: u32 = 1 << 30;
 /// The tag bit set on a chunk with a slot that shows a light colour other
 /// than white. The entry of the slot in the colour texture holds the colour.
 pub(crate) const COLORED: u32 = 1 << 29;
+
+/// The tag bit set on a chunk with a slot whose faces see a sky light colour
+/// other than white. The sky entry of the slot holds the colour.
+pub(crate) const SKY_COLORED: u32 = 1 << 28;
+
+/// The bit that marks the name of a sky entry among the entries the route
+/// keeps. Slot indices take 24 bits, so it never clashes with one.
+const SKY_ENTRY: u32 = 1 << 31;
 
 /// The lowest of the tag bits holding the light colour of a chunk with no
 /// slot.
@@ -384,9 +429,33 @@ enum RouteId {
     Key(GridKey),
 }
 
-/// A chunk holding a colour slot, as the pool of colour slots names it.
+/// A chunk holding a colour slot of `ColorKind`, as the pool of colour slots
+/// names it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-struct ColorHolder(Tagged);
+struct ColorHolder(Tagged, ColorKind);
+
+/// Which colour a colour slot or an entry holds: the light colour of voxel
+/// light, or the sky light colour. A level-0 chunk may hold a colour slot of
+/// each.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum ColorKind {
+    Voxel = 0,
+    Sky = 1,
+}
+
+impl ColorKind {
+    const BOTH: [ColorKind; 2] = [ColorKind::Voxel, ColorKind::Sky];
+
+    /// Returns the name of the entry of `slot` that holds this colour, among
+    /// the entries the route keeps: the slot for voxel light colour, and the
+    /// slot with [`SKY_ENTRY`] set for sky light colour.
+    fn entry(self, slot: u32) -> u32 {
+        match self {
+            ColorKind::Voxel => slot,
+            ColorKind::Sky => slot | SKY_ENTRY,
+        }
+    }
+}
 
 /// A chunk whose tag the route sets: a level-0 chunk or a coarse one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -397,13 +466,15 @@ enum Tagged {
 
 /// What the tag of a chunk shows.
 ///
-/// `Slot` holds the slot, and the value of its entry: a packed light colour,
-/// or the name of a colour slot. `Levels` holds one sky light level and one
-/// voxel light level, in steps of the precision of the route, and the packed
-/// light colour the chunk shows.
+/// `Slot` holds the slot, and the values of its two entries. The first holds
+/// a packed light colour, or the name of a colour slot. The second holds a
+/// packed sky light colour, or the name of a colour slot of sky light colour.
+/// `Levels` holds one sky light level and one voxel light level, in steps of
+/// the precision of the route, and the packed light colour the chunk shows.
+/// A chunk with no slot always shows white sky light.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Shows {
-    Slot(u32, u16),
+    Slot(u32, u16, u16),
     Levels(u8, u8, u16),
 }
 
@@ -420,30 +491,31 @@ struct RouteChunk {
     own: FacesSee,
     /// The bytes its last solve made of its own voxels, until they're placed.
     bytes: Option<Box<[u8]>>,
-    /// The colour slot bytes its last solve made of its own voxels, until
-    /// they're placed.
-    color_bytes: Option<Box<[u8]>>,
+    /// The colour slot bytes of each [`ColorKind`] its last solve made of its
+    /// own voxels, until they're placed.
+    color_bytes: [Option<Box<[u8]>>; 2],
     /// What its faces read across each face, by [`Face`].
     across: [FacesSee; 6],
     slot: Option<u32>,
     /// The shell in its slot.
     shell: Shell,
-    /// Its colour slot, which it holds only while it holds a slot.
-    color_slot: Option<u32>,
-    /// The shell in its colour slot.
-    color_shell: Shell,
+    /// Its colour slot of each [`ColorKind`], which it holds only while it
+    /// holds a slot.
+    color_slot: [Option<u32>; 2],
+    /// The shell in its colour slot of each [`ColorKind`].
+    color_shell: [Shell; 2],
     /// The hashes of the border planes its light last landed with, if its
     /// solve built them.
     border_hashes: Option<BorderHashes>,
     tag: u32,
 }
 
-/// Which of the two slots of a level-0 chunk: its slot, which holds light
-/// levels, or its colour slot, which holds light colours.
+/// Which of the slots of a level-0 chunk: its slot, which holds light
+/// levels, or a colour slot, which holds light colours or sky light colours.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum SlotKind {
     Light,
-    Color,
+    Color(ColorKind),
 }
 
 /// What a level-0 chunk keeps of the shell in one of its slots.
@@ -494,6 +566,7 @@ struct BorderHashes {
     precision: LightPrecision,
     levels: [u64; 6],
     colors: Option<[u64; 6]>,
+    sky_colors: Option<[u64; 6]>,
 }
 
 impl BorderHashes {
@@ -505,13 +578,17 @@ impl BorderHashes {
                 .colors
                 .as_ref()
                 .map(|colors| colors.each_ref().map(|plane| plane.hash)),
+            sky_colors: borders
+                .sky_colors
+                .as_ref()
+                .map(|colors| colors.each_ref().map(|plane| plane.hash)),
         }
     }
 
     /// Whether `now` holds on `face` what these hashes held: the same levels
-    /// at the same precision, and the same light colours when the world is
-    /// `colored`. Hashes built for a world coloured otherwise than `colored`
-    /// says never match.
+    /// at the same precision, the same light colours when the world is
+    /// `colored`, and the same sky light colours. Hashes built for a world
+    /// coloured otherwise than `colored` says never match.
     fn same_on(&self, now: &BorderHashes, face: Face, colored: bool) -> bool {
         let face = face as usize;
         let colors = match (self.colors, now.colors) {
@@ -519,7 +596,16 @@ impl BorderHashes {
             (None, None) => !colored,
             _ => false,
         };
-        self.precision == now.precision && self.levels[face] == now.levels[face] && colors
+        // No planes of sky light colours means white sky light.
+        let sky_colors = match (self.sky_colors, now.sky_colors) {
+            (Some(before), Some(now)) => before[face] == now[face],
+            (None, None) => true,
+            _ => false,
+        };
+        self.precision == now.precision
+            && self.levels[face] == now.levels[face]
+            && colors
+            && sky_colors
     }
 }
 
@@ -578,10 +664,11 @@ pub(crate) struct LightRoute<C> {
     color_texture: Option<Handle<Image>>,
     /// Whether the colour texture waits to be made.
     color_texture_wanted: bool,
-    /// The value the entry of each slot holds, or will hold once the render
-    /// world writes it. A slot missing here holds white.
+    /// The value each entry holds, or will hold once the render world writes
+    /// it, by the name [`ColorKind::entry`] gives it. An entry missing here
+    /// holds white.
     entries_held: HashMap<u32, u16>,
-    /// The entries to write, by slot, taken by the render world each frame.
+    /// The entries to write, by name, taken by the render world each frame.
     entry_uploads: HashMap<u32, u16>,
     /// The colour slots: see [`SlotPool::growing`].
     color_slots: SlotPool<ColorHolder>,
@@ -591,7 +678,8 @@ pub(crate) struct LightRoute<C> {
     /// The writes for each colour slot, taken by the render world each
     /// frame.
     color_uploads: HashMap<u32, Upload>,
-    /// Level-0 chunks with a slot that need a colour slot and have none.
+    /// Level-0 chunks with a slot that need a colour slot of either kind and
+    /// have none.
     color_starved: HashSet<RouteId>,
     /// The colour texture a larger one replaced, until the render world
     /// copies it into the new one.
@@ -607,6 +695,9 @@ pub(crate) struct LightRoute<C> {
     /// of the world. It is `None` in a world whose emissive materials all give
     /// white, where every chunk shows white.
     light_colors: Option<Box<[u16]>>,
+    /// Whether a light filter of the world has a colour, so that chunks read
+    /// sky light colours and its materials carry the `SKY_COLOR` shader def.
+    sky_colored: bool,
     /// The precision of the texture's format, and of the levels in tags.
     precision: LightPrecision,
     slots: SlotPool<Tagged>,
@@ -735,6 +826,7 @@ impl<C: VoxelWorldConfig> LightRoute<C> {
             max_side: None,
             copies_3d: true,
             light_colors: None,
+            sky_colored: false,
             precision: config.precision,
             slots: SlotPool::new(config.slot_capacity),
             chunks: HashMap::default(),
@@ -802,15 +894,38 @@ impl<C: VoxelWorldConfig> LightRoute<C> {
         // Colour shell planes hold the colours of emissive voxels, read from
         // the old list.
         for chunk in self.chunks.values_mut() {
-            chunk.color_shell.planes = Default::default();
+            chunk.color_shell[ColorKind::Voxel as usize].planes = Default::default();
         }
-        if !flipped {
-            return;
+        if flipped {
+            self.see_again();
         }
-        // What the faces of each chunk see was worked out with colours or
-        // without them. A chunk whose light lands again doesn't always work
-        // it out again, so it is worked out here.
-        let colored = self.is_colored();
+    }
+
+    /// Makes chunks read sky light colours from now on when `sky_colored`, as
+    /// a world with a light filter of some colour does. Without it, every
+    /// chunk shows white sky light, and the materials of the world drop the
+    /// `SKY_COLOR` shader def. Chunks already placed keep what they show
+    /// until their light lands again.
+    pub fn set_sky_colors(&mut self, sky_colored: bool) {
+        if self.sky_colored != sky_colored {
+            self.sky_colored = sky_colored;
+            self.see_again();
+        }
+    }
+
+    /// Returns whether a light filter of the world has a colour, so that its
+    /// materials carry the `SKY_COLOR` shader def.
+    pub fn is_sky_colored(&self) -> bool {
+        self.sky_colored
+    }
+
+    /// Works out again what the faces of each chunk see, after the world
+    /// started or stopped reading light colours or sky light colours. A
+    /// chunk whose light lands again doesn't always work it out again, so it
+    /// is worked out here. Its cost grows with the chunks the route knows
+    /// of.
+    fn see_again(&mut self) {
+        let (colored, sky_colored) = (self.is_colored(), self.sky_colored);
         let ids: Vec<RouteId> = self.chunks.keys().copied().collect();
         for id in ids {
             let chunk = &self.chunks[&id];
@@ -821,7 +936,14 @@ impl<C: VoxelWorldConfig> LightRoute<C> {
             let across = Face::ALL.map(|face| {
                 self.neighbour_light(key, face)
                     .map_or(FacesSee::default(), |neighbour| {
-                        across(&light.inputs, face, &neighbour, self.precision, colored)
+                        across(
+                            &light.inputs,
+                            face,
+                            &neighbour,
+                            self.precision,
+                            colored,
+                            sky_colored,
+                        )
                     })
             });
             let own_color = if colored {
@@ -829,9 +951,15 @@ impl<C: VoxelWorldConfig> LightRoute<C> {
             } else {
                 Seen::Nothing
             };
+            let own_sky_color = if sky_colored {
+                own_faces_see(&light).sky_color
+            } else {
+                Seen::Nothing
+            };
             let chunk = self.chunks.get_mut(&id).unwrap();
             chunk.across = across;
             chunk.own.color = own_color;
+            chunk.own.sky_color = own_sky_color;
         }
     }
 
@@ -876,21 +1004,28 @@ impl<C: VoxelWorldConfig> LightRoute<C> {
     /// The entry of a slot is queued here too when the value it holds
     /// changes, so the entry is written in the frame that extracts the tag.
     fn retag(&mut self, chunk: Tagged, shows: Shows) {
-        if let Shows::Slot(slot, color) = shows {
-            self.hold_entry(slot, color);
+        if let Shows::Slot(slot, color, sky_color) = shows {
+            self.hold_entry(ColorKind::Voxel.entry(slot), color);
+            self.hold_entry(ColorKind::Sky.entry(slot), sky_color);
         }
         let precision = self.precision;
         let levels = |sky, voxel, color| {
             tag_levels(sky, voxel, precision) | tag_cut(color) << COLOR_SHIFT
         };
-        let colored = |color| if color == WHITE { 0 } else { COLORED };
+        let colored = |color, sky_color| {
+            let color = if color == WHITE { 0 } else { COLORED };
+            let sky_color = if sky_color == WHITE { 0 } else { SKY_COLORED };
+            color | sky_color
+        };
         let (tag, shown, entity) = match chunk {
             Tagged::Chunk(id) => {
                 let Some(chunk) = self.chunks.get_mut(&id) else {
                     return;
                 };
                 let mut tag = match shows {
-                    Shows::Slot(slot, color) => HAS_SLOT | colored(color) | slot,
+                    Shows::Slot(slot, color, sky_color) => {
+                        HAS_SLOT | colored(color, sky_color) | slot
+                    }
                     Shows::Levels(sky, voxel, color) => levels(sky, voxel, color),
                 };
                 if !chunk.key.is_world() {
@@ -915,9 +1050,9 @@ impl<C: VoxelWorldConfig> LightRoute<C> {
                     return;
                 };
                 let tag = match shows {
-                    Shows::Slot(slot, color) => {
+                    Shows::Slot(slot, color, sky_color) => {
                         HAS_SLOT
-                            | colored(color)
+                            | colored(color, sky_color)
                             | (chunk.key.lod_level as u32) << LOD_SHIFT
                             | slot
                     }
@@ -939,25 +1074,26 @@ impl<C: VoxelWorldConfig> LightRoute<C> {
         }
     }
 
-    /// Queues the entry of `slot` to hold `color`, a packed light colour or
-    /// the name of a colour slot, if the entry holds another value.
+    /// Queues the entry named `entry` to hold `color`, if the entry holds
+    /// another value. The value is a packed light colour or sky light
+    /// colour, or the name of a colour slot.
     ///
     /// The first entry other than white makes the colour texture wait to be
     /// made. The new texture holds white in every other entry.
-    fn hold_entry(&mut self, slot: u32, color: u16) {
-        let held = self.entries_held.get(&slot).copied().unwrap_or(WHITE);
+    fn hold_entry(&mut self, entry: u32, color: u16) {
+        let held = self.entries_held.get(&entry).copied().unwrap_or(WHITE);
         if held == color {
             return;
         }
         if color == WHITE {
-            self.entries_held.remove(&slot);
+            self.entries_held.remove(&entry);
         } else {
-            self.entries_held.insert(slot, color);
+            self.entries_held.insert(entry, color);
             if self.color_texture.is_none() {
                 self.color_texture_wanted = true;
             }
         }
-        self.entry_uploads.insert(slot, color);
+        self.entry_uploads.insert(entry, color);
     }
 
     /// Adds the level-0 chunk `id` at `key`, showing the levels of a chunk
@@ -1044,10 +1180,10 @@ impl<C: VoxelWorldConfig> LightRoute<C> {
             }
             chunk.slot = None;
             chunk.shell = Shell::default();
-            chunk.color_slot = None;
-            chunk.color_shell = Shell::default();
+            chunk.color_slot = [None; 2];
+            chunk.color_shell = Default::default();
             chunk.bytes = None;
-            chunk.color_bytes = None;
+            chunk.color_bytes = Default::default();
             if starved && chunk.placed() {
                 self.starved.insert(id);
             }
@@ -1196,14 +1332,18 @@ impl<C: VoxelWorldConfig> LightRoute<C> {
     /// held.
     fn write_colors_again(&mut self) {
         self.entry_uploads.extend(self.entries_held.iter());
-        let held: Vec<(RouteId, u32)> = self
+        let held: Vec<(RouteId, u32, ColorKind)> = self
             .chunks
             .iter()
-            .filter_map(|(id, chunk)| Some((*id, chunk.color_slot?)))
+            .flat_map(|(id, chunk)| {
+                ColorKind::BOTH.into_iter().filter_map(|kind| {
+                    Some((*id, chunk.color_slot[kind as usize]?, kind))
+                })
+            })
             .collect();
-        for (id, slot) in held {
+        for (id, slot, kind) in held {
             if let Some((light, _)) = self.placed_light(id) {
-                self.write_full(id, slot, SlotKind::Color, &light);
+                self.write_full(id, slot, SlotKind::Color(kind), &light);
             }
         }
         for chunk in self.coarse.values() {
@@ -1223,6 +1363,14 @@ impl<C: VoxelWorldConfig> LightRoute<C> {
     #[cfg(test)]
     pub fn queued_entry(&self, slot: u32) -> Option<u16> {
         self.entry_uploads.get(&slot).copied()
+    }
+
+    /// Returns the value queued for the sky entry of `slot` and not yet taken
+    /// by the render world.
+    #[cfg(test)]
+    pub fn queued_sky_entry(&self, slot: u32) -> Option<u16> {
+        let entry = ColorKind::Sky.entry(slot);
+        self.entry_uploads.get(&entry).copied()
     }
 
     /// Whether the world has warned that its slots ran out.
@@ -1282,6 +1430,7 @@ impl<C: VoxelWorldConfig> LightRoute<C> {
         let SlotParts {
             bytes,
             own_colors,
+            sky_color_bytes,
             borders,
         } = slot;
         // A voxel edit gives a chunk new inputs without a chunk task.
@@ -1292,9 +1441,12 @@ impl<C: VoxelWorldConfig> LightRoute<C> {
                 .is_some_and(|old| Arc::ptr_eq(&old.inputs, &light.inputs))
         });
         self.add_chunk(id, key);
-        let colored = self.is_colored();
+        let (colored, sky_colored) = (self.is_colored(), self.sky_colored);
         let mut own = own;
         let mut color_bytes = None;
+        if !sky_colored {
+            own.sky_color = Seen::Nothing;
+        }
         if colored {
             // The solve worked the colours out, unless the world wasn't
             // coloured when the solve started.
@@ -1322,7 +1474,7 @@ impl<C: VoxelWorldConfig> LightRoute<C> {
         chunk.light = Some(light.clone());
         chunk.own = own;
         chunk.bytes = bytes;
-        chunk.color_bytes = color_bytes;
+        chunk.color_bytes = [color_bytes, sky_color_bytes.filter(|_| sky_colored)];
         chunk.border_hashes = hashes;
         #[cfg(not(feature = "sub_grids"))]
         self.at.insert(key, id);
@@ -1336,7 +1488,14 @@ impl<C: VoxelWorldConfig> LightRoute<C> {
             let across = Face::ALL.map(|face| {
                 self.neighbour_light(key, face)
                     .map_or(FacesSee::default(), |neighbour| {
-                        across(&light.inputs, face, &neighbour, self.precision, colored)
+                        across(
+                            &light.inputs,
+                            face,
+                            &neighbour,
+                            self.precision,
+                            colored,
+                            sky_colored,
+                        )
                     })
             });
             self.chunks.get_mut(&id).unwrap().across = across;
@@ -1403,13 +1562,16 @@ impl<C: VoxelWorldConfig> LightRoute<C> {
         let chunk = self.chunks.get_mut(&id).unwrap();
         let slot = chunk.slot.take();
         chunk.bytes = None;
-        chunk.color_bytes = None;
+        chunk.color_bytes = Default::default();
         chunk.shell = Shell::default();
         if let Some(slot) = slot {
             self.free_slot(slot);
         }
-        self.free_color_slot(id);
+        for kind in ColorKind::BOTH {
+            self.free_color_slot(id, kind);
+        }
         self.starved.remove(&id);
+        self.color_starved.remove(&id);
         let shows = self.most_common_shows(id);
         self.retag(Tagged::Chunk(id), shows);
         #[cfg(feature = "sub_grids")]
@@ -1459,7 +1621,7 @@ impl<C: VoxelWorldConfig> LightRoute<C> {
         light: &Arc<ChunkLight>,
         unchanged: [bool; 6],
     ) {
-        let colored = self.is_colored();
+        let (colored, sky_colored) = (self.is_colored(), self.sky_colored);
         for face in Face::ALL {
             let Some(&neighbour) = self.at.get(&(key + face.offset())) else {
                 continue;
@@ -1482,6 +1644,7 @@ impl<C: VoxelWorldConfig> LightRoute<C> {
                 light,
                 self.precision,
                 colored,
+                sky_colored,
             );
             self.settle(neighbour, Some(back));
         }
@@ -1555,7 +1718,7 @@ impl<C: VoxelWorldConfig> LightRoute<C> {
         if let Some(slot) = chunk.slot {
             self.free_slot(slot);
         }
-        if let Some(slot) = chunk.color_slot {
+        for slot in chunk.color_slot.into_iter().flatten() {
             self.color_slots.give_back(slot);
         }
         if let Some(light) = &chunk.light {
@@ -1566,17 +1729,29 @@ impl<C: VoxelWorldConfig> LightRoute<C> {
     }
 
     /// Gives each face neighbour of the chunk or light entry at `key` the
-    /// colour shell plane that `light` puts across their shared face, in a
-    /// coloured world. Only a neighbour that holds a slot, and hasn't built
-    /// the plane already, takes it.
+    /// colour shell planes that `light` puts across their shared face: its
+    /// light colours in a coloured world, and its sky light colours in a
+    /// world with a light filter of some colour. Only a neighbour that holds
+    /// a slot, and hasn't built the plane already, takes it.
     ///
     /// `light` is going, and its last planes stay in the shells beside it. A
     /// neighbour that takes a colour slot later can't build the plane then,
     /// so it keeps the plane now.
     fn keep_color_planes(&mut self, key: GridKey, light: &Arc<ChunkLight>) {
-        if !self.is_colored() {
-            return;
+        let kinds = [
+            (ColorKind::Voxel, self.is_colored()),
+            (ColorKind::Sky, self.sky_colored),
+        ];
+        for (kind, read) in kinds {
+            if read {
+                self.keep_planes_of(kind, key, light);
+            }
         }
+    }
+
+    /// Does what [`keep_color_planes`](Self::keep_color_planes) does for the
+    /// colour shell planes of `kind`.
+    fn keep_planes_of(&mut self, kind: ColorKind, key: GridKey, light: &Arc<ChunkLight>) {
         for face in Face::ALL {
             let Some(id) = self.at.get(&(key + face.offset())).copied() else {
                 continue;
@@ -1584,16 +1759,17 @@ impl<C: VoxelWorldConfig> LightRoute<C> {
             let back = face.opposite() as usize;
             let kept = self.chunks.get(&id).is_none_or(|chunk| {
                 chunk.slot.is_none()
-                    || chunk.color_shell.planes[back]
+                    || chunk.color_shell[kind as usize].planes[back]
                         .as_ref()
                         .is_some_and(|built| built.is_from(light))
             });
             if kept {
                 continue;
             }
-            let plane = self.border_plane_of(SlotKind::Color, light, face);
+            let plane = self.border_plane_of(SlotKind::Color(kind), light, face);
             if let Some(chunk) = self.chunks.get_mut(&id) {
-                chunk.color_shell.planes[back] = Some(BuiltPlane::new(light, plane));
+                chunk.color_shell[kind as usize].planes[back] =
+                    Some(BuiltPlane::new(light, plane));
             }
         }
     }
@@ -1646,7 +1822,15 @@ impl<C: VoxelWorldConfig> LightRoute<C> {
     pub fn shell_copy_bytes(&self) -> usize {
         self.chunks
             .values()
-            .flat_map(|chunk| chunk.shell.planes.iter().chain(&chunk.color_shell.planes))
+            .flat_map(|chunk| {
+                let [voxel, sky] = &chunk.color_shell;
+                chunk
+                    .shell
+                    .planes
+                    .iter()
+                    .chain(&voxel.planes)
+                    .chain(&sky.planes)
+            })
             .flatten()
             .map(|built| built.plane.plane.len())
             .sum()
@@ -1703,7 +1887,8 @@ impl<C: VoxelWorldConfig> LightRoute<C> {
                     .expect("a chunk taking a slot has bytes");
                 self.uploads.insert(slot, Upload::Full(bytes));
                 self.counters.full_writes += 1;
-                Shows::Slot(slot, self.settle_coarse_color(entity))
+                // A coarse chunk shows white sky light.
+                Shows::Slot(slot, self.settle_coarse_color(entity), WHITE)
             }
             None => {
                 chunk.bytes = None;
@@ -1733,7 +1918,7 @@ impl<C: VoxelWorldConfig> LightRoute<C> {
             Some(slot) => Some(slot),
             None => {
                 let near = self.distance_to(chunk.key.centre());
-                self.take_color_slot(Tagged::Coarse(entity), near)
+                self.take_color_slot(Tagged::Coarse(entity), ColorKind::Voxel, near)
             }
         };
         let chunk = self.coarse.get_mut(&entity).unwrap();
@@ -1843,14 +2028,11 @@ impl<C: VoxelWorldConfig> LightRoute<C> {
             match (slot, face) {
                 (Some(slot), Some(face)) => {
                     self.write_plane(id, slot, SlotKind::Light, face);
-                    Shows::Slot(
-                        slot,
-                        self.settle_color_slot(id, &light, &sees, Some(face)),
-                    )
+                    self.slot_shows(id, slot, &light, &sees, Some(face))
                 }
                 (Some(slot), None) => {
                     self.write_full(id, slot, SlotKind::Light, &light);
-                    Shows::Slot(slot, self.settle_color_slot(id, &light, &sees, None))
+                    self.slot_shows(id, slot, &light, &sees, None)
                 }
                 (None, _) => {
                     match self.take_slot(Tagged::Chunk(id), self.distance(key)) {
@@ -1860,10 +2042,7 @@ impl<C: VoxelWorldConfig> LightRoute<C> {
                                 self.counters.late_allocations += 1;
                             }
                             self.write_full(id, slot, SlotKind::Light, &light);
-                            Shows::Slot(
-                                slot,
-                                self.settle_color_slot(id, &light, &sees, None),
-                            )
+                            self.slot_shows(id, slot, &light, &sees, None)
                         }
                         None => {
                             self.starved.insert(id);
@@ -1883,71 +2062,104 @@ impl<C: VoxelWorldConfig> LightRoute<C> {
         let chunk = self.chunks.get_mut(&id).unwrap();
         // Settling used the colour slot bytes of the light, if it needed
         // them, so they go now.
-        chunk.color_bytes = None;
+        chunk.color_bytes = Default::default();
         if chunk.slot.is_none() {
             chunk.bytes = None;
             chunk.shell = Shell::default();
-            if self.free_color_slot(id) {
-                self.counters.color_given_back += 1;
+            for kind in ColorKind::BOTH {
+                if self.free_color_slot(id, kind) {
+                    self.counters.color_given_back += 1;
+                }
             }
         }
         self.retag(Tagged::Chunk(id), shows);
     }
 
-    /// Brings the colour slot of the level-0 chunk `id`, which holds a slot
-    /// and is lit by `light`, in line with `sees`, what its faces see.
-    /// Returns the value the entry of its slot holds. With `face`, only the
-    /// colour shell plane in front of that face changed.
+    /// Returns what the level-0 chunk `id` shows in `slot`, after bringing
+    /// its colour slots in line with `sees`, as
+    /// [`settle_color_slot`](Self::settle_color_slot) does for each kind.
+    fn slot_shows(
+        &mut self,
+        id: RouteId,
+        slot: u32,
+        light: &ChunkLight,
+        sees: &FacesSee,
+        face: Option<Face>,
+    ) -> Shows {
+        let color = self.settle_color_slot(id, ColorKind::Voxel, light, sees, face);
+        let sky_color = self.settle_color_slot(id, ColorKind::Sky, light, sees, face);
+        Shows::Slot(slot, color, sky_color)
+    }
+
+    /// Brings the colour slot of `kind` of the level-0 chunk `id`, which
+    /// holds a slot and is lit by `light`, in line with `sees`, what its
+    /// faces see. Returns the value the entry of `kind` of its slot holds.
+    /// With `face`, only the colour shell plane in front of that face
+    /// changed.
     ///
-    /// A chunk whose faces see more than one light colour takes a colour
-    /// slot, and its entry names the colour slot. A chunk without a colour
-    /// slot has the light colour [`shown_color`](Self::shown_color) gives in
-    /// its entry. A chunk that needs a colour slot and finds none waits for
-    /// one to come free.
+    /// A chunk whose faces see more than one colour of `kind` takes a colour
+    /// slot of that kind, and its entry names the colour slot. A chunk
+    /// without one has the colour [`shown_color`](Self::shown_color) or
+    /// [`shown_sky_color`](Self::shown_sky_color) gives in its entry. A chunk
+    /// that needs a colour slot and finds none waits for one to come free.
     fn settle_color_slot(
         &mut self,
         id: RouteId,
+        kind: ColorKind,
         light: &ChunkLight,
         sees: &FacesSee,
         face: Option<Face>,
     ) -> u16 {
-        if !sees.needs_color_slot() {
-            if self.free_color_slot(id) {
+        let (needs, shown) = match kind {
+            ColorKind::Voxel => (
+                sees.needs_color_slot(),
+                self.shown_color(id, light, sees, None),
+            ),
+            ColorKind::Sky => (
+                sees.needs_sky_color_slot(),
+                self.shown_sky_color(id, light, sees),
+            ),
+        };
+        if !needs {
+            if self.free_color_slot(id, kind) {
                 self.counters.color_given_back += 1;
             }
-            return self.shown_color(id, light, sees, None);
+            return shown;
         }
         let chunk = &self.chunks[&id];
-        let (slot, whole) = match chunk.color_slot {
+        let (slot, whole) = match chunk.color_slot[kind as usize] {
             Some(slot) => (slot, face.is_none()),
             None => {
-                match self.take_color_slot(Tagged::Chunk(id), self.distance(chunk.key)) {
+                let near = self.distance(chunk.key);
+                match self.take_color_slot(Tagged::Chunk(id), kind, near) {
                     Some(slot) => {
-                        self.chunks.get_mut(&id).unwrap().color_slot = Some(slot);
+                        self.chunks.get_mut(&id).unwrap().color_slot[kind as usize] =
+                            Some(slot);
                         (slot, true)
                     }
                     None => {
                         self.color_starved.insert(id);
-                        return self.shown_color(id, light, sees, None);
+                        return shown;
                     }
                 }
             }
         };
         match face {
-            Some(face) if !whole => self.write_plane(id, slot, SlotKind::Color, face),
-            _ => self.write_full(id, slot, SlotKind::Color, light),
+            Some(face) if !whole => {
+                self.write_plane(id, slot, SlotKind::Color(kind), face)
+            }
+            _ => self.write_full(id, slot, SlotKind::Color(kind), light),
         }
         color_slot_entry(slot)
     }
 
-    /// Gives back the colour slot of the level-0 chunk `id`, if it holds
-    /// one, and stops it waiting for one. Returns whether it held one.
+    /// Gives back the colour slot of `kind` of the level-0 chunk `id`, if it
+    /// holds one. Returns whether it held one.
     ///
     /// A chunk that still holds a slot keeps the colour shell planes of
     /// neighbours that are gone, as its slot keeps their shell planes, for a
     /// colour slot it takes later.
-    fn free_color_slot(&mut self, id: RouteId) -> bool {
-        self.color_starved.remove(&id);
+    fn free_color_slot(&mut self, id: RouteId, kind: ColorKind) -> bool {
         let Some(chunk) = self.chunks.get(&id) else {
             return false;
         };
@@ -1957,11 +2169,12 @@ impl<C: VoxelWorldConfig> LightRoute<C> {
             None => [false; 6],
         };
         let chunk = self.chunks.get_mut(&id).unwrap();
-        chunk.color_shell.hashes = [None; 6];
+        let shell = &mut chunk.color_shell[kind as usize];
+        shell.hashes = [None; 6];
         for face in Face::ALL.into_iter().filter(|face| !gone[*face as usize]) {
-            chunk.color_shell.planes[face as usize] = None;
+            shell.planes[face as usize] = None;
         }
-        let Some(slot) = chunk.color_slot.take() else {
+        let Some(slot) = chunk.color_slot[kind as usize].take() else {
             return false;
         };
         self.color_slots.give_back(slot);
@@ -1985,7 +2198,7 @@ impl<C: VoxelWorldConfig> LightRoute<C> {
             sky,
             voxel,
             lamp: chunk.own.lamp,
-            color: Seen::Nothing,
+            ..FacesSee::default()
         };
         for face in Face::ALL {
             if sees.needs_slot() {
@@ -1997,15 +2210,34 @@ impl<C: VoxelWorldConfig> LightRoute<C> {
                 sees = sees.join(FacesSee {
                     sky,
                     voxel,
-                    lamp: false,
-                    color: Seen::Nothing,
+                    ..FacesSee::default()
                 });
             }
         }
         if self.is_colored() {
             sees.color = self.kept_colors_seen(chunk.key, &light);
         }
+        if self.sky_colored {
+            sees.sky_color = self.kept_sky_colors_seen(chunk.key, &light);
+        }
         Some((light, sees))
+    }
+
+    /// Returns the packed sky light colours that a kept chunk at `key`, lit
+    /// by `light`, reads: those of all its open voxels, and of every open
+    /// voxel its shell copies.
+    fn kept_sky_colors_seen(&self, key: GridKey, light: &ChunkLight) -> Seen<u16> {
+        let mut seen = open_sky_colors_seen(light);
+        for face in Face::ALL {
+            if seen == Seen::Mixed {
+                break;
+            }
+            if let Some(neighbour) = self.neighbour_light(key, face) {
+                let border = border_voxels(&neighbour.inputs, face.opposite());
+                seen = seen.join(sky_colors_seen(&neighbour, &border, None));
+            }
+        }
+        seen
     }
 
     /// Returns the packed light colours that a kept chunk at `key`, lit by
@@ -2130,6 +2362,51 @@ impl<C: VoxelWorldConfig> LightRoute<C> {
             .map_or(WHITE, |(color, _)| color)
     }
 
+    /// Returns the packed sky light colour that the level-0 chunk `id`, lit
+    /// by `light`, shows in its sky entry with no colour slot of sky light
+    /// colour, when its faces see `sees`:
+    ///
+    /// 1. White where the faces see no sky light colour.
+    /// 2. The one sky light colour the faces see, where they see one.
+    /// 3. Otherwise the most common sky light colour among the voxels with
+    ///    sky light that they read.
+    ///
+    /// The last costs as [`most_common_color`](Self::most_common_color)
+    /// does.
+    fn shown_sky_color(&self, id: RouteId, light: &ChunkLight, sees: &FacesSee) -> u16 {
+        match sees.sky_color {
+            Seen::Nothing => WHITE,
+            Seen::One(color) => color,
+            Seen::Mixed => {
+                let chunk = &self.chunks[&id];
+                let mut counts = Vec::new();
+                let own = if chunk.kept {
+                    open_voxels(light.inputs.opaque())
+                } else {
+                    in_front_of_faces(&light.inputs)
+                };
+                if let Some(own) = own {
+                    count_sky_colors(light, &own, &mut counts);
+                }
+                for face in Face::ALL {
+                    let Some(neighbour) = self.neighbour_light(chunk.key, face) else {
+                        continue;
+                    };
+                    let voxels = if chunk.kept {
+                        border_voxels(&neighbour.inputs, face.opposite())
+                    } else {
+                        across_voxels(&light.inputs, face, &neighbour.inputs)
+                    };
+                    count_sky_colors(&neighbour, &voxels, &mut counts);
+                }
+                counts
+                    .into_iter()
+                    .max_by_key(|(color, count)| (*count, std::cmp::Reverse(*color)))
+                    .map_or(WHITE, |(color, _)| color)
+            }
+        }
+    }
+
     /// Returns the light that a kept chunk at `key`, lit by `light`, shows. A
     /// chunk of air with no solid in its padding shows, at each voxel, the
     /// larger of its own sky light and the sky light of the sky fill field
@@ -2217,13 +2494,16 @@ impl<C: VoxelWorldConfig> LightRoute<C> {
         let chunk = self.chunks.get_mut(&id).unwrap();
         let (key, own) = match kind {
             SlotKind::Light => (chunk.key, chunk.bytes.take()),
-            SlotKind::Color => (chunk.key, chunk.color_bytes.take()),
+            SlotKind::Color(color) => {
+                (chunk.key, chunk.color_bytes[color as usize].take())
+            }
         };
         let mut bytes = own.unwrap_or_else(|| match kind {
             SlotKind::Light => slot_bytes(light),
-            SlotKind::Color => {
+            SlotKind::Color(ColorKind::Voxel) => {
                 color_slot_bytes(light, |material| self.lamp_color(material))
             }
+            SlotKind::Color(ColorKind::Sky) => sky_color_slot_bytes(light),
         });
         let wide = self.texel_width(kind);
         let mut hashes = [None; 6];
@@ -2250,7 +2530,7 @@ impl<C: VoxelWorldConfig> LightRoute<C> {
                 self.uploads.insert(slot, Upload::Full(bytes));
                 self.counters.full_writes += 1;
             }
-            SlotKind::Color => {
+            SlotKind::Color(_) => {
                 self.color_uploads.insert(slot, Upload::Full(bytes));
                 self.counters.color_full_writes += 1;
             }
@@ -2286,7 +2566,7 @@ impl<C: VoxelWorldConfig> LightRoute<C> {
                 self.counters.plane_writes += 1;
                 &mut self.uploads
             }
-            SlotKind::Color => {
+            SlotKind::Color(_) => {
                 self.counters.color_plane_writes += 1;
                 &mut self.color_uploads
             }
@@ -2306,24 +2586,37 @@ impl<C: VoxelWorldConfig> LightRoute<C> {
         let given = self
             .following_borders(neighbour)
             .and_then(|borders| match kind {
-                SlotKind::Light => Some(&borders.levels[face as usize]),
-                SlotKind::Color => {
-                    borders.colors.as_ref().map(|colors| &colors[face as usize])
-                }
+                SlotKind::Light => Some(borders.levels[face as usize].clone()),
+                SlotKind::Color(ColorKind::Voxel) => borders
+                    .colors
+                    .as_ref()
+                    .map(|colors| colors[face as usize].clone()),
+                // A solve builds no planes of white sky light colours.
+                SlotKind::Color(ColorKind::Sky) => Some(match &borders.sky_colors {
+                    Some(colors) => colors[face as usize].clone(),
+                    None => white_colors(),
+                }),
             });
         if let Some(plane) = given {
-            return plane.clone();
+            return plane;
         }
         match kind {
             SlotKind::Light => {
                 self.counters.planes_built += 1;
                 BorderPlane::new(border_plane(neighbour, face, self.precision))
             }
-            SlotKind::Color => {
+            SlotKind::Color(ColorKind::Voxel) => {
                 self.counters.color_planes_built += 1;
                 BorderPlane::new(border_colors(neighbour, face, |material| {
                     self.lamp_color(material)
                 }))
+            }
+            SlotKind::Color(ColorKind::Sky) => {
+                if neighbour.sky_color == ChunkColor::White {
+                    return white_colors();
+                }
+                self.counters.color_planes_built += 1;
+                BorderPlane::new(border_sky_colors(neighbour, face))
             }
         }
     }
@@ -2332,7 +2625,7 @@ impl<C: VoxelWorldConfig> LightRoute<C> {
     fn texel_width(&self, kind: SlotKind) -> usize {
         match kind {
             SlotKind::Light => texel_bytes(self.precision),
-            SlotKind::Color => COLOR_TEXEL_BYTES,
+            SlotKind::Color(_) => COLOR_TEXEL_BYTES,
         }
     }
 
@@ -2348,18 +2641,23 @@ impl<C: VoxelWorldConfig> LightRoute<C> {
             .map(|(_, borders)| borders)
     }
 
-    /// Returns a colour slot for `chunk`, `near` from the cameras, or `None`.
-    /// It tries, in turn:
+    /// Returns a colour slot of `kind` for `chunk`, `near` from the cameras,
+    /// or `None`. It tries, in turn:
     ///
     /// 1. A free colour slot.
     /// 2. A colour slot that growing the colour texture makes.
     /// 3. The colour slot of the holder farthest from the cameras, if that
     ///    holder is farther than this chunk.
-    fn take_color_slot(&mut self, chunk: Tagged, near: f32) -> Option<u32> {
+    fn take_color_slot(
+        &mut self,
+        chunk: Tagged,
+        kind: ColorKind,
+        near: f32,
+    ) -> Option<u32> {
         if !self.color_slots.has_free() {
             if let Some(slots) = self.color_growth() {
                 self.color_texture_slots = slots;
-                let ceiling = self.slots.capacity().min(MAX_COLOR_SLOTS);
+                let ceiling = self.color_ceiling();
                 self.color_slots.grow(slots.min(ceiling));
                 self.color_texture_wanted = true;
             }
@@ -2367,7 +2665,7 @@ impl<C: VoxelWorldConfig> LightRoute<C> {
         // The pool asks the route about holders while it hands out a slot,
         // so the pool is moved out of the route meanwhile.
         let mut slots = std::mem::replace(&mut self.color_slots, SlotPool::growing());
-        let slot = slots.take(ColorHolder(chunk), near, self);
+        let slot = slots.take(ColorHolder(chunk, kind), near, self);
         self.color_slots = slots;
         let slot = slot?;
         self.counters.color_allocations += 1;
@@ -2378,14 +2676,21 @@ impl<C: VoxelWorldConfig> LightRoute<C> {
         Some(slot)
     }
 
+    /// Returns the most colour slots the colour texture holds: two for each
+    /// slot, one of each [`ColorKind`], and at most [`MAX_COLOR_SLOTS`], the
+    /// most an entry can name.
+    fn color_ceiling(&self) -> u32 {
+        (2 * self.slots.capacity()).min(MAX_COLOR_SLOTS)
+    }
+
     /// Returns how many colour slots the colour texture would hold if it grew
     /// now: twice as many, or 1 at first. Returns `None` when it can't grow.
-    /// That is when the colour slots already number one for each slot, or
-    /// [`MAX_COLOR_SLOTS`], or when a 3D texture on the device can't hold that
-    /// many.
+    /// That is when the colour slots already number
+    /// [`color_ceiling`](Self::color_ceiling), or when a 3D texture on the
+    /// device can't hold that many.
     fn color_growth(&self) -> Option<u32> {
         let entries = self.slots.shape()?;
-        let ceiling = self.slots.capacity().min(MAX_COLOR_SLOTS);
+        let ceiling = self.color_ceiling();
         if self.color_slots.capacity() >= ceiling {
             return None;
         }
@@ -2810,9 +3115,12 @@ impl<C: VoxelWorldConfig> Holders<Tagged> for LightRoute<C> {
                 let chunk = self.chunks.get_mut(&id).unwrap();
                 chunk.slot = None;
                 chunk.shell = Shell::default();
-                if self.free_color_slot(id) {
-                    self.counters.color_given_back += 1;
+                for kind in ColorKind::BOTH {
+                    if self.free_color_slot(id, kind) {
+                        self.counters.color_given_back += 1;
+                    }
                 }
+                self.color_starved.remove(&id);
                 self.retag(holder, shows);
                 self.starved.insert(id);
             }
@@ -2825,20 +3133,20 @@ impl<C: VoxelWorldConfig> Holders<ColorHolder> for LightRoute<C> {
     const SLOTS: &'static str = "colour slots";
     const WITHOUT_SLOT: &'static str = "show their most common light colour";
 
-    fn distance(&self, ColorHolder(holder): ColorHolder) -> f32 {
+    fn distance(&self, ColorHolder(holder, _): ColorHolder) -> f32 {
         Holders::<Tagged>::distance(self, holder)
     }
 
-    /// The chunk keeps its slot.
+    /// The chunk keeps its slot, and any colour slot of the other kind.
     ///
-    /// The entry of a level-0 chunk shows the most common light colour among
-    /// the voxels its faces read, and the chunk waits for a colour slot to
-    /// come free.
+    /// The entry of a level-0 chunk shows the most common colour of the kind
+    /// it gave up among the voxels its faces read, and the chunk waits for a
+    /// colour slot to come free.
     ///
     /// A coarse chunk drops its copy of the bytes of its colour slot, and its
     /// entry shows [`CoarseColor::entry`]. It takes no colour slot again until
     /// its chunk task runs again.
-    fn gave_way(&mut self, ColorHolder(holder): ColorHolder) {
+    fn gave_way(&mut self, ColorHolder(holder, kind): ColorHolder) {
         self.counters.color_evictions += 1;
         let id = match holder {
             Tagged::Chunk(id) => id,
@@ -2848,23 +3156,30 @@ impl<C: VoxelWorldConfig> Holders<ColorHolder> for LightRoute<C> {
                 chunk.color.bytes = None;
                 if let Some(slot) = chunk.slot {
                     let entry = chunk.color.entry;
-                    self.retag(holder, Shows::Slot(slot, entry));
+                    self.retag(holder, Shows::Slot(slot, entry, WHITE));
                 }
                 return;
             }
         };
         let chunk = self.chunks.get_mut(&id).unwrap();
-        chunk.color_slot = None;
-        chunk.color_shell = Shell::default();
+        chunk.color_slot[kind as usize] = None;
+        chunk.color_shell[kind as usize] = Shell::default();
         let Some(slot) = chunk.slot else {
             return;
         };
         self.color_starved.insert(id);
-        let entry = match self.placed_light(id) {
-            Some((light, sees)) => self.shown_color(id, &light, &sees, None),
-            None => WHITE,
+        let [color, sky_color] = match self.placed_light(id) {
+            Some((light, sees)) => ColorKind::BOTH.map(|shown| {
+                let held = self.chunks[&id].color_slot[shown as usize];
+                match (held, shown) {
+                    (Some(held), _) => color_slot_entry(held),
+                    (None, ColorKind::Voxel) => self.shown_color(id, &light, &sees, None),
+                    (None, ColorKind::Sky) => self.shown_sky_color(id, &light, &sees),
+                }
+            }),
+            None => [WHITE; 2],
         };
-        self.retag(Tagged::Chunk(id), Shows::Slot(slot, entry));
+        self.retag(Tagged::Chunk(id), Shows::Slot(slot, color, sky_color));
     }
 }
 
@@ -2879,12 +3194,12 @@ impl RouteChunk {
             light: None,
             own: FacesSee::default(),
             bytes: None,
-            color_bytes: None,
+            color_bytes: Default::default(),
             across: [FacesSee::default(); 6],
             slot: None,
             shell: Shell::default(),
-            color_slot: None,
-            color_shell: Shell::default(),
+            color_slot: [None; 2],
+            color_shell: Default::default(),
             border_hashes: None,
             tag: 0,
         }
@@ -2894,14 +3209,14 @@ impl RouteChunk {
     fn shell(&self, kind: SlotKind) -> &Shell {
         match kind {
             SlotKind::Light => &self.shell,
-            SlotKind::Color => &self.color_shell,
+            SlotKind::Color(kind) => &self.color_shell[kind as usize],
         }
     }
 
     fn shell_mut(&mut self, kind: SlotKind) -> &mut Shell {
         match kind {
             SlotKind::Light => &mut self.shell,
-            SlotKind::Color => &mut self.color_shell,
+            SlotKind::Color(kind) => &mut self.color_shell[kind as usize],
         }
     }
 
@@ -3016,25 +3331,39 @@ pub(crate) fn color_slot_place(index: u32) -> UVec3 {
 
 /// Returns the texel at which the colour slot `index` starts, in a colour
 /// texture beside a light texture of `entries` slots along each axis. The
-/// colour slots start past the entries along z, each at its
+/// colour slots start past both blocks of entries along z, each at its
 /// [`color_slot_place`].
 pub(crate) fn color_slot_origin(entries: UVec3, index: u32) -> UVec3 {
-    color_slot_place(index) * SLOT_SIDE + UVec3::new(0, 0, entries.z)
+    color_slot_place(index) * SLOT_SIDE + UVec3::new(0, 0, 2 * entries.z)
 }
 
-/// Returns the size in texels of a colour texture that holds the entries of
-/// `entries` slots along each axis, and `slots` colour slots. `slots` is 0 or
-/// a power of two.
+/// Returns the texel of the entry named `entry` in a colour texture beside a
+/// light texture of `entries` slots along each axis: the place of its slot
+/// among the slots, in the block of sky entries past the first block along z
+/// for a sky entry.
+fn entry_texel(entries: UVec3, entry: u32) -> UVec3 {
+    let slot = entry & !SKY_ENTRY;
+    let place = UVec3::new(
+        slot % entries.x,
+        slot / entries.x % entries.y,
+        slot / (entries.x * entries.y),
+    );
+    match entry & SKY_ENTRY {
+        0 => place,
+        _ => place + UVec3::new(0, 0, entries.z),
+    }
+}
+
+/// Returns the size in texels of a colour texture that holds both blocks of
+/// entries of `entries` slots along each axis, and `slots` colour slots.
+/// `slots` is 0 or a power of two.
 pub(crate) fn color_texture_size(entries: UVec3, slots: u32) -> UVec3 {
+    let both = UVec3::new(entries.x, entries.y, 2 * entries.z);
     if slots == 0 {
-        return entries;
+        return both;
     }
     let held = (color_slot_place(slots - 1) + UVec3::ONE) * SLOT_SIDE;
-    UVec3::new(
-        entries.x.max(held.x),
-        entries.y.max(held.y),
-        entries.z + held.z,
-    )
+    UVec3::new(both.x.max(held.x), both.y.max(held.y), both.z + held.z)
 }
 
 /// Sets the tag of a chunk of world `C` as its mesh is shown, and queues its
@@ -3102,7 +3431,8 @@ struct RenderUploads<C> {
     pending: Vec<(u32, Upload)>,
     color_texture: Option<AssetId<Image>>,
     entries_per_axis: UVec3,
-    /// Each slot whose entry to write, with the value the entry holds.
+    /// Each entry to write, by the name [`ColorKind::entry`] gives it, with
+    /// the value the entry holds.
     entries: Vec<(u32, u16)>,
     /// Each colour slot and what to write into it, oldest first.
     color_pending: Vec<(u32, Upload)>,
@@ -3321,12 +3651,8 @@ fn write_colors<C>(
         queue.submit([encoder.finish()]);
     }
     let axes = uploads.entries_per_axis;
-    for (slot, color) in uploads.entries.drain(..) {
-        let origin = UVec3::new(
-            slot % axes.x,
-            slot / axes.x % axes.y,
-            slot / (axes.x * axes.y),
-        );
+    for (entry, color) in uploads.entries.drain(..) {
+        let origin = entry_texel(axes, entry);
         write_region(
             queue,
             &image.texture,
@@ -4116,17 +4442,17 @@ mod tests {
         );
         route.show(beside, keys[1], false);
         assert!(route.chunks[&RouteId::Entity(origin)].slot.is_some());
-        assert!(route.chunks[&RouteId::Entity(origin)].color_slot.is_none());
+        assert!(route.chunks[&RouteId::Entity(origin)].color_slot[0].is_none());
 
         route.forget(beside);
         // New light gives the origin a colour slot, which is written whole.
         let (light, own) = light_seeing_two_colors();
         route.light_landed(keys[0], origin, light, own, SlotParts::default(), true);
         let chunk = &route.chunks[&RouteId::Entity(origin)];
-        assert!(chunk.color_slot.is_some());
+        assert!(chunk.color_slot[0].is_some());
         let last = BorderPlane::new(border_colors(&gone, Face::NegX, |_| WHITE));
         let face = Face::PosX as usize;
-        assert_eq!(chunk.color_shell.hashes[face], Some(last.hash));
+        assert_eq!(chunk.color_shell[0].hashes[face], Some(last.hash));
         assert!(chunk.shell.hashes[face].is_some());
     }
 
@@ -4217,12 +4543,193 @@ mod tests {
         (entry.unwrap_or(WHITE), tag)
     }
 
+    /// Returns the light of a chunk with one solid voxel, at its middle,
+    /// under full sky light that is red where x is below 16 and green
+    /// elsewhere, so the faces of the chunk see two sky light colours. Of the
+    /// open voxels touching the solid, 9 are red and 17 are green.
+    fn light_seeing_two_sky_colors() -> (Arc<ChunkLight>, FacesSee) {
+        let (two, _) = light_seeing_two_colors();
+        let light = ChunkLight {
+            inputs: two.inputs.clone(),
+            sky: ChunkLevels::Uniform(two.precision.top()),
+            voxel: ChunkLevels::Uniform(0),
+            color: ChunkColor::White,
+            sky_color: two.color.clone(),
+            borders: Default::default(),
+            precision: two.precision,
+        };
+        let own = own_faces_see(&light);
+        assert!(own.needs_sky_color_slot());
+        (Arc::new(light), own)
+    }
+
+    /// Returns the light of a chunk with one solid voxel, at its middle,
+    /// under full sky light that is red throughout.
+    fn light_seeing_red_sky() -> (Arc<ChunkLight>, FacesSee) {
+        let (two, _) = light_seeing_two_sky_colors();
+        let light = ChunkLight {
+            inputs: two.inputs.clone(),
+            sky: two.sky.clone(),
+            voxel: two.voxel.clone(),
+            color: ChunkColor::White,
+            sky_color: ChunkColor::One(pack(LinearRgba::RED)),
+            borders: Default::default(),
+            precision: two.precision,
+        };
+        let own = own_faces_see(&light);
+        (Arc::new(light), own)
+    }
+
+    /// Returns the sky entry the slot of the chunk `entity` holds, and the
+    /// tag of the chunk.
+    fn sky_entry_of(route: &LightRoute<DefaultWorld>, entity: Entity) -> (u16, u32) {
+        let tag = route.chunks[&RouteId::Entity(entity)].tag;
+        assert_ne!(tag & HAS_SLOT, 0, "tag {tag:#x}");
+        let entry = ColorKind::Sky.entry(tag & 0xFF_FFFF);
+        let held = route.entries_held.get(&entry).copied();
+        (held.unwrap_or(WHITE), tag)
+    }
+
+    /// Returns a route in a world with a light filter of some colour, with
+    /// its camera at the origin and the most 3D texture side `max_side`, and
+    /// the entities of its `count` chunks, each lit by `light`. The chunks
+    /// lie at x = 0, 2, 4 and so on, and are shown farthest first.
+    fn route_with_sky_colored_chunks(
+        max_side: Option<u32>,
+        count: u32,
+        light: &(Arc<ChunkLight>, FacesSee),
+    ) -> (LightRoute<DefaultWorld>, Vec<Entity>) {
+        let mut route = route();
+        route.set_max_side(max_side);
+        route.set_sky_colors(true);
+        route.set_cameras([Vec3::ZERO].into_iter());
+        let entities: Vec<Entity> = (0..count)
+            .map(|i| Entity::from_raw_u32(i + 1).unwrap())
+            .collect();
+        for (i, entity) in entities.iter().enumerate().rev() {
+            let key = in_world(IVec3::new(2 * i as i32, 0, 0));
+            route.light_landed(
+                key,
+                *entity,
+                light.0.clone(),
+                light.1,
+                SlotParts::default(),
+                true,
+            );
+            route.show(*entity, key, false);
+        }
+        (route, entities)
+    }
+
+    #[test]
+    fn a_chunk_whose_faces_see_one_sky_colour_takes_a_slot_and_its_sky_entry_holds_the_colour(
+    ) {
+        let (route, entities) =
+            route_with_sky_colored_chunks(None, 1, &light_seeing_red_sky());
+        let (entry, tag) = sky_entry_of(&route, entities[0]);
+        assert_eq!(entry, pack(LinearRgba::RED));
+        assert_eq!(tag & SKY_COLORED, SKY_COLORED, "tag {tag:#x}");
+        assert_eq!(tag & COLORED, 0, "tag {tag:#x}");
+        assert_eq!(route.counters.color_allocations, 0);
+    }
+
+    #[test]
+    fn a_chunk_under_white_sky_in_a_sky_coloured_world_takes_no_slot() {
+        let (route, entities) = route_with_sky_colored_chunks(None, 1, &open_sky_light());
+        let tag = route.chunks[&RouteId::Entity(entities[0])].tag;
+        assert_eq!(tag & HAS_SLOT, 0, "tag {tag:#x}");
+    }
+
+    #[test]
+    fn a_world_without_a_coloured_filter_shows_no_sky_colour_even_where_light_holds_one()
+    {
+        let mut route = route();
+        let (light, own) = light_seeing_red_sky();
+        let entity = Entity::from_raw_u32(1).unwrap();
+        let key = in_world(IVec3::ZERO);
+        route.light_landed(key, entity, light, own, SlotParts::default(), true);
+        route.show(entity, key, false);
+        let tag = route.chunks[&RouteId::Entity(entity)].tag;
+        assert_eq!(tag & HAS_SLOT, 0, "tag {tag:#x}");
+    }
+
+    #[test]
+    fn the_sky_entry_of_a_chunk_seeing_two_sky_colours_names_a_colour_slot_of_its_sky_colours(
+    ) {
+        let (route, entities) =
+            route_with_sky_colored_chunks(None, 1, &light_seeing_two_sky_colors());
+        let (entry, tag) = sky_entry_of(&route, entities[0]);
+        assert_eq!(tag & SKY_COLORED, SKY_COLORED, "tag {tag:#x}");
+        assert_eq!(entry >> 14, 3, "entry {entry:#x}");
+        let bytes = route
+            .queued_color_upload(u32::from(entry & 0x3FFF))
+            .expect("the bytes of the colour slot are queued");
+        let at = |x: u32| color_texel_at(bytes, cell_index(UVec3::new(x, 17, 17)));
+        assert_eq!(at(16), pack(LinearRgba::RED));
+        assert_eq!(at(20), pack(LinearRgba::GREEN));
+        // The solid voxel holds 0.
+        assert_eq!(at(17), 0);
+    }
+
+    #[test]
+    fn when_colour_slots_run_out_the_farthest_holder_of_sky_colour_shows_its_most_common_sky_colour(
+    ) {
+        // As in the test of light colours, the device holds 8 slots and 4
+        // colour slots past the two blocks of entries.
+        let (route, entities) =
+            route_with_sky_colored_chunks(Some(69), 5, &light_seeing_two_sky_colors());
+        let (nearest, farthest) = (entities[0], entities[4]);
+        let (entry, tag) = sky_entry_of(&route, farthest);
+        assert_eq!(entry, pack(LinearRgba::GREEN));
+        assert_eq!(tag & SKY_COLORED, SKY_COLORED);
+        for entity in &entities[..4] {
+            let (entry, _) = sky_entry_of(&route, *entity);
+            assert_eq!(entry >> 14, 3, "{entity}: {entry:#x}");
+        }
+        let (entry, _) = sky_entry_of(&route, nearest);
+        assert!(route
+            .queued_color_upload(u32::from(entry & 0x3FFF))
+            .is_some());
+        assert!(route.warned_colors_full());
+        assert!(!route.warned_full());
+        assert_eq!(route.counters.color_evictions, 1);
+    }
+
+    #[test]
+    fn a_chunk_holds_a_colour_slot_of_light_colour_and_one_of_sky_colour_from_one_pool() {
+        let (voxel, _) = light_seeing_two_colors();
+        let (sky, _) = light_seeing_two_sky_colors();
+        let both = ChunkLight {
+            inputs: sky.inputs.clone(),
+            sky: sky.sky.clone(),
+            voxel: voxel.voxel.clone(),
+            color: voxel.color.clone(),
+            sky_color: sky.sky_color.clone(),
+            borders: Default::default(),
+            precision: sky.precision,
+        };
+        let own = own_faces_see(&both);
+        let mut route = route();
+        route.set_light_colors(Some(&[pack(LinearRgba::RED)]));
+        route.set_sky_colors(true);
+        let entity = Entity::from_raw_u32(1).unwrap();
+        let key = in_world(IVec3::ZERO);
+        route.light_landed(key, entity, Arc::new(both), own, SlotParts::default(), true);
+        route.show(entity, key, false);
+        let (entry, tag) = entry_of(&route, entity);
+        let (sky_entry, _) = sky_entry_of(&route, entity);
+        assert_eq!(tag & (COLORED | SKY_COLORED), COLORED | SKY_COLORED);
+        assert_eq!((entry >> 14, sky_entry >> 14), (3, 3));
+        assert_ne!(entry & 0x3FFF, sky_entry & 0x3FFF);
+        assert_eq!(route.color_slots.held(), 2);
+    }
+
     #[test]
     fn when_the_device_cant_hold_another_colour_slot_the_farthest_holder_shows_its_most_common_colour(
     ) {
         // A side of 69 texels holds 2 slots of 34 texels along each axis, so
-        // 8 slots. Past the 2 layers of entries along z, it holds 4 colour
-        // slots.
+        // 8 slots. Past the 4 layers of the two blocks of entries along z, it
+        // holds 4 colour slots.
         let (route, entities) = route_with_colored_chunks(Some(69), 5);
         assert_eq!(route.slots.capacity(), 8);
         let (nearest, farthest) = (entities[0], entities[4]);
@@ -4251,9 +4758,9 @@ mod tests {
             let size = route.color_texture_image().texture_descriptor.size;
             UVec3::new(size.width, size.height, size.depth_or_array_layers)
         };
-        // The light texture holds 16 × 8 × 8 slots, so the entries take the 8
-        // layers below the colour slots.
-        assert_eq!(size(&route), UVec3::new(68, 68, 8 + 34));
+        // The light texture holds 16 × 8 × 8 slots, so the two blocks of
+        // entries take the 16 layers below the colour slots.
+        assert_eq!(size(&route), UVec3::new(68, 68, 16 + 34));
         let first = images.add(route.color_texture_image());
         route.color_texture_made(first.clone());
         let before: Vec<(u16, u32)> = entities
@@ -4278,7 +4785,7 @@ mod tests {
             assert_eq!(entry_of(&route, entity).0 >> 14, 3);
         }
         assert!(route.color_texture_wanted());
-        assert_eq!(size(&route), UVec3::new(68, 68, 8 + 68));
+        assert_eq!(size(&route), UVec3::new(68, 68, 16 + 68));
         route.color_texture_made(images.add(route.color_texture_image()));
         assert!(route.take_released().contains(&first));
 
@@ -4350,11 +4857,16 @@ mod tests {
         );
         assert_eq!(
             color_slot_origin(UVec3::new(16, 8, 8), 3),
-            UVec3::new(34, 34, 8)
+            UVec3::new(34, 34, 16)
         );
         assert_eq!(
             color_texture_size(UVec3::new(16, 8, 8), 0),
-            UVec3::new(16, 8, 8)
+            UVec3::new(16, 8, 16)
+        );
+        assert_eq!(entry_texel(UVec3::new(16, 8, 8), 17), UVec3::new(1, 1, 0));
+        assert_eq!(
+            entry_texel(UVec3::new(16, 8, 8), ColorKind::Sky.entry(17)),
+            UVec3::new(1, 1, 8)
         );
     }
 }

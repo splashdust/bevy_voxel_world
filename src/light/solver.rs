@@ -132,7 +132,8 @@ use super::kernel::{
 use super::levels::{LevelScale, LightLevels};
 use super::sky::{ColumnAnswer, SkyFound, SkyWalk, WalkCounters};
 use super::slot::{
-    own_faces_see, slot_bytes, ChunkBorders, FacesSee, OwnColors, SlotParts,
+    own_faces_see, sky_color_slot_bytes, slot_bytes, ChunkBorders, FacesSee, OwnColors,
+    SlotParts,
 };
 use super::view::{world_position, LightView, Missing, Snapshot};
 use crate::chunk::{ChunkData, CHUNK_SIZE_I, CHUNK_SIZE_U};
@@ -908,6 +909,9 @@ fn slot_parts<I>(
     SlotParts {
         bytes: own.needs_slot().then(|| slot_bytes(light)),
         own_colors: colors.map(|colors| OwnColors::of(light, colors)),
+        sky_color_bytes: own
+            .needs_sky_color_slot()
+            .then(|| sky_color_slot_bytes(light)),
         borders: Some(ChunkBorders::of(light, colors)),
     }
 }

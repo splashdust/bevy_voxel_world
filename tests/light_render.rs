@@ -70,6 +70,10 @@
 //! - A pane of multiplied voxels in front of a grey clear colour draws its
 //!   tint unlit: the picture through it is the same under the sun and in the
 //!   dark, and is neither the grey nor black.
+//! - The floor of a room under a clear glass roof is grey. Once the glass
+//!   turns red, every chunk draws in the frame the shaders compile for
+//!   `SKY_COLOR` and in each frame after it, and the floor takes the colour
+//!   of the glass.
 //!
 //! The lamp room's checks run with sky light off because the room spans a
 //! chunk boundary with more open columns than a chunk's walk can settle, so
@@ -78,8 +82,8 @@
 //! It exits with a failure if a check fails. With a directory after `check`,
 //! it also saves each picture there. `check-sky-off`, `check-sky-on`,
 //! `check-sky-openness`, `check-fill-paths`, `check-fill-openness`,
-//! `check-color`, `check-first-flip`, `check-multiplied` and, with
-//! `sub_grids`, `check-sub-grid` each run one part of the checks. The
+//! `check-color`, `check-first-flip`, `check-multiplied`, `check-sky-color`
+//! and, with `sub_grids`, `check-sub-grid` each run one part of the checks. The
 //! sub-grid check runs with
 //!
 //! ```text
@@ -89,8 +93,8 @@
 //! In the browser, `check` can't start processes of its own, so each part
 //! runs from its own page load: `?check-sky-off`, `?check-sky-on`,
 //! `?check-sky-openness`, `?check-fill-paths`, `?check-fill-openness`,
-//! `?check-color`, `?check-first-flip`, `?check-multiplied` and
-//! `?check-sub-grid`. Each
+//! `?check-color`, `?check-first-flip`, `?check-multiplied`,
+//! `?check-sky-color` and `?check-sub-grid`. Each
 //! logs `PASS` or `FAIL` per check and a last line saying whether all passed.
 //!
 //! With the argument `budget`, it measures what voxel edits cost: once the
@@ -758,6 +762,8 @@ fn add_lights(commands: &mut Commands) {
 // After `report!`, which a module declared earlier can't use.
 #[path = "light_render/multiplied.rs"]
 mod multiplied;
+#[path = "light_render/sky_color.rs"]
+mod sky_color;
 
 fn main() {
     match arguments().first().map(String::as_str) {
@@ -774,13 +780,14 @@ fn main() {
         Some("check-color") => check_color_part(),
         Some("check-first-flip") => check_first_flip_part(),
         Some("check-multiplied") => multiplied::check_multiplied_part(),
+        Some("check-sky-color") => sky_color::check_sky_color_part(),
         Some("check-sub-grid") => check_sub_grid_part(),
         Some("budget") => budget(),
         Some(other) => {
             eprintln!(
                 "unknown argument {other:?}: expected check, check-sky-off, check-sky-on, \
                  check-sky-openness, check-fill-paths, check-fill-openness, check-color, \
-                 check-first-flip, check-multiplied, check-sub-grid or budget"
+                 check-first-flip, check-multiplied, check-sky-color, check-sub-grid or budget"
             );
             std::process::exit(2);
         }
@@ -1495,7 +1502,7 @@ fn check() {
     error!(
         "in the browser, run ?check-sky-off, ?check-sky-on, ?check-sky-openness, \
          ?check-fill-paths, ?check-fill-openness, ?check-color, ?check-first-flip, \
-         ?check-multiplied and ?check-sub-grid, each in a page load"
+         ?check-multiplied, ?check-sky-color and ?check-sub-grid, each in a page load"
     );
 }
 
@@ -1514,6 +1521,7 @@ fn check() {
         "color",
         "first-flip",
         "multiplied",
+        "sky-color",
     ];
     if cfg!(feature = "sub_grids") {
         parts.push("sub-grid");

@@ -11,6 +11,7 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use bevy::prelude::*;
+use bevy::render::render_resource::AsBindGroup;
 
 use super::edits::{framed_update, set_voxels};
 use super::mixing::STEP;
@@ -20,11 +21,14 @@ use super::sky_light::{
 };
 use super::voxel_light::{app, Hints, Hold, LampWorld, STONE};
 use crate::grid::GridKey;
-use crate::light::color::ChunkColor;
+use crate::light::color::{pack, ChunkColor};
+use crate::light::material::first_flip_materials;
+use crate::light::route::LightRoute;
 use crate::light::solver::ChunkLight;
 use crate::light::LightSettings;
 use crate::prelude::*;
-use crate::test::update_until;
+use crate::rendering::VoxelWorldMaterial;
+use crate::test::{chunk_materials, update_until, DefaultVoxelMaterial};
 
 /// Red glass that drops no light: `srgb(1.0, 0.5, 0.5)`.
 const RED_GLASS: u8 = 10;
@@ -587,4 +591,248 @@ fn an_edit_beside_coloured_glass_lands_within_2_frames_and_settles_on_the_refere
         let reference = reference(name, scene, reach, precision);
         assert_matches(&mut app, &reference, precision, &format!("in {name}"));
     }
+}
+
+/// The tag bit of a chunk with a slot.
+const HAS_SLOT: u32 = 1 << 31;
+
+/// The tag bit set on a chunk with a slot whose faces see a sky light colour
+/// other than white.
+const SKY_COLORED: u32 = 1 << 28;
+
+/// Returns the tag of the chunk at `position`, if it shows its mesh.
+fn tag_of(app: &mut App, position: IVec3) -> Option<u32> {
+    app.world_mut()
+        .query::<(&Chunk<LampWorld>, &bevy::mesh::MeshTag)>()
+        .iter(app.world())
+        .find(|(chunk, _)| chunk.key() == ChunkKey::new(position, 0))
+        .map(|(_, tag)| tag.value)
+}
+
+/// Returns the tags of every chunk of `app` that shows its mesh.
+fn every_tag(app: &mut App) -> Vec<u32> {
+    app.world_mut()
+        .query::<&bevy::mesh::MeshTag>()
+        .iter(app.world())
+        .map(|tag| tag.value)
+        .collect()
+}
+
+/// Returns `world` settled, once the chunk at the origin shows its mesh.
+fn shown(world: LampWorld) -> App {
+    let mut app = settled(world);
+    update_until(&mut app, "the chunk at the origin to show", |app| {
+        tag_of(app, IVec3::ZERO).is_some() && settled_but(app, None)
+    });
+    app
+}
+
+/// Returns the sky entry queued for the slot of the chunk at `position`,
+/// which has one, and the tag of the chunk.
+fn sky_entry_of(app: &mut App, position: IVec3) -> (u16, u32) {
+    let tag = tag_of(app, position).expect("the chunk shows its mesh");
+    assert_ne!(tag & HAS_SLOT, 0, "the chunk at {position} has no slot");
+    let route = app.world().resource::<LightRoute<LampWorld>>();
+    let entry = route
+        .queued_sky_entry(tag & 0xFF_FFFF)
+        .expect("the sky entry of the slot is queued");
+    (entry, tag)
+}
+
+/// Returns the packed light colour that `bytes`, a colour slot of the chunk
+/// at `chunk`, holds for the voxel at `voxel`.
+fn color_at(bytes: &[u8], chunk: IVec3, voxel: IVec3) -> u16 {
+    let cell = voxel - chunk * 32 + IVec3::ONE;
+    assert!(cell.cmpge(IVec3::ZERO).all() && cell.cmplt(IVec3::splat(34)).all());
+    let at = 2 * (cell.z + cell.x * 34 + cell.y * 34 * 34) as usize;
+    u16::from_le_bytes([bytes[at], bytes[at + 1]])
+}
+
+#[test]
+fn a_chunk_whose_faces_see_red_and_white_sky_sets_bit_28_and_its_sky_entry_names_a_colour_slot(
+) {
+    let mut app = shown(world(red_roof, 30, LightPrecision::Steps16));
+    let (entry, tag) = sky_entry_of(&mut app, IVec3::ZERO);
+    assert_eq!(tag & SKY_COLORED, SKY_COLORED, "tag {tag:#x}");
+    assert_eq!(entry >> 14, 3, "entry {entry:#x}");
+    let route = app.world().resource::<LightRoute<LampWorld>>();
+    let bytes = route
+        .queued_color_upload(u32::from(entry & 0x3FFF))
+        .expect("the bytes of the sky colour slot are queued")
+        .to_vec();
+    // The floor under the roof holds the colour of the glass. The ground
+    // outside the room holds white, which packs to 0, and so does stone.
+    let floor = IVec3::new(12, 4, 12);
+    let red = pack(levels(&mut app, floor).sky_color);
+    assert_ne!(red, 0);
+    assert_eq!(color_at(&bytes, IVec3::ZERO, floor), red);
+    assert_eq!(color_at(&bytes, IVec3::ZERO, IVec3::new(28, 4, 28)), 0);
+    assert_eq!(color_at(&bytes, IVec3::ZERO, IVec3::new(12, 2, 12)), 0);
+}
+
+/// Stone below y = 4, and a hall of air from y = 4 to 36 under a roof of red
+/// glass, walled in stone, which spans the chunks around the origin.
+fn red_hall(p: IVec3) -> WorldVoxel {
+    let inside = (-40..72).contains(&p.x) && (-40..72).contains(&p.z);
+    if p.y < 4 {
+        WorldVoxel::Solid(STONE)
+    } else if inside && p.y < 36 {
+        WorldVoxel::Air
+    } else if inside && p.y == 36 {
+        WorldVoxel::Solid(RED_GLASS)
+    } else if p.y <= 36 {
+        WorldVoxel::Solid(STONE)
+    } else {
+        WorldVoxel::Air
+    }
+}
+
+#[test]
+fn a_chunk_whose_faces_see_one_sky_colour_holds_it_in_its_sky_entry() {
+    let mut app = shown(world(red_hall, 30, LightPrecision::Steps16));
+    let (entry, tag) = sky_entry_of(&mut app, IVec3::ZERO);
+    assert_eq!(tag & SKY_COLORED, SKY_COLORED, "tag {tag:#x}");
+    let red = pack(levels(&mut app, IVec3::new(16, 4, 16)).sky_color);
+    assert_ne!(red, 0);
+    assert_eq!(entry, red, "entry {entry:#x}");
+}
+
+type LitMaterial = VoxelWorldMaterial<DefaultVoxelMaterial>;
+
+/// The world of [`colourless`], which declares only the light filters with
+/// no colour: leaves and clear glass.
+fn colourless_world() -> LampWorld {
+    let mut world = world(colourless, 30, LightPrecision::Steps16);
+    world
+        .translucent
+        .retain(|(material, _)| matches!(*material, LEAVES | GLASS));
+    world
+}
+
+/// Returns, for each chunk material of the world of `app`, whether it
+/// carries the `SKY_COLOR` shader def in its key.
+fn sky_color_keys(app: &mut App) -> Vec<bool> {
+    let handles = chunk_materials::<LampWorld, LitMaterial>(app);
+    let materials = app.world().resource::<Assets<LitMaterial>>();
+    handles
+        .iter()
+        .map(|handle| {
+            let material = materials.get(handle).unwrap();
+            material.extension.bind_group_data().sky_color
+        })
+        .collect()
+}
+
+#[test]
+fn a_world_with_a_coloured_filter_keys_its_materials_with_sky_color() {
+    let mut app = shown(world(red_roof, 30, LightPrecision::Steps16));
+    let keys = sky_color_keys(&mut app);
+    assert!(!keys.is_empty());
+    assert!(keys.iter().all(|key| *key));
+}
+
+#[test]
+fn a_world_whose_filters_lack_a_colour_sets_no_bit_28_and_no_sky_color() {
+    let mut app = shown(colourless_world());
+    let tags = every_tag(&mut app);
+    assert!(tags.iter().any(|tag| tag & HAS_SLOT != 0));
+    assert!(tags
+        .iter()
+        .all(|tag| tag & HAS_SLOT == 0 || tag & SKY_COLORED == 0));
+    let keys = sky_color_keys(&mut app);
+    assert!(!keys.is_empty());
+    assert!(keys.iter().all(|key| !key));
+}
+
+/// A lamp material that gives off red light.
+const RED_LAMP: u8 = 20;
+
+#[test]
+fn a_world_with_coloured_lamps_and_no_coloured_filter_carries_light_color_and_no_sky_color(
+) {
+    let lamp = IVec3::new(16, 8, 16);
+    let mut app = shown(LampWorld {
+        scene: Arc::new(move |p| {
+            if p == lamp {
+                WorldVoxel::Solid(RED_LAMP)
+            } else {
+                colourless(p)
+            }
+        }),
+        emissive: vec![(
+            RED_LAMP,
+            Emission::level(15.0).with_color(Color::srgb(1.0, 0.0, 0.0)),
+        )],
+        ..colourless_world()
+    });
+    let handles = chunk_materials::<LampWorld, LitMaterial>(&mut app);
+    assert!(!handles.is_empty());
+    let materials = app.world().resource::<Assets<LitMaterial>>();
+    for handle in handles {
+        let key = materials.get(&handle).unwrap().extension.bind_group_data();
+        assert!(key.light_color);
+        assert!(!key.sky_color);
+    }
+}
+
+#[test]
+fn the_first_switch_to_a_coloured_filter_adds_sky_color_and_waits_on_pipelines_once() {
+    let mut app = shown(colourless_world());
+    assert!(sky_color_keys(&mut app).iter().all(|key| !key));
+    let red = LightFilter::default().with_color(Color::srgb(1.0, 0.5, 0.5));
+    {
+        let mut world = app.world_mut().resource_mut::<LampWorld>();
+        for (material, translucency) in world.translucent.iter_mut() {
+            if *material == GLASS {
+                *translucency = translucency.with_light_filter(red);
+            }
+        }
+    }
+    app.update();
+    let keys = sky_color_keys(&mut app);
+    assert!(!keys.is_empty());
+    assert!(keys.iter().all(|key| *key));
+    assert!(!first_flip_materials::<LampWorld>(app.world()).is_empty());
+    app.update();
+    assert!(first_flip_materials::<LampWorld>(app.world()).is_empty());
+}
+
+#[test]
+fn glass_turned_red_by_a_system_lights_the_floor_under_it_red() {
+    let mut start = world(red_roof, 30, LightPrecision::Steps16);
+    for (material, translucency) in start.translucent.iter_mut() {
+        if *material == RED_GLASS {
+            *translucency = translucency.with_light_filter(LightFilter::default());
+        }
+    }
+    start
+        .translucent
+        .retain(|(material, _)| matches!(*material, RED_GLASS | GLASS));
+    let mut app = shown(start);
+    let floor = IVec3::new(12, 4, 12);
+    assert_eq!(levels(&mut app, floor).sky_color, LinearRgba::WHITE);
+    // A game changes its config in a system of `Update`, which runs after
+    // `First`, where the world reads its materials again.
+    let red = LightFilter::default().with_color(Color::srgb(1.0, 0.5, 0.5));
+    app.add_systems(
+        Update,
+        move |mut world: ResMut<LampWorld>, mut done: Local<bool>| {
+            if std::mem::replace(&mut *done, true) {
+                return;
+            }
+            for (material, translucency) in world.translucent.iter_mut() {
+                if *material == RED_GLASS {
+                    *translucency = translucency.with_light_filter(red);
+                }
+            }
+        },
+    );
+    app.update();
+    update_until(&mut app, "the red glass to relight", |app| {
+        settled_but(app, None)
+    });
+    let red = levels(&mut app, floor);
+    assert!(red.sky_color.green < 0.9, "{red:?}");
+    let (_, tag) = sky_entry_of(&mut app, IVec3::ZERO);
+    assert_eq!(tag & SKY_COLORED, SKY_COLORED, "tag {tag:#x}");
 }

@@ -52,13 +52,22 @@
 //! texture. Without the def, every colour in the shader is white, so the
 //! shader of a white world does no colour work at all.
 //!
-//! # Changing the colour def
+//! A world with a light filter of some colour also adds the `SKY_COLOR`
+//! shader def, through the same key. Under it, the shader reads the sky light
+//! colour of a chunk whose tag sets bit 28 from its sky entry in the colour
+//! texture. `LIGHT_COLOR` alone doesn't turn sky light colour on, since a
+//! world with coloured lamps and no coloured filter has none to show. Its
+//! faces would otherwise pay a bit test each for nothing.
 //!
-//! A world coloured at startup makes its material with `LIGHT_COLOR` already
-//! set, so its chunks draw with it from the first frame. A running world sets
-//! the def when its emission table gains its first light colour other than
-//! white, and clears it when the table loses its last one. Either change
-//! changes the material key. Bevy then takes the chunks of the world out of
+//! # Changing the colour defs
+//!
+//! A world coloured at startup makes its material with `LIGHT_COLOR` and
+//! `SKY_COLOR` already set, so its chunks draw with them from the first
+//! frame. A running world sets `LIGHT_COLOR` when its emission table gains
+//! its first light colour other than white, and clears it when the table
+//! loses its last one. It sets `SKY_COLOR` when it gains its first light
+//! filter with a colour, and clears it when it loses its last one. Each
+//! change changes the material key. Bevy then takes the chunks of the world out of
 //! their bins for the main pass, the prepass and shadows. It draws them again
 //! only once their pipelines for the new key have compiled. Where Bevy
 //! compiles pipelines in the background, as on native Linux and Windows, the
@@ -67,8 +76,8 @@
 //! So in each frame the def changes, the render world waits for those
 //! pipelines, as the upscaling pass of Bevy waits for its own. The frame takes
 //! longer instead of showing the world without its chunks. Bevy keeps the
-//! pipelines it compiled for both values of the def, so a change back to a
-//! value it already compiled costs the wait nothing.
+//! pipelines it compiled for each value of the defs, so a change back to
+//! values it already compiled costs the wait nothing.
 //!
 //! # Forward rendering
 //!
@@ -279,13 +288,23 @@ pub type VoxelWorldMaterial<M> = ExtendedMaterial<M, VoxelWorldBindings<M>>;
 ///   and the extension adds the `SUB_GRIDS` shader def.
 /// - Binding 203 holds the colour texture of the world. The extension adds the
 ///   `LIGHT_COLOR` shader def when an emissive material of the world gives a
-///   light colour other than white.
+///   light colour other than white, or a light filter has a colour.
+/// - The extension adds the `SKY_COLOR` shader def, beside `LIGHT_COLOR`,
+///   when a light filter of the world has a colour. Sky light then takes the
+///   colour of the filters it passed.
 ///
-/// A custom shader can test `LIGHT_COLOR`. Without it, every light colour in
-/// the `LightLevels` of the shader module is white. When a running world
-/// gains its first light colour other than white, or loses its last one, the
-/// def changes. The frame it changes in takes longer while Bevy compiles the
-/// shaders for the new def, and the chunks keep drawing.
+/// A custom shader can test `LIGHT_COLOR` and `SKY_COLOR`. Without
+/// `LIGHT_COLOR`, every light colour in the `LightLevels` of the shader module
+/// is white. Without `SKY_COLOR`, its `sky_color` is white. A shader that
+/// uses Bevy PBR gets sky light colour from `apply_voxel_light`, which colours
+/// ambient and environment diffuse light by it. A shader that doesn't use
+/// Bevy PBR lights a face by sky light as
+/// `sky_brightness(levels.sky) * levels.sky_color`.
+///
+/// When a running world gains its first light colour or coloured filter, or
+/// loses its last one, a def changes. The frame it changes in takes longer
+/// while Bevy compiles the shaders for the new def, and the chunks keep
+/// drawing.
 ///
 /// # Meshes and vertex shaders
 ///
@@ -339,11 +358,15 @@ pub struct VoxelWorldBindings<M: Material> {
     /// than white. It reaches `specialize` through [`VoxelWorldBindingsKey`],
     /// and sets the `LIGHT_COLOR` shader def there.
     light_color: bool,
+    /// Whether a light filter of the world has a colour. It reaches
+    /// `specialize` through [`VoxelWorldBindingsKey`], and sets the
+    /// `SKY_COLOR` shader def there.
+    sky_color: bool,
     _material: PhantomData<fn() -> M>,
 }
 
 /// The part of [`VoxelWorldBindings`] that picks its pipeline: whether the
-/// `LIGHT_COLOR` shader def is set.
+/// `LIGHT_COLOR` and `SKY_COLOR` shader defs are set.
 ///
 /// Bevy gives `specialize` this key and not the material, so a shader def
 /// that depends on the world has to travel in it. The type is `pub` because
@@ -352,12 +375,14 @@ pub struct VoxelWorldBindings<M: Material> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct VoxelWorldBindingsKey {
     pub(crate) light_color: bool,
+    pub(crate) sky_color: bool,
 }
 
 impl<M: Material> From<&VoxelWorldBindings<M>> for VoxelWorldBindingsKey {
     fn from(bindings: &VoxelWorldBindings<M>) -> Self {
         Self {
             light_color: bindings.light_color,
+            sky_color: bindings.sky_color,
         }
     }
 }
@@ -411,6 +436,12 @@ impl<M: Material> MaterialExtension for VoxelWorldBindings<M> {
         }
         if key.bind_group_data.light_color {
             defs.push(ShaderDefVal::Bool("LIGHT_COLOR".into(), true));
+        }
+        // The sky light colours lie in the colour texture, which only
+        // `LIGHT_COLOR` binds. A world with a light filter of some colour sets
+        // both.
+        if key.bind_group_data.sky_color && key.bind_group_data.light_color {
+            defs.push(ShaderDefVal::Bool("SKY_COLOR".into(), true));
         }
         descriptor.vertex.shader_defs.extend(defs.iter().cloned());
         if let Some(fragment) = descriptor.fragment.as_mut() {
@@ -704,6 +735,7 @@ struct Textures {
     tag_map: Handle<Image>,
     light_colors: Handle<Image>,
     light_color: bool,
+    sky_color: bool,
 }
 
 impl Textures {
@@ -719,6 +751,7 @@ impl Textures {
             tag_map: tag_map.bound(route),
             light_colors: route.color_texture(),
             light_color: route.is_colored(),
+            sky_color: route.is_sky_colored(),
         }
     }
 }
@@ -738,6 +771,7 @@ fn wrap<M: Material>(
             tag_map: textures.tag_map,
             light_colors: textures.light_colors,
             light_color: textures.light_color,
+            sky_color: textures.sky_color,
             _material: PhantomData,
         },
     }
@@ -886,13 +920,14 @@ where
 }
 
 /// What the materials of world `C` last bound as its colour texture, and
-/// whether they carry the `LIGHT_COLOR` shader def.
+/// whether they carry the `LIGHT_COLOR` and `SKY_COLOR` shader defs.
 #[derive(Resource)]
 struct ColorBinding<C> {
     bound: AssetId<Image>,
     light_color: bool,
-    /// The materials whose `LIGHT_COLOR` def changed this frame. The render
-    /// world waits on their new pipelines.
+    sky_color: bool,
+    /// The materials whose `LIGHT_COLOR` or `SKY_COLOR` def changed this
+    /// frame. The render world waits on their new pipelines.
     first_flip: Vec<UntypedAssetId>,
     _world: PhantomData<C>,
 }
@@ -902,14 +937,15 @@ impl<C: VoxelWorldConfig> ColorBinding<C> {
         Self {
             bound: route.color_texture().id(),
             light_color: route.is_colored(),
+            sky_color: route.is_sky_colored(),
             first_flip: Vec::new(),
             _world: PhantomData,
         }
     }
 }
 
-/// Returns the materials of world `C` whose `LIGHT_COLOR` shader def changed
-/// this frame.
+/// Returns the materials of world `C` whose `LIGHT_COLOR` or `SKY_COLOR`
+/// shader def changed this frame.
 #[cfg(test)]
 pub(crate) fn first_flip_materials<C: VoxelWorldConfig>(
     world: &World,
@@ -917,20 +953,26 @@ pub(crate) fn first_flip_materials<C: VoxelWorldConfig>(
     &world.resource::<ColorBinding<C>>().first_flip
 }
 
-/// Gives the materials of world `C` its current colour texture and
-/// `LIGHT_COLOR` shader def, where either differs from what they bind.
+/// Gives the materials of world `C` its current colour texture and its
+/// `LIGHT_COLOR` and `SKY_COLOR` shader defs, where any differs from what
+/// they bind.
 ///
-/// The colour texture changes when it is made or replaced. The def changes
-/// when the emission table of the world gains its first light colour other
-/// than white, or loses its last one. A world coloured at startup makes its
-/// material with the def already set, so only a change of emission while the
-/// world runs changes the def here.
+/// The colour texture changes when it is made or replaced. The defs change
+/// while the world runs:
 ///
-/// Changing the def changes the material key, so Bevy specializes the
-/// pipelines of the material again. The system notes each material whose def
-/// changed in `first_flip`, for the render world to wait on. It runs before
-/// Bevy sends the asset events of this frame, so the frame renders with the
-/// new binding.
+/// - `LIGHT_COLOR` changes when the emission table of the world gains its
+///   first light colour other than white, or loses its last one.
+/// - `SKY_COLOR` changes when the world gains its first light filter with a
+///   colour, or loses its last one.
+///
+/// A world coloured at startup makes its material with the defs already set,
+/// so only a change while the world runs changes them here.
+///
+/// Changing a def changes the material key, so Bevy specializes the
+/// pipelines of the material again. The system notes each material whose
+/// defs changed in `first_flip`, for the render world to wait on. It runs
+/// before Bevy sends the asset events of this frame, so the frame renders
+/// with the new binding.
 fn bind_colors<C: VoxelWorldConfig, M: Material>(
     route: Res<LightRoute<C>>,
     mut binding: ResMut<ColorBinding<C>>,
@@ -942,15 +984,18 @@ fn bind_colors<C: VoxelWorldConfig, M: Material>(
     binding.first_flip.clear();
     let texture = route.color_texture();
     let light_color = route.is_colored();
-    if texture.id() == binding.bound && light_color == binding.light_color {
+    let sky_color = route.is_sky_colored();
+    let defs_changed =
+        light_color != binding.light_color || sky_color != binding.sky_color;
+    if texture.id() == binding.bound && !defs_changed {
         return;
     }
     let old = std::mem::replace(&mut binding.bound, texture.id());
-    // Every change of the def waits, not only the first. A view or pipeline
+    // Every change of a def waits, not only the first. A view or pipeline
     // key that arrived since the last change has never been compiled with the
     // new def. Pipelines already compiled cost the wait nothing.
-    let first_flip = light_color != binding.light_color;
     binding.light_color = light_color;
+    binding.sky_color = sky_color;
     // Each world has its own placeholder and colour texture, so the materials
     // binding the old texture belong to this world. They are its material, and
     // any earlier copy of a hand-added material that chunks still show.
@@ -959,29 +1004,34 @@ fn bind_colors<C: VoxelWorldConfig, M: Material>(
         .filter(|(_, material)| {
             let bound = material.extension.light_colors.id();
             let ours = bound == old || bound == texture.id();
-            ours && (bound != texture.id()
-                || material.extension.light_color != light_color)
+            let flips = material.extension.light_color != light_color
+                || material.extension.sky_color != sky_color;
+            ours && (bound != texture.id() || flips)
         })
         .map(|(id, _)| id)
         .collect();
     for id in ours {
         if let Some(mut material) = materials.get_mut(id) {
-            if first_flip && material.extension.light_color != light_color {
+            let flips = material.extension.light_color != light_color
+                || material.extension.sky_color != sky_color;
+            if defs_changed && flips {
                 binding.first_flip.push(id.untyped());
             }
             material.extension.light_colors = texture.clone();
             material.extension.light_color = light_color;
+            material.extension.sky_color = sky_color;
         }
     }
 }
 
-/// The materials of every lit world whose `LIGHT_COLOR` shader def changed
-/// this frame, as the render world holds them.
+/// The materials of every lit world whose `LIGHT_COLOR` or `SKY_COLOR`
+/// shader def changed this frame, as the render world holds them.
 #[derive(Resource, Default)]
 struct FirstFlipMaterials(Vec<UntypedAssetId>);
 
 /// Sets up the render world to wait on the new pipelines of the chunks of
-/// world `C`, in each frame the `LIGHT_COLOR` shader def of the world changes.
+/// world `C`, in each frame the `LIGHT_COLOR` or `SKY_COLOR` shader def of
+/// the world changes.
 ///
 /// One wait system serves every lit world, so the first world to call this
 /// adds it. Each world adds its own system to extract its materials.
@@ -1003,7 +1053,7 @@ fn add_first_flip_wait<C: VoxelWorldConfig>(app: &mut App) {
 }
 
 /// Copies into the render world the materials of world `C` whose
-/// `LIGHT_COLOR` def changed this frame.
+/// `LIGHT_COLOR` or `SKY_COLOR` def changed this frame.
 fn extract_first_flip<C: VoxelWorldConfig>(
     binding: Extract<Option<Res<ColorBinding<C>>>>,
     mut flipped: ResMut<FirstFlipMaterials>,
@@ -1014,7 +1064,8 @@ fn extract_first_flip<C: VoxelWorldConfig>(
 }
 
 /// Waits for the pipelines of the main pass, the prepass and shadows that
-/// draw the chunks of a material whose `LIGHT_COLOR` def changed this frame.
+/// draw the chunks of a material whose `LIGHT_COLOR` or `SKY_COLOR` def
+/// changed this frame.
 ///
 /// The system runs after Bevy specializes the chunks for their new key. It
 /// takes the pipeline ids from the Bevy caches of specialized pipelines, for

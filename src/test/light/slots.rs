@@ -505,7 +505,7 @@ fn a_one_colour_chunk_with_a_slot_sets_bit_29_and_its_entry_holds_its_colour() {
     assert_ne!(orange, 0);
     let route = app.world().resource::<LightRoute<LampWorld>>();
     assert_eq!(route.queued_entry(tag & 0xFF_FFFF), Some(orange));
-    assert_eq!(color_textures(&app), vec![UVec3::new(16, 8, 8)]);
+    assert_eq!(color_textures(&app), vec![UVec3::new(16, 8, 16)]);
 }
 
 #[test]

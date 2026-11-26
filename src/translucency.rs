@@ -274,10 +274,19 @@ pub enum InnerFaces {
 ///   component, in every chunk within sky reach of the material or below it,
 ///   and mixes the three runs at every voxel. That cost grows with the chunks
 ///   near or under coloured glass, and with the chunks of coloured water
-///   within spawning distance. A chunk whose faces see more than one sky
-///   light colour also takes a colour slot, from the pool that light colours
-///   share: see `LightPropagation::slot_capacity`. A filter without a colour
-///   avoids all of this.
+///   within spawning distance. A filter without a colour avoids all of this.
+/// - A chunk whose faces see sky light of a colour other than white takes a
+///   slot of the light texture, even where they see one level: see
+///   `LightPropagation::slot_capacity`. A chunk whose faces see more than one
+///   sky light colour also takes a colour slot, from the pool that the
+///   colour slots of light colours share. The slots taken grow with the
+///   chunks that show coloured sky light within spawning distance. When the
+///   pool runs out, the chunks farthest from the cameras give theirs up, and
+///   each shows its most common sky light colour on every face.
+/// - Faces pay for sky light colour in the shader only in a world with a
+///   filter with a colour, which carries the `SKY_COLOR` shader def. The
+///   first such filter of a running world makes the frame it lands in wait
+///   while the shaders of the chunks compile for the def.
 ///
 /// An edit beside a filter that dims or has a colour relights more slowly,
 /// for the same reasons.

@@ -594,6 +594,7 @@ pub(crate) fn build<C: VoxelWorldConfig>(app: &mut App, world: &C) {
     if let Some(mut route) = app.world_mut().get_resource_mut::<route::LightRoute<C>>() {
         route.set_fill_cells(fill_cells.clone());
         route.set_light_colors(light_colors(&task.emission));
+        route.set_sky_colors(task.filters.is_colored());
     }
     let sky_rule = SkyRule::of(&config.sky);
     if let Some(rule) = sky_rule {
@@ -671,6 +672,7 @@ pub(crate) fn build<C: VoxelWorldConfig>(app: &mut App, world: &C) {
         PostUpdate,
         follow_config::<C>
             .run_if(resource_changed::<C>)
+            .after(crate::material_table::WorldMaterials::<C>::follow)
             .before(AssetEventSystems),
     );
     #[cfg(feature = "sub_grids")]
@@ -917,11 +919,14 @@ pub(crate) fn follow_config<C: VoxelWorldConfig>(
 
     // A recolour that comes with a change that relights reaches the route
     // here, as does a first light filter with a colour, or the last one
-    // losing it.
+    // losing it. The first and the last also set and clear `SKY_COLOR`.
     let colored_changed =
         old.emission.is_colored() != settings.task.emission.is_colored();
-    if let (true, Some(route)) = (emission_differs || colored_changed, route.as_mut()) {
-        route.set_light_colors(light_colors(&settings.task.emission));
+    if let Some(route) = route.as_mut() {
+        if emission_differs || colored_changed {
+            route.set_light_colors(light_colors(&settings.task.emission));
+        }
+        route.set_sky_colors(settings.task.filters.is_colored());
     }
 
     let mut sky_changed_at = HashSet::new();
@@ -1352,16 +1357,19 @@ fn relight_settings<C: VoxelWorldConfig>(
 /// Makes `route` read the light colours of the emissive materials of world
 /// `C`, and whether a light filter of the world has a colour. The material
 /// setup calls it before [`build`] runs, so a world that is coloured at
-/// startup makes its material with the `LIGHT_COLOR` shader def already set.
+/// startup makes its material with the `LIGHT_COLOR` and `SKY_COLOR` shader
+/// defs already set.
 pub(crate) fn read_light_colors<C: VoxelWorldConfig>(
     route: &mut route::LightRoute<C>,
     world: &C,
 ) {
     let filters =
         crate::material_table::MaterialTable::of_config(world, 0).light_filters();
+    let colored_filters = filter::FilterTable::new(filters).is_colored();
     let table = color::EmissionTable::new(&clamped_emission(world))
-        .with_colored_filters(filter::FilterTable::new(filters).is_colored());
+        .with_colored_filters(colored_filters);
     route.set_light_colors(light_colors(&table));
+    route.set_sky_colors(colored_filters);
 }
 
 /// Returns the packed light colour of each material index of `emission`, for
