@@ -1931,7 +1931,7 @@ impl<C: VoxelWorldConfig> Relights<C> {
                     solved.levels,
                     solved.precision,
                     solved.bytes,
-                    solved.color,
+                    [solved.color, solved.sky_color],
                 );
             }
         }

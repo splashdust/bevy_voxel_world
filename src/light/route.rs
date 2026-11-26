@@ -231,7 +231,10 @@
 //!   sky light colour keeps its slot, and its sky entry shows the most common
 //!   sky light colour among the voxels its faces read.
 //!
-//! Coarse chunks show white sky light.
+//! A coarse chunk follows the same rule from its own cells, with the sky
+//! light colours its chunk task worked out. Its colour slot of sky light
+//! colour holds its padding cells in its shell, as its slot does. Without a
+//! slot, it shows white sky light.
 //!
 //! # Writing the texture
 //!
@@ -616,15 +619,17 @@ struct CoarseChunk {
     /// The sky light and voxel light its tag holds without a slot, in steps
     /// of the route's precision.
     levels: (u8, u8),
-    /// Its slot's bytes: kept until it's shown, and as a copy while it holds
-    /// a slot.
+    /// The bytes of its slot: kept until it is shown, and as a copy while it
+    /// holds a slot.
     bytes: Option<Box<[u8]>>,
     slot: Option<u32>,
-    /// The light colour it shows: see [`CoarseColor`]. The bytes of its
-    /// colour slot are kept until the chunk is shown, and as a copy while it
-    /// holds a colour slot.
-    color: CoarseColor,
-    color_slot: Option<u32>,
+    /// The light colour and the sky light colour it shows, indexed by
+    /// [`ColorKind`]: see [`CoarseColor`]. The bytes of a colour slot are
+    /// kept until the chunk is shown, and as a copy while it holds that
+    /// colour slot.
+    color: [CoarseColor; 2],
+    /// Its colour slots, indexed by [`ColorKind`].
+    color_slot: [Option<u32>; 2],
     tag: u32,
 }
 
@@ -638,8 +643,8 @@ impl CoarseChunk {
             levels,
             bytes: None,
             slot: None,
-            color: CoarseColor::default(),
-            color_slot: None,
+            color: Default::default(),
+            color_slot: [None; 2],
             tag: 0,
         }
     }
@@ -1197,13 +1202,13 @@ impl<C: VoxelWorldConfig> LightRoute<C> {
                 precision.convert(chunk.levels.1, old),
             );
             chunk.slot = None;
-            chunk.color_slot = None;
+            chunk.color_slot = [None; 2];
             chunk.bytes = chunk
                 .bytes
                 .take()
                 .map(|bytes| convert_texels(&bytes, old, precision));
             let (sky, voxel) = chunk.levels;
-            let color = chunk.color.tag;
+            let color = chunk.color[ColorKind::Voxel as usize].tag;
             self.retag(Tagged::Coarse(entity), Shows::Levels(sky, voxel, color));
             self.settle_coarse(entity);
         }
@@ -1347,8 +1352,11 @@ impl<C: VoxelWorldConfig> LightRoute<C> {
             }
         }
         for chunk in self.coarse.values() {
-            if let (Some(slot), Some(bytes)) = (chunk.color_slot, &chunk.color.bytes) {
-                self.color_uploads.insert(slot, Upload::Full(bytes.clone()));
+            for (slot, color) in chunk.color_slot.iter().zip(&chunk.color) {
+                if let (Some(slot), Some(bytes)) = (slot, &color.bytes) {
+                    self.color_uploads
+                        .insert(*slot, Upload::Full(bytes.clone()));
+                }
             }
         }
     }
@@ -1693,7 +1701,7 @@ impl<C: VoxelWorldConfig> LightRoute<C> {
             if let Some(slot) = chunk.slot {
                 self.free_slot(slot);
             }
-            if let Some(slot) = chunk.color_slot {
+            for slot in chunk.color_slot.into_iter().flatten() {
                 self.color_slots.give_back(slot);
             }
             #[cfg(feature = "sub_grids")]
@@ -1777,7 +1785,9 @@ impl<C: VoxelWorldConfig> LightRoute<C> {
     /// Takes the light that landed for the coarse chunk `entity` with `key`.
     /// `levels` holds the sky light and voxel light its tag holds without a
     /// slot, and `bytes` holds the bytes of its slot if it needs one, both in
-    /// steps of `precision`. `color` is the light colour it shows.
+    /// steps of `precision`. `color` holds the light colour and the sky light
+    /// colour it shows, indexed by [`ColorKind`]. In a world with no light
+    /// filter of a colour, the chunk shows white sky light.
     pub fn coarse_landed(
         &mut self,
         entity: Entity,
@@ -1785,7 +1795,7 @@ impl<C: VoxelWorldConfig> LightRoute<C> {
         levels: (u8, u8),
         precision: LightPrecision,
         bytes: Option<Box<[u8]>>,
-        color: CoarseColor,
+        [color, sky_color]: [CoarseColor; 2],
     ) {
         let to = self.precision;
         let levels = (
@@ -1794,27 +1804,39 @@ impl<C: VoxelWorldConfig> LightRoute<C> {
         );
         let bytes = bytes.map(|bytes| convert_texels(&bytes, precision, to));
         self.add_coarse(entity, key, levels);
+        let sky_color = if self.sky_colored {
+            sky_color
+        } else {
+            CoarseColor::default()
+        };
         let chunk = self.coarse.get_mut(&entity).unwrap();
         chunk.levels = levels;
         chunk.bytes = bytes;
-        chunk.color = color;
+        chunk.color = [color, sky_color];
         self.settle_coarse(entity);
     }
 
     /// Returns the light of the slot of the coarse chunk `entity` at `cell`,
-    /// in padded cell coordinates, while the chunk holds a slot. The light
-    /// colour is the one its colour slot holds at `cell`, or the one its entry
-    /// holds when it has no colour slot.
+    /// in padded cell coordinates, while the chunk holds a slot. Each colour
+    /// is the one the colour slot of its kind holds at `cell`, or the one the
+    /// entry of its kind holds when the chunk has no such colour slot.
     pub fn coarse_cell(&self, entity: Entity, cell: UVec3) -> Option<LightLevels> {
         let chunk = self.coarse.get(&entity)?;
         chunk.slot?;
         let texel = cell_index(cell);
         let (sky, voxel) = texel_at(chunk.bytes.as_ref()?, texel, self.precision);
-        let color = match (chunk.color_slot, &chunk.color.bytes) {
-            (Some(_), Some(bytes)) => color_texel_at(bytes, texel),
-            _ => chunk.color.entry,
-        };
-        Some(texel_levels(sky, voxel, self.precision).with_voxel_color(unpack(color)))
+        let [color, sky_color] = ColorKind::BOTH.map(|kind| {
+            let color = &chunk.color[kind as usize];
+            match (chunk.color_slot[kind as usize], &color.bytes) {
+                (Some(_), Some(bytes)) => color_texel_at(bytes, texel),
+                _ => color.entry,
+            }
+        });
+        Some(
+            texel_levels(sky, voxel, self.precision)
+                .with_voxel_color(unpack(color))
+                .with_sky_color(unpack(sky_color)),
+        )
     }
 
     /// Returns the bytes level-0 chunks keep as copies of the shell planes in
@@ -1844,18 +1866,22 @@ impl<C: VoxelWorldConfig> LightRoute<C> {
             .values()
             .filter(|chunk| chunk.slot.is_some())
             .filter_map(|chunk| chunk.bytes.as_ref());
-        let color_slot = self
-            .coarse
-            .values()
-            .filter(|chunk| chunk.color_slot.is_some())
-            .filter_map(|chunk| chunk.color.bytes.as_ref());
+        let color_slot = self.coarse.values().flat_map(|chunk| {
+            chunk
+                .color_slot
+                .iter()
+                .zip(&chunk.color)
+                .filter(|(slot, _)| slot.is_some())
+                .filter_map(|(_, color)| color.bytes.as_ref())
+        });
         slot.chain(color_slot).map(|bytes| bytes.len()).sum()
     }
 
-    /// Brings the slot, the colour slot and the tag of the coarse chunk
+    /// Brings the slot, the colour slots and the tag of the coarse chunk
     /// `entity`, if it is shown, in line with its light. A chunk with bytes
     /// takes a slot if it can. Otherwise it drops the bytes, and shows its
-    /// levels in the light colour [`CoarseColor::tag`] holds.
+    /// levels in the light colour [`CoarseColor::tag`] holds, with white sky
+    /// light.
     fn settle_coarse(&mut self, entity: Entity) {
         let Some(chunk) = self.coarse.get(&entity) else {
             return;
@@ -1887,59 +1913,63 @@ impl<C: VoxelWorldConfig> LightRoute<C> {
                     .expect("a chunk taking a slot has bytes");
                 self.uploads.insert(slot, Upload::Full(bytes));
                 self.counters.full_writes += 1;
-                // A coarse chunk shows white sky light.
-                Shows::Slot(slot, self.settle_coarse_color(entity), WHITE)
+                let [color, sky_color] =
+                    ColorKind::BOTH.map(|kind| self.settle_coarse_color(entity, kind));
+                Shows::Slot(slot, color, sky_color)
             }
             None => {
                 chunk.bytes = None;
-                let shows =
-                    Shows::Levels(chunk.levels.0, chunk.levels.1, chunk.color.tag);
-                self.free_coarse_color_slot(entity);
+                let color = chunk.color[ColorKind::Voxel as usize].tag;
+                let shows = Shows::Levels(chunk.levels.0, chunk.levels.1, color);
+                for kind in ColorKind::BOTH {
+                    self.free_coarse_color_slot(entity, kind);
+                }
                 shows
             }
         };
         self.retag(Tagged::Coarse(entity), shows);
     }
 
-    /// Brings the colour slot of the coarse chunk `entity`, which is shown
-    /// and holds a slot, in line with its light. Returns the value the entry
-    /// of its slot holds.
+    /// Brings the colour slot of `kind` of the coarse chunk `entity`, which
+    /// is shown and holds a slot, in line with its light. Returns the value
+    /// the entry of that kind of its slot holds.
     ///
-    /// A chunk with colour slot bytes takes a colour slot if it can, and its
-    /// entry names the colour slot. Otherwise the chunk drops the bytes, and
-    /// its entry holds [`CoarseColor::entry`].
-    fn settle_coarse_color(&mut self, entity: Entity) -> u16 {
+    /// A chunk with colour slot bytes of `kind` takes a colour slot if it
+    /// can, and its entry names the colour slot. Otherwise the chunk drops
+    /// the bytes, and its entry holds [`CoarseColor::entry`].
+    fn settle_coarse_color(&mut self, entity: Entity, kind: ColorKind) -> u16 {
+        let k = kind as usize;
         let chunk = &self.coarse[&entity];
-        if chunk.color.bytes.is_none() {
-            self.free_coarse_color_slot(entity);
-            return self.coarse[&entity].color.entry;
+        if chunk.color[k].bytes.is_none() {
+            self.free_coarse_color_slot(entity, kind);
+            return self.coarse[&entity].color[k].entry;
         }
-        let slot = match chunk.color_slot {
+        let slot = match chunk.color_slot[k] {
             Some(slot) => Some(slot),
             None => {
                 let near = self.distance_to(chunk.key.centre());
-                self.take_color_slot(Tagged::Coarse(entity), ColorKind::Voxel, near)
+                self.take_color_slot(Tagged::Coarse(entity), kind, near)
             }
         };
         let chunk = self.coarse.get_mut(&entity).unwrap();
-        chunk.color_slot = slot;
+        chunk.color_slot[k] = slot;
         let Some(slot) = slot else {
-            chunk.color.bytes = None;
-            return chunk.color.entry;
+            chunk.color[k].bytes = None;
+            return chunk.color[k].entry;
         };
-        let bytes = chunk.color.bytes.clone().expect("checked above");
+        let bytes = chunk.color[k].bytes.clone().expect("checked above");
         self.color_uploads.insert(slot, Upload::Full(bytes));
         color_slot_entry(slot)
     }
 
-    /// Gives back the colour slot of the coarse chunk `entity`, if it holds
-    /// one, and drops the bytes of its colour slot.
-    fn free_coarse_color_slot(&mut self, entity: Entity) {
+    /// Gives back the colour slot of `kind` of the coarse chunk `entity`, if
+    /// it holds one, and drops the bytes of that colour slot.
+    fn free_coarse_color_slot(&mut self, entity: Entity, kind: ColorKind) {
         let Some(chunk) = self.coarse.get_mut(&entity) else {
             return;
         };
-        chunk.color.bytes = None;
-        if let Some(slot) = chunk.color_slot.take() {
+        chunk.color[kind as usize].bytes = None;
+        if let Some(slot) = chunk.color_slot[kind as usize].take() {
             self.color_slots.give_back(slot);
             self.counters.color_given_back += 1;
         }
@@ -3094,10 +3124,10 @@ impl<C: VoxelWorldConfig> Holders<Tagged> for LightRoute<C> {
     /// up, and waits for a slot to come free.
     ///
     /// A coarse chunk drops its copies of the bytes of its slot and of its
-    /// colour slot, and gives its colour slot up. It shows the brightest
+    /// colour slots, and gives its colour slots up. It shows the brightest
     /// level that a tenth of its faces see, in the light colour
-    /// [`CoarseColor::tag`] holds. It takes neither slot again until its
-    /// chunk task runs again.
+    /// [`CoarseColor::tag`] holds, with white sky light. It takes no slot
+    /// again until its chunk task runs again.
     fn gave_way(&mut self, holder: Tagged) {
         self.counters.evictions += 1;
         match holder {
@@ -3106,8 +3136,10 @@ impl<C: VoxelWorldConfig> Holders<Tagged> for LightRoute<C> {
                 chunk.slot = None;
                 chunk.bytes = None;
                 let (sky, voxel) = chunk.levels;
-                let color = chunk.color.tag;
-                self.free_coarse_color_slot(entity);
+                let color = chunk.color[ColorKind::Voxel as usize].tag;
+                for kind in ColorKind::BOTH {
+                    self.free_coarse_color_slot(entity, kind);
+                }
                 self.retag(holder, Shows::Levels(sky, voxel, color));
             }
             Tagged::Chunk(id) => {
@@ -3143,20 +3175,25 @@ impl<C: VoxelWorldConfig> Holders<ColorHolder> for LightRoute<C> {
     /// it gave up among the voxels its faces read, and the chunk waits for a
     /// colour slot to come free.
     ///
-    /// A coarse chunk drops its copy of the bytes of its colour slot, and its
-    /// entry shows [`CoarseColor::entry`]. It takes no colour slot again until
-    /// its chunk task runs again.
+    /// A coarse chunk drops its copy of the bytes of the colour slot it gave
+    /// up, and the entry of that kind shows [`CoarseColor::entry`]. It takes
+    /// no colour slot of that kind again until its chunk task runs again.
     fn gave_way(&mut self, ColorHolder(holder, kind): ColorHolder) {
         self.counters.color_evictions += 1;
         let id = match holder {
             Tagged::Chunk(id) => id,
             Tagged::Coarse(entity) => {
                 let chunk = self.coarse.get_mut(&entity).unwrap();
-                chunk.color_slot = None;
-                chunk.color.bytes = None;
+                chunk.color_slot[kind as usize] = None;
+                chunk.color[kind as usize].bytes = None;
                 if let Some(slot) = chunk.slot {
-                    let entry = chunk.color.entry;
-                    self.retag(holder, Shows::Slot(slot, entry, WHITE));
+                    let [color, sky_color] = ColorKind::BOTH.map(|shown| {
+                        match chunk.color_slot[shown as usize] {
+                            Some(held) => color_slot_entry(held),
+                            None => chunk.color[shown as usize].entry,
+                        }
+                    });
+                    self.retag(holder, Shows::Slot(slot, color, sky_color));
                 }
                 return;
             }

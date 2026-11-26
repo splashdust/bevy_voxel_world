@@ -863,20 +863,26 @@ pub(crate) fn upkeep<C: VoxelWorldConfig>(
         }
         let pool = AsyncComputeTaskPool::get();
         let counters = settings.task.counters.clone();
+        let filters = std::sync::Arc::new(settings.task.filters.clone());
         route.start_hinted_walks(count, |position| {
             let (world, counters) = (world.clone(), counters.clone());
+            let filters = filters.clone();
             let reader = edits.reader();
             let top = (position.y + 1) * crate::chunk::CHUNK_SIZE_I;
             pool.spawn(async move {
-                crate::light::request::column_is_open(
+                // The tag map holds no sky light colour, and holds hinted air
+                // either lit by direct sky or not, so only a column whose
+                // filters drop nothing counts as lit.
+                crate::light::request::column_drops(
                     walked_voxel(position),
                     1,
                     top,
                     rule,
                     world.as_ref(),
                     &reader,
+                    &filters,
                     &counters.requests,
-                )
+                ) == Some([0.0; 3])
             })
         });
     }

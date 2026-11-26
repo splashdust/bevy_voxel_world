@@ -74,7 +74,7 @@ use coarse::{takes_coarse_path, CoarseSolved, CoarseTask, CoarseWalk};
 use config::{Emission, LightPropagation, Sky};
 use fill::driver::SkyFillWork;
 use fill::FillCells;
-use inputs::{is_opaque, Occupancy};
+use inputs::Occupancy;
 use levels::LevelScale;
 pub use levels::LightLevels;
 use probe::SkyProbes;
@@ -277,9 +277,9 @@ impl<C: VoxelWorldConfig> LightSettings<C> {
     /// A coarse chunk reads the cell holding the voxel in the copy of its slot
     /// that `route` keeps. Without that copy, it reads the levels its tag
     /// holds, from `work`. A solid cell reads the brightest of its six
-    /// neighbours. A coarse chunk with no voxels to mesh walks the column above
-    /// the voxel on request, and so does hinted air holding no light entry:
-    /// see [`request`].
+    /// neighbours. A coarse chunk of air, or of one translucent material,
+    /// walks the column above the voxel on request, and so does hinted air
+    /// holding no light entry: see [`request`].
     ///
     /// The light colour comes with the levels:
     ///
@@ -291,6 +291,12 @@ impl<C: VoxelWorldConfig> LightSettings<C> {
     ///   colour of its tag. A solid cell takes the colour of its brightest
     ///   neighbour along with the levels of that neighbour.
     /// - Everything else reads white.
+    ///
+    /// The sky light colour follows the same rules: a level-0 chunk and a
+    /// light entry hold it at the voxel, and a coarse chunk reads it from the
+    /// copy of its sky colour slot, or the sky entry of its slot. A coarse
+    /// chunk without a slot reads white sky light. A walk on request reads
+    /// the colour of the light filters it passed.
     #[allow(clippy::too_many_arguments)]
     pub fn light_at(
         &self,
@@ -350,11 +356,27 @@ impl<C: VoxelWorldConfig> LightSettings<C> {
     ) -> Option<LightLevels> {
         let key = chunk.key;
         let width = 1u32 << key.lod_level;
+        let top = key.min_voxel().y + key.voxel_extent();
         match chunk.fill_type {
-            FillType::Uniform(_) => return Some(LightLevels::new(0, 0)),
+            FillType::Uniform(voxel) => {
+                // A chunk of one translucent material shows no faces, so no
+                // light lands for it.
+                return Some(match self.task.filters.filter_of(&voxel) {
+                    Some(filter) => self.sky_on_request(
+                        position,
+                        width,
+                        top,
+                        Some(filter),
+                        world,
+                        edits,
+                    ),
+                    None => LightLevels::new(0, 0),
+                });
+            }
             FillType::Empty => {
-                let top = key.min_voxel().y + key.voxel_extent();
-                return Some(self.sky_on_request(position, width, top, world, edits));
+                return Some(
+                    self.sky_on_request(position, width, top, None, world, edits),
+                );
             }
             FillType::Mixed => {}
         }
@@ -389,8 +411,12 @@ impl<C: VoxelWorldConfig> LightSettings<C> {
     }
 
     /// The light at the voxel at `position` in hinted air holding no light
-    /// entry: the larger of the walk on request and the field's cell. A
-    /// solid fill hint reads 0. `None` where the hint says nothing.
+    /// entry: the larger of the walk on request and the cell of the sky fill
+    /// field. `None` where the hint says nothing.
+    ///
+    /// An opaque fill hint or voxel edit reads 0, but for an emissive voxel.
+    /// A translucent one reads the walk on request, dropped by the light
+    /// filter of the voxel itself.
     fn hinted_light_at(
         &self,
         position: IVec3,
@@ -404,17 +430,18 @@ impl<C: VoxelWorldConfig> LightSettings<C> {
                 return Some(solver::emitted(&self.task.emission, Some(emitter)));
             }
         }
-        let open = match own {
-            Some(voxel) => !is_opaque(&voxel),
+        let voxel = match own {
+            Some(voxel) => voxel,
             None => {
                 let chunk = crate::chunk::chunk_containing(position);
                 match world.chunk_fill_hint(ChunkKey::new(chunk, 0)) {
-                    crate::configuration::FillHint::Uniform(voxel) => !is_opaque(&voxel),
+                    crate::configuration::FillHint::Uniform(voxel) => voxel,
                     crate::configuration::FillHint::Unknown => return None,
                 }
             }
         };
-        if !open {
+        let filters = &self.task.filters;
+        if filters.is_opaque(&voxel) {
             let emitter = match own {
                 Some(crate::voxel::WorldVoxel::Solid(material)) => {
                     self.task.emission.get(material)
@@ -425,48 +452,62 @@ impl<C: VoxelWorldConfig> LightSettings<C> {
         }
         let chunk = crate::chunk::chunk_containing(position);
         let top = (chunk.y + 1) * crate::chunk::CHUNK_SIZE_I;
-        let walked = self.sky_on_request(position, 1, top, world, edits);
+        let own = filters.filter_of(&voxel);
+        let walked = self.sky_on_request(position, 1, top, own, world, edits);
         Some(brighter(walked, self.fill_cell_at(position)))
     }
 
-    /// Sky light 15 if the column above the voxel at `position` is open, as a
-    /// walk on request with rows `width` voxels apart finds, and 0 if not or
-    /// with sky light off. `top` is the height just above the chunk holding
-    /// the voxel.
+    /// Returns the direct sky at the voxel at `position`, as a walk on
+    /// request with rows `width` voxels apart finds it, or 0 with sky light
+    /// off. `top` is the height just above the chunk holding the voxel.
+    /// `own` is the light filter of the voxel itself, which drops its sky
+    /// light by `width` voxels of the filter.
     ///
-    /// The answer is kept in the walk cache, unless voxel edits are waiting
-    /// to commit, which empties it.
+    /// The voxel reads the direct sky the drops of the walk leave, as a chunk
+    /// with cells `width` voxels wide would hold it: see
+    /// [`request::direct_sky_through`]. The drops are kept in the walk cache, unless
+    /// voxel edits are waiting to commit, which empties it.
     fn sky_on_request(
         &self,
         position: IVec3,
         width: u32,
         top: i32,
+        own: Option<crate::translucency::LightFilter>,
         world: &C,
         edits: &VoxelEdits<C, C::MaterialIndex>,
     ) -> LightLevels {
-        let Some(rule) = self.sky_rule else {
+        let (Some(rule), Some(scale)) = (self.sky_rule, &self.task.sky_scale) else {
             return LightLevels::new(0, 0);
         };
         let cached = !edits.has_pending();
         let known = cached
             .then(|| self.walks.lock().unwrap().get(position, width))
             .flatten();
-        let open = known.unwrap_or_else(|| {
-            let open = request::column_is_open(
+        let drops = known.unwrap_or_else(|| {
+            let drops = request::column_drops(
                 position,
                 width,
                 top,
                 rule,
                 world,
                 &edits.reader(),
+                &self.task.filters,
                 &self.counters().requests,
             );
             if cached {
-                self.walks.lock().unwrap().insert(position, width, open);
+                self.walks.lock().unwrap().insert(position, width, drops);
             }
-            open
+            drops
         });
-        LightLevels::new(if open { 15 } else { 0 }, 0)
+        let Some(mut drops) = drops else {
+            return LightLevels::new(0, 0);
+        };
+        if let Some(filter) = own {
+            for (drop, by) in drops.iter_mut().zip(filter.drops()) {
+                *drop += by * width as f32;
+            }
+        }
+        request::direct_sky_through(drops, width, scale)
     }
 
     /// The sky light the sky fill field's cell holding the voxel at

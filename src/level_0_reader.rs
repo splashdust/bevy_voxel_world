@@ -126,17 +126,6 @@ impl<I: Copy + PartialEq> ChunkLookups<I> {
             .or_insert_with(|| world.chunk_fill_hint(ChunkKey::new(chunk, 0)))
     }
 
-    /// What the fill hint of the level-0 chunk at `chunk` in `world` says,
-    /// for a voxel whose edit was read first.
-    #[cfg_attr(not(feature = "light_propagation"), allow(dead_code))]
-    pub fn hinted<C: VoxelWorldConfig<MaterialIndex = I>>(
-        &mut self,
-        world: &C,
-        chunk: IVec3,
-    ) -> Hinted {
-        Hinted::of(self.hint(world, chunk), false)
-    }
-
     /// The voxel the world generates at `position`, from the lookup of the
     /// level-0 chunk holding it.
     pub fn lookup(&mut self, position: IVec3) -> WorldVoxel<I> {

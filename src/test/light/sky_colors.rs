@@ -534,6 +534,74 @@ fn a_light_entry_in_hinted_air_reads_the_sky_colour_of_the_reference() {
     assert!(tinted > 0);
 }
 
+/// Stone below y = -32, and a layer of [`WATER`] filling the chunk positions
+/// at y = 2, from y = 64 to 96.
+fn water_sheet(p: IVec3) -> WorldVoxel {
+    if p.y < -32 {
+        WorldVoxel::Solid(STONE)
+    } else if (64..96).contains(&p.y) {
+        WorldVoxel::Solid(WATER)
+    } else {
+        WorldVoxel::Air
+    }
+}
+
+/// Hints the water of [`water_sheet`] and the air around it, at or above
+/// y = 0.
+fn water_sheet_hints() -> Hints {
+    Arc::new(|position: IVec3| match position.y {
+        2 => FillHint::Uniform(WorldVoxel::Solid(WATER)),
+        y if y >= 0 => FillHint::Uniform(WorldVoxel::Air),
+        _ => FillHint::Unknown,
+    })
+}
+
+#[test]
+fn hinted_air_with_no_light_entry_reads_the_sky_colour_of_the_reference_under_water() {
+    let mut app = settled(LampWorld {
+        hints: Some(water_sheet_hints()),
+        spawning_distance: 2,
+        ..world(water_sheet, 14, LightPrecision::Steps16)
+    });
+    // Far from every spawned chunk, so no light entry holds it.
+    let far = IVec3::new(20, 0, 0);
+    let entry = {
+        let settings = app.world().resource::<LightSettings<LampWorld>>();
+        let view = settings.view.read();
+        view.get(&far).is_some()
+    };
+    assert!(!entry, "the hinted air far away is in the world view");
+    let (min, max) = (
+        far * 32 - IVec3::new(8, 4, 8),
+        far * 32 + IVec3::new(40, 4, 40),
+    );
+    let reference = Reference::colored_sky_light_through(
+        15,
+        min,
+        max,
+        14,
+        LightShape::Round,
+        &Sky::default(),
+        water_sheet,
+        reference_filter,
+    );
+    // At y = 0 the rows of the walk on request meet the water exactly at
+    // its top and bottom.
+    for (x, z) in [(0, 0), (5, 17), (31, 31)] {
+        let p = far * 32 + IVec3::new(x, 0, z);
+        let read = levels(&mut app, p);
+        assert!(reference.sky_at(p) > 0);
+        assert_eq!(read.sky, reference.sky_at(p) as f32, "at {p}");
+        let want = reference.sky_color_at(p);
+        let color = read.sky_color.to_f32_array_no_alpha();
+        assert!(
+            color.iter().zip(want).all(|(a, b)| (a - b).abs() <= STEP),
+            "{color:?} at {p}, where the reference holds {want:?}"
+        );
+        assert!(want.iter().any(|component| *component < 0.99));
+    }
+}
+
 /// [`red_roof`] with [`HOLE`] dug out of its roof.
 fn red_roof_with_a_hole(p: IVec3) -> WorldVoxel {
     if p == HOLE {

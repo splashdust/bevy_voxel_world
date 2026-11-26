@@ -64,8 +64,25 @@
 //! per cell instead would let a lake far away pass more light than near.
 //!
 //! Voxel light meets a filter cell with a colour as at level 0, handing its
-//! light on to component runs (see [`color`](super::color)). Sky light meets
-//! every filter by its dim alone and stays white.
+//! light on to component runs (see [`color`](super::color)).
+//!
+//! # Sky light colour
+//!
+//! A coarse chunk runs sky light three times, once for each colour
+//! component, where a filter cell with a colour lies in its cells or its
+//! walk passed one. Each cell then mixes the three into its level and its
+//! sky light colour, as at level 0 (see [`color`](super::color)). Any other
+//! chunk runs sky light once, meeting each filter by its dim, and its sky
+//! light stays white. The walk tells a filter with a colour by the drops of
+//! a column, which then differ by component.
+//!
+//! A chunk whose faces see a sky light colour other than white needs a slot,
+//! since a tag without one holds no sky light colour. It holds the one sky
+//! light colour in the sky entry of the slot, or a colour slot of sky light
+//! colour where its faces see more than one. A chunk without a slot shows
+//! white sky light. A chunk with a slot and no colour slot of sky light
+//! colour shows the most common sky light colour among the cells its faces
+//! read, at the sky light level of its tag or brighter.
 //!
 //! The light is plausible, not exact. A lamp, or a shaft one voxel wide, shows
 //! only if the sample of a cell lands on it. The underside of a floating solid
@@ -132,7 +149,9 @@ use std::thread::LocalKey;
 use bevy::platform::time::Instant;
 use bevy::prelude::*;
 
-use super::color::{unpack, EmissionTable, RunMixer, COMPONENT_COLORS, WHITE};
+use super::color::{
+    unpack, ComponentMixer, EmissionTable, RunMixer, COMPONENT_COLORS, WHITE,
+};
 use super::config::{LightPrecision, LightShape};
 use super::faces::Face;
 use super::filter::{hand_off_rounds, rounds_in_cells, FilterTable, Pass};
@@ -182,6 +201,10 @@ pub(crate) struct CoarseSolved<I> {
     pub bytes: Option<Box<[u8]>>,
     /// The light colour the chunk shows.
     pub color: CoarseColor,
+    /// The sky light colour the chunk shows, white in a chunk that ran sky
+    /// light once. Its `tag` is always white, since a tag without a slot
+    /// holds no sky light colour.
+    pub sky_color: CoarseColor,
     /// The materials the light of the chunk read, each once: those of its
     /// opaque cells and its filter cells, and the translucent materials its
     /// walk passed. A change to the emissive list or to the light filters
@@ -287,7 +310,8 @@ impl<I: Copy + PartialEq> CoarseTask<I> {
         let precision = settings.precision;
         let mut cells = Cells::of(chunk, &settings.emission, &settings.filters);
 
-        let sky = match (self.walk, &settings.sky_scale) {
+        let counters = &settings.counters;
+        let (sky, sky_colors) = match (self.walk, &settings.sky_scale) {
             (Some(walk), Some(sky_scale)) => {
                 let answer = walk.answer(&cells.top_open(), settings);
                 for material in &answer.materials {
@@ -297,26 +321,28 @@ impl<I: Copy + PartialEq> CoarseTask<I> {
                 }
                 let reach = sky_scale.reach();
                 let scale = LevelScale::coarse(reach, width, precision);
-                let direct = cells.direct_sky(&answer, width, reach, scale.reach());
-                if direct.joining.is_empty() && direct.lit == cells.open {
-                    lit_levels(&direct.lit, precision.top())
-                } else if direct.joining.is_empty()
-                    && direct.lit.iter().all(|column| *column == 0)
-                {
-                    vec![0; SLOT_TEXELS]
+                let run = |component| {
+                    cells.sky_run(
+                        &answer,
+                        (width, reach),
+                        &scale,
+                        settings.shape,
+                        component,
+                    )
+                };
+                let colored = cells.filters.iter().any(|(filter, _)| filter.is_colored())
+                    || answer.passes_color();
+                if colored {
+                    counters.sky_component_runs.fetch_add(3, Ordering::Relaxed);
+                    let runs = [0, 1, 2].map(|component| run(Some(component)));
+                    let (levels, colors) = mixed_components(&runs, precision);
+                    (levels, Some(colors))
                 } else {
-                    let pass = |filter: &LightFilter| Pass::by_dim(filter, reach);
-                    let run = CellRun {
-                        lit: Some(&direct.lit),
-                        joining: &direct.joining,
-                        ..cells.run(&pass)
-                    };
-                    spread(&run, &scale, settings.shape).0
+                    (run(None), None)
                 }
             }
-            _ => vec![0; SLOT_TEXELS],
+            _ => (vec![0; SLOT_TEXELS], None),
         };
-        let counters = &settings.counters;
         let colors = cells.light_colors();
         let (voxel, cell_colors) = if cells.lamps.is_empty() {
             (vec![0; SLOT_TEXELS], None)
@@ -344,7 +370,11 @@ impl<I: Copy + PartialEq> CoarseTask<I> {
         };
 
         let bytes = cells.slot_bytes(&sky, &voxel, precision);
-        let seen = cells.faces_see(&bytes, precision, cell_colors.as_deref());
+        let seen = cells.faces_see(
+            &bytes,
+            precision,
+            (cell_colors.as_deref(), sky_colors.as_deref()),
+        );
         let color = match &cell_colors {
             None => CoarseColor::default(),
             Some(cell_colors) => CoarseColor {
@@ -358,6 +388,19 @@ impl<I: Copy + PartialEq> CoarseTask<I> {
                     .then(|| cells.color_slot_bytes(cell_colors)),
             },
         };
+        let sky_color = match &sky_colors {
+            None => CoarseColor::default(),
+            Some(sky_colors) => CoarseColor {
+                tag: WHITE,
+                entry: match seen.sky_color {
+                    Seen::One(color) => color,
+                    Seen::Mixed => seen.sky_fallback,
+                    Seen::Nothing => WHITE,
+                },
+                bytes: (settings.routed && seen.sky_color == Seen::Mixed)
+                    .then(|| color_bytes(sky_colors)),
+            },
+        };
         counters.coarse_solves.fetch_add(1, Ordering::Relaxed);
         counters
             .coarse_nanos
@@ -367,6 +410,7 @@ impl<I: Copy + PartialEq> CoarseTask<I> {
             precision,
             bytes: (settings.routed && seen.needs_slot).then_some(bytes),
             color,
+            sky_color,
             materials: cells.materials.into_boxed_slice(),
             settings: self.settings,
         }
@@ -399,6 +443,49 @@ struct CoarseFacesSee {
     /// The light colour the tag holds without a slot, as
     /// [`CoarseColor::tag`] describes.
     fallback: u16,
+    /// The packed sky light colours the faces see. It is [`Seen::Nothing`]
+    /// in a chunk that ran sky light once.
+    sky_color: Seen<u16>,
+    /// The most common sky light colour among the cells the faces read, at
+    /// the sky light level of the tag or brighter. The entry of a chunk with
+    /// a slot and no sky colour slot holds it.
+    sky_fallback: u16,
+}
+
+/// The light colours of one kind that the faces of a coarse chunk see, with
+/// how many of the cells they read hold each colour at each level.
+#[derive(Default)]
+struct SeenColors {
+    seen: Seen<u16>,
+    by_color: Vec<(u16, Box<[u32; 256]>)>,
+}
+
+impl SeenColors {
+    /// Counts a cell read that holds `packed` at `level`.
+    fn add(&mut self, packed: u16, level: u8) {
+        self.seen = self.seen.join(Seen::One(packed));
+        let at = self.by_color.iter().position(|(held, _)| *held == packed);
+        let at = at.unwrap_or_else(|| {
+            self.by_color.push((packed, Box::new([0; 256])));
+            self.by_color.len() - 1
+        });
+        self.by_color[at].1[level as usize] += 1;
+    }
+
+    /// Returns the most common colour among the cells read at `level` or
+    /// brighter. A tie goes to the lowest packed colour. At level 0 no cell
+    /// counts, and the answer is white.
+    fn most_common(&self, level: u8) -> u16 {
+        self.by_color
+            .iter()
+            .map(|(packed, counts)| {
+                let count: u32 = counts[level as usize..].iter().sum();
+                (count, std::cmp::Reverse(*packed))
+            })
+            .filter(|(count, _)| *count > 0 && level > 0)
+            .max()
+            .map_or(WHITE, |(_, packed)| packed.0)
+    }
 }
 
 /// The voxel light colour of a colour component run: its colour component
@@ -641,12 +728,7 @@ impl<I: Copy + PartialEq> Cells<I> {
     /// that an emissive cell holds the light colour it gives off. The edges
     /// and corners of the shell are left at 0.
     fn color_slot_bytes(&self, colors: &[u16]) -> Box<[u8]> {
-        let mut bytes = vec![0; SLOT_TEXELS * COLOR_TEXEL_BYTES].into_boxed_slice();
-        for (texel, color) in colors.iter().enumerate() {
-            if *color != WHITE {
-                put_color(&mut bytes, texel, *color);
-            }
-        }
+        let mut bytes = color_bytes(colors);
         for lamp in &self.lamps {
             put_color(&mut bytes, cell_index(lamp.cell), lamp.color);
         }
@@ -665,9 +747,9 @@ impl<I: Copy + PartialEq> Cells<I> {
         top
     }
 
-    /// Returns the cells with direct sky, padding included, given the answer
-    /// of the walk above the chunk. A padding column takes the answer of the
-    /// interior column beside it.
+    /// Returns the cells with direct sky of colour component `component`,
+    /// padding included, given the answer of the walk above the chunk. A
+    /// padding column takes the answer of the interior column beside it.
     ///
     /// Direct sky falls down each column the walk found clear to the first
     /// opaque cell. Each cell of a column starts from the drop the walk
@@ -675,13 +757,16 @@ impl<I: Copy + PartialEq> Cells<I> {
     /// cell down to itself, its own included. The sum is rounded once, by
     /// [`rounds_in_cells`] for sky light of `reach`. A cell of no rounds is
     /// lit, and a cell of more joins the light at the end of its round, up to
-    /// `last`, the reach of the box.
+    /// `last`, the reach of the box. A column stops where a filter blocks
+    /// the component.
+    ///
+    /// Where no filter has a colour, every component drops by the dim of the
+    /// filters, so any component serves the one run of sky light.
     fn direct_sky(
         &self,
         walk: &WalkAnswer<I>,
-        width: u32,
-        reach: u32,
-        last: u32,
+        (width, reach, last): (u32, u32, u32),
+        component: usize,
     ) -> DirectCells {
         let mut lit = vec![0; SIDE * SIDE];
         let mut joining: Vec<(u32, Vec<u64>)> = Vec::new();
@@ -695,13 +780,13 @@ impl<I: Copy + PartialEq> Cells<I> {
                 let mut drop = walk
                     .drops
                     .as_ref()
-                    .map_or(0.0, |drops| drops[column(ix, iz)]);
+                    .map_or(0.0, |drops| drops[column(ix, iz)][component]);
                 for y in (0..SIDE).rev() {
                     if !self.is_open(x, y, z) {
                         break;
                     }
                     if let Some(filter) = self.filter_at(x, y, z) {
-                        drop += filter.dim_levels() * width as f32;
+                        drop += filter.drops()[component] * width as f32;
                     }
                     let rounds = rounds_in_cells(drop, reach, width);
                     if rounds == 0 {
@@ -726,6 +811,43 @@ impl<I: Copy + PartialEq> Cells<I> {
         DirectCells { lit, joining }
     }
 
+    /// Returns the sky light levels of the cells in slot order, from one run
+    /// of sky light of `reach` in cells `width` voxels wide.
+    ///
+    /// With a `component`, it runs the component run of that colour
+    /// component: direct sky falls by the drops of that component, and each
+    /// filter cell delays the run by the drop of that component, or closes
+    /// where the filter blocks it. With none, it runs the one run of a chunk
+    /// whose cells and walk hold no filter with a colour, which meets every
+    /// filter by its dim.
+    fn sky_run(
+        &self,
+        walk: &WalkAnswer<I>,
+        (width, reach): (u32, u32),
+        scale: &LevelScale,
+        shape: LightShape,
+        component: Option<usize>,
+    ) -> Vec<u8> {
+        let direct =
+            self.direct_sky(walk, (width, reach, scale.reach()), component.unwrap_or(0));
+        if direct.joining.is_empty() && direct.lit == self.open {
+            return lit_levels(&direct.lit, scale.precision().top());
+        }
+        if direct.joining.is_empty() && direct.lit.iter().all(|column| *column == 0) {
+            return vec![0; SLOT_TEXELS];
+        }
+        let pass = |filter: &LightFilter| match component {
+            Some(component) => Pass::of_component(filter, component, reach),
+            None => Pass::by_dim(filter, reach),
+        };
+        let run = CellRun {
+            lit: Some(&direct.lit),
+            joining: &direct.joining,
+            ..self.run(&pass)
+        };
+        spread(&run, scale, shape).0
+    }
+
     /// The bytes of the chunk's slot, in the format of `precision`: each
     /// cell's sky light and voxel light, a lamp marker in each emissive cell,
     /// and the shell's edges and corners left at 0.
@@ -748,23 +870,28 @@ impl<I: Copy + PartialEq> Cells<I> {
     }
 
     /// Returns what the faces of the chunk read from `bytes`, a slot in the
-    /// format of `precision`, and from `colors`.
+    /// format of `precision`, and from `colors` and `sky_colors`.
     ///
     /// `colors` holds the packed light colour of the voxel light of each
     /// cell, in slot order. It is `None` in a chunk whose emissive cells all
-    /// give white, and then no light colour is read.
+    /// give white, and then no light colour is read. `sky_colors` holds the
+    /// packed sky light colour of each cell the same way, and is `None` in a
+    /// chunk that ran sky light once.
     ///
     /// Faces read the open cells, filter cells included, that touch one of
     /// the opaque cells of the chunk by a face, an edge or a corner, as at
-    /// level 0, padding included.
-    /// A chunk with no such cell reads all its open interior cells. The chunk
-    /// needs a slot when its faces see more than one level or more than one
-    /// light colour, or when one of its emissive cells touches an open cell.
+    /// level 0, padding included. A chunk with no such cell reads all its
+    /// open interior cells. The chunk needs a slot in these cases:
+    ///
+    /// - Its faces see more than one level, or more than one light colour.
+    /// - Its faces see a sky light colour other than white, which a tag
+    ///   without a slot can't hold.
+    /// - One of its emissive cells touches an open cell.
     fn faces_see(
         &self,
         bytes: &[u8],
         precision: LightPrecision,
-        colors: Option<&[u16]>,
+        (colors, sky_colors): (Option<&[u16]>, Option<&[u16]>),
     ) -> CoarseFacesSee {
         let interior = ALL_CELLS & !1 & !(1 << (SIDE - 1));
         let solid = |x: usize, y: usize| -> u64 {
@@ -777,10 +904,8 @@ impl<I: Copy + PartialEq> Cells<I> {
         };
         let mut sky = [0u32; 256];
         let mut voxel = [0u32; 256];
-        let mut color = Seen::Nothing;
-        // For each light colour, how many of the cells read hold it at each
-        // voxel light level.
-        let mut by_color: Vec<(u16, Box<[u32; 256]>)> = Vec::new();
+        let mut seen_colors = SeenColors::default();
+        let mut seen_sky_colors = SeenColors::default();
         let mut count = |cells: &dyn Fn(usize, usize) -> u64| {
             let mut any = false;
             for y in 0..SIDE {
@@ -794,17 +919,12 @@ impl<I: Copy + PartialEq> Cells<I> {
                         sky[sky_level as usize] += 1;
                         voxel[voxel_level as usize] += 1;
                         any = true;
-                        let Some(colors) = colors.filter(|_| voxel_level > 0) else {
-                            continue;
-                        };
-                        let packed = colors[cell];
-                        color = color.join(Seen::One(packed));
-                        let at = by_color.iter().position(|(held, _)| *held == packed);
-                        let at = at.unwrap_or_else(|| {
-                            by_color.push((packed, Box::new([0; 256])));
-                            by_color.len() - 1
-                        });
-                        by_color[at].1[voxel_level as usize] += 1;
+                        if let Some(colors) = colors.filter(|_| voxel_level > 0) {
+                            seen_colors.add(colors[cell], voxel_level);
+                        }
+                        if let Some(colors) = sky_colors.filter(|_| sky_level > 0) {
+                            seen_sky_colors.add(colors[cell], sky_level);
+                        }
                     }
                 }
             }
@@ -855,32 +975,40 @@ impl<I: Copy + PartialEq> Cells<I> {
             if colors.is_none() {
                 break;
             }
-            color = color.join(Seen::One(touching.color));
+            seen_colors.seen = seen_colors.seen.join(Seen::One(touching.color));
         }
         let levels =
             |counts: &[u32; 256]| counts.iter().filter(|count| **count > 0).count();
-        let needs_slot =
-            lamp || levels(&sky) > 1 || levels(&voxel) > 1 || color == Seen::Mixed;
-        let tenth = brightest_tenth(&voxel);
-        // The most common light colour among the cells at the voxel light
-        // level of the tag or brighter. A tie goes to the lowest packed
-        // colour. At level 0 no cell counts, and the tag shows white.
-        let fallback = by_color
-            .iter()
-            .map(|(packed, counts)| {
-                let count: u32 = counts[tenth as usize..].iter().sum();
-                (count, std::cmp::Reverse(*packed))
-            })
-            .filter(|(count, _)| *count > 0 && tenth > 0)
-            .max()
-            .map_or(WHITE, |(_, packed)| packed.0);
+        let sky_color = seen_sky_colors.seen;
+        let needs_slot = lamp
+            || levels(&sky) > 1
+            || levels(&voxel) > 1
+            || seen_colors.seen == Seen::Mixed
+            || !matches!(sky_color, Seen::Nothing | Seen::One(WHITE));
+        let (sky_tenth, tenth) = (brightest_tenth(&sky), brightest_tenth(&voxel));
         CoarseFacesSee {
-            levels: (brightest_tenth(&sky), tenth),
+            levels: (sky_tenth, tenth),
             needs_slot,
-            color,
-            fallback,
+            color: seen_colors.seen,
+            fallback: seen_colors.most_common(tenth),
+            sky_color,
+            sky_fallback: seen_sky_colors.most_common(sky_tenth),
         }
     }
+}
+
+/// Returns the bytes of a colour slot holding `colors`, the packed colour of
+/// each cell in slot order, with the edges and corners of its shell left at
+/// 0.
+fn color_bytes(colors: &[u16]) -> Box<[u8]> {
+    let mut bytes = vec![0; SLOT_TEXELS * COLOR_TEXEL_BYTES].into_boxed_slice();
+    for (texel, color) in colors.iter().enumerate() {
+        if *color != WHITE {
+            put_color(&mut bytes, texel, *color);
+        }
+    }
+    clear_shell_edges(&mut bytes, COLOR_TEXEL_BYTES);
+    bytes
 }
 
 /// Sets the edges and corners of the shell to 0 in `bytes`, a slot or a
@@ -999,6 +1127,30 @@ fn spread_colors<I: Copy + PartialEq>(
         }
     }
     (levels, packed)
+}
+
+/// Returns the sky light level and the packed sky light colour of each cell
+/// in slot order, from the three component runs `runs` of red, green and
+/// blue, with levels in steps of `precision`.
+///
+/// The level of a cell is the highest of the three, and its colour the three
+/// mixed by the fixed mixing curve, through a [`ComponentMixer`], as at level
+/// 0. A cell that no run lights holds white.
+fn mixed_components(
+    runs: &[Vec<u8>; 3],
+    precision: LightPrecision,
+) -> (Vec<u8>, Vec<u16>) {
+    let mixer = ComponentMixer::new(precision);
+    let mut levels = vec![0; SLOT_TEXELS];
+    let mut colors = vec![WHITE; SLOT_TEXELS];
+    for texel in 0..SLOT_TEXELS {
+        let (top, color) = mixer.mix([runs[0][texel], runs[1][texel], runs[2][texel]]);
+        if top > 0 {
+            levels[texel] = top;
+            colors[texel] = color;
+        }
+    }
+    (levels, colors)
 }
 
 /// The brightest level that, with every brighter one, makes up at least a
@@ -1351,8 +1503,8 @@ fn run_in<R: Row>(
 /// as much as it would at level 0. A position whose fill hint is a
 /// translucent material adds its filter once for each voxel of its height,
 /// `32 × width`, and costs no lookups. The drops of a column add up in
-/// levels, and the chunk rounds them once with its own filter cells (see
-/// [`Cells::direct_sky`]). Coloured filters drop by their dim alone.
+/// levels, one sum for each colour component, and the chunk rounds them once
+/// with its own filter cells (see [`Cells::direct_sky`]).
 ///
 /// It walks as many columns as [`WALK_BUDGET`] lookups carry: each column
 /// alone if it can, and otherwise one column in the middle of each square
@@ -1388,12 +1540,41 @@ struct WalkRow {
 pub(crate) struct WalkAnswer<I> {
     /// The interior columns sky light falls into, bit `z` of word `x`.
     clear: Columns,
-    /// The levels the light filters above the chunk drop the sky light of
-    /// each interior column by, at [`column`], or `None` where they drop
-    /// none.
-    drops: Option<Box<[f32]>>,
+    /// The levels the light filters above the chunk drop the red, green and
+    /// blue sky light of each interior column by, at [`column`], or `None`
+    /// where they drop none. A component that a filter blocks drops by
+    /// infinity.
+    drops: Option<Box<[[f32; 3]]>>,
     /// The translucent materials the walk passed, each once.
     materials: Vec<I>,
+}
+
+impl<I> WalkAnswer<I> {
+    /// Returns whether some column sky light falls into drops its colour
+    /// components by different levels, so that it passed a light filter
+    /// with a colour.
+    ///
+    /// Filters whose colours cancel, such as red over cyan, drop every
+    /// component alike, and read as no colour.
+    fn passes_color(&self) -> bool {
+        let Some(drops) = &self.drops else {
+            return false;
+        };
+        (0..CHUNK).any(|x| {
+            (0..CHUNK).any(|z| {
+                let [red, green, blue] = drops[column(x, z)];
+                self.clear[x] >> z & 1 == 1 && (red != green || red != blue)
+            })
+        })
+    }
+}
+
+/// Adds to `drops` the drop of each colour component through `voxels`
+/// voxels of `filter`.
+fn add_drops(drops: &mut [f32; 3], filter: &LightFilter, voxels: f32) {
+    for (drop, by) in drops.iter_mut().zip(filter.drops()) {
+        *drop += by * voxels;
+    }
 }
 
 /// The index of interior column `x`, `z` in the drops of a [`WalkAnswer`].
@@ -1505,7 +1686,7 @@ impl<I: Copy + PartialEq> CoarseWalk<I> {
             }
         };
         let mut blocked = false;
-        let mut hinted = 0.0;
+        let mut hinted = [0.0; 3];
         for hint in &self.regions {
             let FillHint::Uniform(voxel) = hint else {
                 continue;
@@ -1513,16 +1694,17 @@ impl<I: Copy + PartialEq> CoarseWalk<I> {
             match (voxel, filters.filter_of(voxel)) {
                 (WorldVoxel::Solid(material), Some(filter)) => {
                     note(*material);
-                    hinted += filter.dim_levels() * (CHUNK_SIZE_I * self.width) as f32;
+                    let voxels = (CHUNK_SIZE_I * self.width) as f32;
+                    add_drops(&mut hinted, &filter, voxels);
                 }
                 _ => blocked |= voxel.is_solid(),
             }
         }
-        let answer = |clear, drops: Vec<f32>, materials| WalkAnswer {
+        let answer = |clear, drops: Vec<[f32; 3]>, materials| WalkAnswer {
             clear,
             drops: drops
                 .iter()
-                .any(|drop| *drop > 0.0)
+                .any(|drop| drop.iter().any(|component| *component > 0.0))
                 .then(|| drops.into_boxed_slice()),
             materials,
         };
@@ -1576,7 +1758,7 @@ impl<I: Copy + PartialEq> CoarseWalk<I> {
                     match (voxel, filters.filter_of(&voxel)) {
                         (WorldVoxel::Solid(material), Some(filter)) => {
                             note(material);
-                            drop += filter.dim_levels() * step as f32;
+                            add_drops(&mut drop, &filter, step as f32);
                             true
                         }
                         _ => !voxel.is_solid(),
@@ -1812,7 +1994,7 @@ mod tests {
         // Three rows of water 2 voxels each: 6 voxels at 0.2 levels each.
         let drops = answer.drops.expect("drops");
         assert!(
-            drops.iter().all(|drop| (drop - 1.2).abs() < 1e-4),
+            drops.iter().flatten().all(|drop| (drop - 1.2).abs() < 1e-4),
             "{drops:?}"
         );
     }
@@ -1835,7 +2017,10 @@ mod tests {
         // 64 voxels of water at 0.2 levels each.
         let drops = answer.drops.expect("drops");
         assert!(
-            drops.iter().all(|drop| (drop - 12.8).abs() < 1e-3),
+            drops
+                .iter()
+                .flatten()
+                .all(|drop| (drop - 12.8).abs() < 1e-3),
             "{drops:?}"
         );
 
@@ -1903,5 +2088,112 @@ mod tests {
         let before = color_of(&solved, UVec3::new(4, 16, 16));
         assert_eq!(before, unpack(WHITE));
         assert!(settings.counters.component_runs.load(Ordering::Relaxed) > 0);
+    }
+
+    /// Solves `chunk` under the walk `walk`, and returns the light and the
+    /// sky component runs it ran.
+    fn solve_counting(
+        walk: CoarseWalk<u8>,
+        chunk: &ChunkData<u8>,
+    ) -> (CoarseSolved<u8>, u64) {
+        let settings = settings();
+        let solved = CoarseTask {
+            settings: settings.clone(),
+            walk: Some(walk),
+        }
+        .solve(chunk);
+        let runs = settings.counters.sky_component_runs.load(Ordering::Relaxed);
+        (solved, runs)
+    }
+
+    /// The sky light colour of the padded cell `cell`.
+    fn sky_color_of(solved: &CoarseSolved<u8>, cell: UVec3) -> LinearRgba {
+        let packed = match &solved.sky_color.bytes {
+            Some(bytes) => crate::light::slot::color_texel_at(bytes, cell_index(cell)),
+            None => solved.sky_color.entry,
+        };
+        unpack(packed)
+    }
+
+    fn is_red(color: LinearRgba) -> bool {
+        color.red > 2.0 * color.green && (color.green - color.blue).abs() < 0.01
+    }
+
+    #[test]
+    fn a_coarse_chunk_runs_sky_light_once_where_no_coloured_filter_is_in_its_cells_or_walk(
+    ) {
+        let (solved, runs) = solve_counting(open_sky(), &chunk(layer(DIM_GLASS, 20, 20)));
+
+        assert_eq!(runs, 0);
+        assert_eq!(sky_color_of(&solved, UVec3::new(16, 8, 16)), unpack(WHITE));
+        assert!(solved.sky_color.bytes.is_none());
+    }
+
+    #[test]
+    fn a_coarse_chunk_under_a_coloured_filter_cell_runs_three_sky_runs_and_takes_its_colour(
+    ) {
+        let (solved, runs) = solve_counting(open_sky(), &chunk(layer(RED_GLASS, 20, 20)));
+
+        assert_eq!(runs, 3);
+        let below = UVec3::new(16, 8, 16);
+        assert!(levels(&solved, below).0 > 0);
+        assert!(
+            is_red(sky_color_of(&solved, below)),
+            "{:?}",
+            sky_color_of(&solved, below)
+        );
+        // The faces see one sky colour other than white, which only a slot
+        // shows.
+        assert!(solved.bytes.is_some());
+    }
+
+    /// Red glass from y = 66 to 71, just above the chunk at the origin.
+    fn red_glass_just_above(position: IVec3) -> WorldVoxel<u8> {
+        if (66..72).contains(&position.y) {
+            WorldVoxel::Solid(RED_GLASS)
+        } else {
+            WorldVoxel::Air
+        }
+    }
+
+    #[test]
+    fn a_coarse_chunk_whose_walk_passes_a_coloured_filter_runs_three_sky_runs() {
+        let walk = walk(|_| FillHint::Unknown, red_glass_just_above);
+        let (solved, runs) = solve_counting(walk, &chunk(layer(STONE, 0, 0)));
+
+        assert_eq!(runs, 3);
+        let cell = UVec3::new(16, 16, 16);
+        assert!(levels(&solved, cell).0 > 0);
+        assert!(is_red(sky_color_of(&solved, cell)));
+        assert!(solved.materials.contains(&RED_GLASS));
+    }
+
+    /// Stone below padded cell y = 4, and a pane of red glass at cell y = 20
+    /// over the cells with x below 17.
+    fn half_red(cell: UVec3) -> WorldVoxel<u8> {
+        if cell.y < 4 {
+            WorldVoxel::Solid(STONE)
+        } else if cell.y == 20 && cell.x < 17 {
+            WorldVoxel::Solid(RED_GLASS)
+        } else {
+            WorldVoxel::Air
+        }
+    }
+
+    #[test]
+    fn a_coarse_chunk_keeps_sky_colour_cell_by_cell() {
+        let (solved, _) = solve_counting(open_sky(), &chunk(half_red));
+
+        assert!(solved.sky_color.bytes.is_some(), "a sky colour slot");
+        let under = UVec3::new(4, 4, 16);
+        assert!(
+            is_red(sky_color_of(&solved, under)),
+            "{:?}",
+            sky_color_of(&solved, under)
+        );
+        assert_eq!(sky_color_of(&solved, UVec3::new(30, 4, 16)), unpack(WHITE));
+        // The cell above the glass takes sky light before the glass colours
+        // it.
+        assert_eq!(sky_color_of(&solved, UVec3::new(4, 24, 16)), unpack(WHITE));
     }
 }

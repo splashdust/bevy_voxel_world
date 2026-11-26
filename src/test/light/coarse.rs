@@ -1248,3 +1248,125 @@ fn a_change_of_a_light_filter_solves_again_exactly_the_coarse_chunks_that_noted_
     assert_eq!(coarse_solves(&app), solves + noting as u64);
     assert_eq!(light_at(&mut app, FAR_FROM_LAMP), far);
 }
+
+// --- Sky light colour -------------------------------------------------------
+
+/// Red glass that drops no light: `srgb(1.0, 0.5, 0.5)`.
+const RED_GLASS: u8 = 11;
+
+fn red_glass() -> Vec<(u8, Translucency)> {
+    let red = LightFilter::dim(0.0).with_color(Color::srgb(1.0, 0.5, 0.5));
+    vec![(RED_GLASS, Translucency::blended().with_light_filter(red))]
+}
+
+/// The slab and shaft of [`slab_and_shaft`] with a pane of [`RED_GLASS`]
+/// where [`glass_over_slab`] puts its pane of glass.
+fn red_glass_over_slab(p: IVec3) -> WorldVoxel {
+    match glass_over_slab(p) {
+        WorldVoxel::Solid(DIM_GLASS) => WorldVoxel::Solid(RED_GLASS),
+        voxel => voxel,
+    }
+}
+
+fn red_glass_world() -> CoarseWorld {
+    CoarseWorld {
+        scene: Arc::new(red_glass_over_slab),
+        translucent: red_glass(),
+        ..default()
+    }
+}
+
+fn sky_color_at(app: &mut App, position: IVec3) -> LinearRgba {
+    light_at(app, position)
+        .unwrap_or_else(|| panic!("no light at {position}"))
+        .sky_color
+}
+
+fn is_red(color: LinearRgba) -> bool {
+    color.red > 1.5 * color.green && (color.green - color.blue).abs() < 0.02
+}
+
+#[test]
+fn a_coarse_chunk_keeps_sky_colour_cell_by_cell_and_flags_it_in_bit_28() {
+    let mut app = emission_app(red_glass_world());
+    until_still(&mut app);
+
+    let tag = tag_of(&mut app, ABOVE).unwrap();
+    let flags = HAS_SLOT | 1 << 28;
+    assert_eq!(tag & flags, flags, "tag {tag:#x}");
+    assert!(sky_at(&mut app, UNDER_GLASS) > 0.0);
+    let under = sky_color_at(&mut app, UNDER_GLASS);
+    assert!(is_red(under), "{under:?} under the red glass");
+    // The open ground beside the slab, in the same chunk, reads white.
+    let beside = IVec3::new(110, 4, 50);
+    assert_eq!(sky_at(&mut app, beside), 15.0);
+    assert_eq!(sky_color_at(&mut app, beside), LinearRgba::WHITE);
+}
+
+/// [`red_glass_over_slab`] with a roof near the origin that shades a
+/// level-0 chunk, which then needs a slot.
+fn red_glass_and_roof(p: IVec3) -> WorldVoxel {
+    let roof =
+        (8..16).contains(&p.x) && (12..14).contains(&p.y) && (8..16).contains(&p.z);
+    if roof {
+        WorldVoxel::Solid(STONE)
+    } else {
+        red_glass_over_slab(p)
+    }
+}
+
+#[test]
+fn a_coarse_chunk_without_a_slot_shows_white_sky_light() {
+    // The world has one slot, which the shaded level-0 chunk nearer the
+    // camera takes.
+    let mut app = emission_app(CoarseWorld {
+        scene: Arc::new(red_glass_and_roof),
+        light: LightPropagation {
+            sky_fill: None,
+            slot_capacity: 1,
+            ..default()
+        },
+        ..red_glass_world()
+    });
+    until_still(&mut app);
+
+    let tag = tag_of(&mut app, ABOVE).unwrap();
+    assert_eq!(tag & (HAS_SLOT | 1 << 28), 0, "tag {tag:#x}");
+    assert_eq!(sky_color_at(&mut app, UNDER_GLASS), LinearRgba::WHITE);
+}
+
+/// [`high_roof`] with its roof of [`RED_GLASS`] in place of stone.
+fn high_red_roof(p: IVec3) -> WorldVoxel {
+    let roof =
+        (64..96).contains(&p.x) && (80..88).contains(&p.y) && (0..32).contains(&p.z);
+    if roof {
+        WorldVoxel::Solid(RED_GLASS)
+    } else {
+        high_roof(p)
+    }
+}
+
+#[test]
+fn a_coarse_chunk_with_no_mesh_reads_the_sky_colour_of_the_glass_above() {
+    let mut app = meshing_app();
+    app.add_plugins(VoxelWorldPlugin::with_config(CoarseWorld {
+        scene: Arc::new(high_red_roof),
+        translucent: red_glass(),
+        ..default()
+    }))
+    .add_systems(Startup, spawn_camera::<CoarseWorld>);
+    let empty = ChunkKey::new(IVec3::new(2, 0, 0), 1);
+    update_until(&mut app, "the empty coarse chunk to publish", |app| {
+        app.world_mut()
+            .run_system_once(move |voxel_world: VoxelWorld<CoarseWorld>| {
+                voxel_world.get_chunk_data(empty).is_some()
+            })
+            .unwrap()
+    });
+
+    // The red component passes the glass whole, so the sky reads 15.
+    assert_eq!(sky_at(&mut app, UNDER_ROOF), 15.0);
+    let under = sky_color_at(&mut app, UNDER_ROOF);
+    assert!(is_red(under), "{under:?} under the red roof");
+    assert_eq!(sky_color_at(&mut app, OPEN_COLUMN), LinearRgba::WHITE);
+}
