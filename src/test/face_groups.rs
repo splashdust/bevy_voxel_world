@@ -1090,6 +1090,37 @@ fn the_material_of_a_world_adds_no_sync_point_to_update() {
     assert_eq!(sync_points_of_update(&mut app), 0);
 }
 
+/// Returns the tick at which `system` last ran in `Update` of `app`. A system
+/// whose run condition is false keeps the tick of its last run.
+fn last_run_in_update<M>(
+    app: &mut App,
+    system: impl IntoSystem<(), (), M>,
+) -> bevy::ecs::change_detection::Tick {
+    let wanted = IntoSystem::into_system(system).system_type();
+    let schedule = app.get_schedule(Update).expect("the app has an `Update`");
+    schedule
+        .systems()
+        .expect("the app has run a frame")
+        .find(|(_, system)| system.system_type() == wanted)
+        .map(|(_, system)| system.get_last_run())
+        .expect("`Update` holds the system")
+}
+
+#[test]
+fn the_warnings_of_the_blended_order_wait_for_a_change() {
+    let mut app = settled(FaceWorld {
+        declared: false,
+        ..default()
+    });
+    let warn = crate::blended_order::warn_of_blended_order::<FaceWorld>;
+    let settled_at = last_run_in_update(&mut app, warn);
+    for _ in 0..5 {
+        app.update();
+    }
+
+    assert_eq!(last_run_in_update(&mut app, warn), settled_at);
+}
+
 mod shadows;
 
 #[cfg(feature = "light_propagation")]

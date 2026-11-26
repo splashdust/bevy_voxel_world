@@ -489,7 +489,7 @@ pub(crate) fn resort_blended_faces<C: VoxelWorldConfig>(
 ///   the prepass, and the default material writes none, so blended faces
 ///   show through opaque walls.
 ///
-/// Finding such a camera costs a query a frame in a world that asks for it.
+/// The system runs only when [`blended_order_may_warn`] says so.
 pub(crate) fn warn_of_blended_order<C: VoxelWorldConfig>(
     materials: Res<WorldMaterials<C>>,
     prepass_cameras: Query<
@@ -524,6 +524,32 @@ pub(crate) fn warn_of_blended_order<C: VoxelWorldConfig>(
             std::any::type_name::<C>(),
         );
     }
+}
+
+/// A camera that has just gained `OrderIndependentTransparencySettings` or a
+/// `DepthPrepass`, and now has both.
+type NewPrepassCamera = (
+    With<OrderIndependentTransparencySettings>,
+    With<DepthPrepass>,
+    Or<(
+        Added<OrderIndependentTransparencySettings>,
+        Added<DepthPrepass>,
+    )>,
+);
+
+/// Returns whether [`warn_of_blended_order`] may have something new to warn
+/// of: the materials of world `C` changed, which hold the blended order and
+/// what the device can run, or a camera gained
+/// `OrderIndependentTransparencySettings` and a `DepthPrepass`.
+///
+/// The warnings depend on nothing else, so the system runs once for each
+/// such change, and a world that never asks for order-independent
+/// transparency pays only this check each frame.
+pub(crate) fn blended_order_may_warn<C: VoxelWorldConfig>(
+    materials: Res<WorldMaterials<C>>,
+    new_prepass_cameras: Query<(), NewPrepassCamera>,
+) -> bool {
+    materials.is_changed() || !new_prepass_cameras.is_empty()
 }
 
 /// Marks `Mesh3d` changed on every blended child of the chunks of each

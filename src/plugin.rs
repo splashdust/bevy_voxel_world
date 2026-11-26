@@ -7,7 +7,10 @@ use bevy::render::render_resource::AsBindGroup;
 use bevy::{asset::load_internal_asset, ecs::system::EntityCommands, prelude::*};
 
 use crate::{
-    blended_order::{resort_blended_faces, warn_of_blended_order, ResortsPerFrame},
+    blended_order::{
+        blended_order_may_warn, resort_blended_faces, warn_of_blended_order,
+        ResortsPerFrame,
+    },
     chunk::Chunk,
     chunk_lifecycle::ChunkLifecycle,
     configuration::{DefaultWorld, VoxelWorldConfig},
@@ -807,7 +810,10 @@ where
                     PostUpdate,
                     resort_blended_faces::<C>.after(TransformSystems::Propagate),
                 )
-                .add_systems(Update, warn_of_blended_order::<C>);
+                .add_systems(
+                    Update,
+                    warn_of_blended_order::<C>.run_if(blended_order_may_warn::<C>),
+                );
             #[cfg(feature = "sub_grids")]
             app.add_systems(
                 PostUpdate,
