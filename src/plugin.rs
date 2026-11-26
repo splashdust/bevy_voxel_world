@@ -237,6 +237,11 @@ pub(crate) fn add_material_path<C: VoxelWorldConfig, M: Material>(
             .before(assign_material),
     );
     app.insert_resource(WorldMaterial::<C, M>::new(handle, make_variant));
+    app.add_systems(
+        Update,
+        Internals::<C>::follow_blended_shadows
+            .run_if(resource_changed::<WorldMaterials<C>>),
+    );
     app.add_systems(Last, Internals::<C>::mirror_mesh_tags);
 }
 
@@ -247,6 +252,8 @@ fn default_material_variant(
 ) -> DefaultVoxelMaterial {
     let mut variant = material.clone();
     variant.base.alpha_mode = alpha_mode;
+    variant.extension.cutout =
+        matches!(alpha_mode, AlphaMode::Mask(_) | AlphaMode::AlphaToCoverage);
     variant
 }
 

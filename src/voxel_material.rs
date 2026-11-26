@@ -9,7 +9,7 @@ use bevy::{
     mesh::{MeshVertexAttribute, MeshVertexBufferLayoutRef, VertexAttributeDescriptor},
     pbr::{
         ExtendedMaterial, MaterialExtension, MaterialExtensionKey,
-        MaterialExtensionPipeline,
+        MaterialExtensionPipeline, MeshPipelineKey,
     },
     prelude::*,
     reflect::TypePath,
@@ -65,6 +65,11 @@ pub const VOXEL_TEXTURE_SHADER_HANDLE: Handle<Shader> =
 pub(crate) const VOXEL_IO_SHADER_HANDLE: Handle<Shader> =
     uuid_handle!("6f0e7d43-1b8a-4c52-9d3e-a2b4c6d8e0f1");
 
+/// The prepass and shadow shader of the cutout variants of the default
+/// material, which masks by the texture array.
+const MASKED_PREPASS_SHADER_HANDLE: Handle<Shader> =
+    uuid_handle!("3c8a1f52-7d4e-4b9a-a6e1-0f2d5c7b9e48");
+
 /// Adds the crate's shaders to `shaders`.
 pub(crate) fn add_shaders(shaders: &mut Assets<Shader>) {
     // An embedded path gives the module its import path.
@@ -74,6 +79,13 @@ pub(crate) fn add_shaders(shaders: &mut Assets<Shader>) {
     );
     shaders
         .insert(VOXEL_IO_SHADER_HANDLE.id(), voxel_io)
+        .unwrap();
+    let masked_prepass = Shader::from_wesl(
+        include_str!("shaders/masked_prepass.wesl"),
+        "embedded://bevy_voxel_world/masked_prepass.wesl",
+    );
+    shaders
+        .insert(MASKED_PREPASS_SHADER_HANDLE.id(), masked_prepass)
         .unwrap();
     #[cfg(feature = "light_propagation")]
     crate::light::material::add_light_shader(shaders);
@@ -94,11 +106,39 @@ pub fn vertex_layout() -> Vec<VertexAttributeDescriptor> {
         ATTRIBUTE_TEX_INDEX.at_shader_location(8),
     ]
 }
+/// The extension of the default material: the texture array of the world.
+///
+/// The `MaterialExtension` impl keeps the prepass and shadows that
+/// `MaterialExtension` turns on by default. The `Material` impl, which turns
+/// the prepass off, doesn't apply to the extended material.
 #[derive(Asset, AsBindGroup, Debug, Clone, Default, TypePath)]
+#[bind_group_data(StandardVoxelMaterialKey)]
 pub(crate) struct StandardVoxelMaterial {
     #[texture(100, dimension = "2d_array")]
     #[sampler(101)]
     pub voxels_texture: Handle<Image>,
+    /// Whether the material draws cutout faces, whose prepass and shadows then
+    /// mask by the texture array. It reaches `specialize` through
+    /// [`StandardVoxelMaterialKey`].
+    pub cutout: bool,
+}
+
+/// The part of [`StandardVoxelMaterial`] that picks its pipeline.
+///
+/// Bevy gives `specialize` this key and not the material. The mesh key alone
+/// can't tell cutout faces from blended ones in a shadow pass, where both may
+/// discard.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct StandardVoxelMaterialKey {
+    cutout: bool,
+}
+
+impl From<&StandardVoxelMaterial> for StandardVoxelMaterialKey {
+    fn from(material: &StandardVoxelMaterial) -> Self {
+        Self {
+            cutout: material.cutout,
+        }
+    }
 }
 
 impl Material for StandardVoxelMaterial {
@@ -116,24 +156,50 @@ impl MaterialExtension for StandardVoxelMaterial {
         VOXEL_TEXTURE_SHADER_HANDLE.into()
     }
 
+    /// Gives the main pass the vertex layout of the crate, and the prepass of
+    /// cutout faces the masking prepass shader.
+    ///
+    /// The prepass of opaque, blended and multiplied faces keeps the shader of
+    /// `StandardMaterial`, so a blended face that casts a shadow casts a full
+    /// one. Only a prepass that may discard has a fragment shader to replace.
+    /// The deferred prepass keeps the shader of `StandardMaterial` too, since
+    /// the default material draws forward.
     fn specialize(
         _pipeline: &MaterialExtensionPipeline,
         descriptor: &mut RenderPipelineDescriptor,
         layout: &MeshVertexBufferLayoutRef,
-        _key: MaterialExtensionKey<Self>,
+        key: MaterialExtensionKey<Self>,
     ) -> Result<(), SpecializedMeshPipelineError> {
-        if descriptor
+        let prepass = descriptor
             .vertex
             .shader_defs
-            .contains(&ShaderDefVal::Bool("PREPASS_PIPELINE".into(), true))
-        {
+            .contains(&ShaderDefVal::Bool("PREPASS_PIPELINE".into(), true));
+        if !prepass {
+            descriptor.vertex.buffers = vec![layout.0.get_layout(&vertex_layout())?];
             return Ok(());
         }
-
-        let vertex_layout = layout.0.get_layout(&vertex_layout())?;
-        descriptor.vertex.buffers = vec![vertex_layout];
+        let masks = key.bind_group_data.cutout
+            && key.mesh_key.contains(MeshPipelineKey::MAY_DISCARD)
+            && !key.mesh_key.contains(MeshPipelineKey::DEFERRED_PREPASS);
+        let Some(fragment) = descriptor.fragment.as_mut().filter(|_| masks) else {
+            return Ok(());
+        };
+        fragment.shader = MASKED_PREPASS_SHADER_HANDLE;
+        descriptor.vertex.shader = MASKED_PREPASS_SHADER_HANDLE;
+        descriptor.vertex.buffers = vec![layout.0.get_layout(&masked_prepass_layout())?];
         Ok(())
     }
+}
+
+/// The attributes the masking prepass shader reads, at the locations
+/// [`vertex_layout`] gives them.
+fn masked_prepass_layout() -> Vec<VertexAttributeDescriptor> {
+    vec![
+        Mesh::ATTRIBUTE_POSITION.at_shader_location(0),
+        Mesh::ATTRIBUTE_NORMAL.at_shader_location(1),
+        Mesh::ATTRIBUTE_UV_0.at_shader_location(2),
+        ATTRIBUTE_TEX_INDEX.at_shader_location(8),
+    ]
 }
 
 /// The material of worlds that don't call `with_material`.
@@ -180,6 +246,7 @@ pub(crate) fn default_material<C: VoxelWorldConfig>(
         },
         extension: StandardVoxelMaterial {
             voxels_texture: loading_texture.handle.clone(),
+            cutout: false,
         },
     };
 

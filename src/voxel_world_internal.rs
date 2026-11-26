@@ -2,7 +2,10 @@
 /// Voxel World internals
 /// This module contains the internal systems and resources used to implement bevy_voxel_world.
 ///
-use bevy::{ecs::system::SystemParam, mesh::MeshTag, prelude::*};
+use bevy::{
+    app::PropagateOver, ecs::system::SystemParam, light::NotShadowCaster, mesh::MeshTag,
+    prelude::*,
+};
 use std::{marker::PhantomData, sync::Arc};
 
 use crate::{
@@ -19,6 +22,7 @@ use crate::{
     plugin::WorldMaterial,
     pool_budget::PoolBudget,
     streaming_policy::{self, CameraSnapshot, ChunkLookup, Occupancy},
+    translucency::TranslucentLook,
     voxel_edits::{CommittedEdits, VoxelEdits},
     voxel_material::LoadingTexture,
     voxel_world::VoxelWorldCamera,
@@ -92,6 +96,24 @@ pub(crate) struct NeedsMaterial<C>(PhantomData<C>);
 /// chunk. The children despawn with the chunk.
 #[derive(Component, Clone, Copy, PartialEq, Debug)]
 pub(crate) struct GroupChildren([Option<Entity>; 3]);
+
+/// Returns whether the child that draws `group` casts no shadow under
+/// `look`: blended and multiplied faces cast none unless
+/// [`TranslucentLook::blended_shadows`] lets them.
+fn casts_no_shadow(group: FaceGroup, look: &TranslucentLook) -> bool {
+    !look.blended_shadows
+        && (group == FaceGroup::BLENDED || group == FaceGroup::MULTIPLIED)
+}
+
+/// What a child that casts no shadow carries.
+///
+/// `PropagateOver` keeps a `Propagate<NotShadowCaster>` on an ancestor, such
+/// as a sub-grid, from touching the `NotShadowCaster` of the child. Without
+/// it, removing that `Propagate` would remove `NotShadowCaster` from every
+/// entity it reached, and the glass would start casting a full shadow.
+fn no_shadow() -> (NotShadowCaster, PropagateOver<NotShadowCaster>) {
+    (NotShadowCaster, PropagateOver::default())
+}
 
 impl<C> NeedsMaterial<C> {
     pub fn new() -> Self {
@@ -303,8 +325,11 @@ where
     ///
     /// - a child appears when its group gains faces, and goes when the group
     ///   loses them;
+    /// - a child of blended or multiplied faces casts no shadow, unless the
+    ///   look of the world sets `blended_shadows`;
     /// - a chunk with no opaque faces carries no `Mesh3d`, but still the
-    ///   material and components, which its children read the tag from;
+    ///   material and components, which its children read the tag from, and
+    ///   `Visibility`, which its children inherit;
     /// - a chunk hidden since the last frame loses every child at once,
     ///   without waiting for the material;
     /// - a blended child whose mesh resorts carries [`Resorts`], starting from
@@ -329,6 +354,7 @@ where
         mut world_material: ResMut<WorldMaterial<C, M>>,
         mut materials: Option<ResMut<Assets<M>>>,
         loading_texture: Option<Res<LoadingTexture<C>>>,
+        world_materials: Res<WorldMaterials<C>>,
     ) {
         for (entity, children) in &hidden {
             for child in children.0.into_iter().flatten() {
@@ -367,6 +393,12 @@ where
                 continue;
             }
 
+            // `Mesh3d` brings `Visibility`, but a chunk with no opaque faces
+            // has no `Mesh3d`. Without `Visibility` the chunk would break the
+            // chain its children inherit visibility through. It comes before
+            // the children spawn, since Bevy checks the parent of a child as
+            // the child gets its own.
+            commands.entity(entity).insert_if_new(Visibility::default());
             let had = children.map_or([None; 3], |children| children.0);
             let mut kept = had;
             for (at, drawn) in drawn.into_iter().enumerate() {
@@ -383,9 +415,15 @@ where
                         child
                     }
                     None => {
-                        let child = commands
-                            .spawn((drawn, Transform::IDENTITY, ChildOf(entity)))
-                            .id();
+                        let mut child =
+                            commands.spawn((drawn, Transform::IDENTITY, ChildOf(entity)));
+                        if casts_no_shadow(
+                            FaceGroup::OF_CHILDREN[at],
+                            &world_materials.look,
+                        ) {
+                            child.insert(no_shadow());
+                        }
+                        let child = child.id();
                         kept[at] = Some(child);
                         child
                     }
@@ -421,6 +459,42 @@ where
                 }
             }
             (world_material.insert_chunk_components)(&mut chunk);
+        }
+    }
+
+    /// Gives the children that draw blended and multiplied faces
+    /// `NotShadowCaster`, or takes it away, after a change of
+    /// [`TranslucentLook::blended_shadows`].
+    ///
+    /// It runs only in frames where the materials of the world changed, and
+    /// then visits every child. A child that carries
+    /// `PropagateOver<NotShadowCaster>` is one the crate keeps from casting.
+    /// Only such a child loses `NotShadowCaster` here, so a `NotShadowCaster`
+    /// that a game propagates from an ancestor stays in place.
+    pub(crate) fn follow_blended_shadows(
+        mut commands: Commands,
+        world_materials: Res<WorldMaterials<C>>,
+        chunks: Query<&GroupChildren, With<Chunk<C>>>,
+        shadowless: Query<(), With<PropagateOver<NotShadowCaster>>>,
+    ) {
+        for children in &chunks {
+            for (group, child) in FaceGroup::OF_CHILDREN.into_iter().zip(children.0) {
+                let Some(child) = child else {
+                    continue;
+                };
+                let wanted = casts_no_shadow(group, &world_materials.look);
+                if wanted == shadowless.contains(child) {
+                    continue;
+                }
+                let mut child = commands.entity(child);
+                if wanted {
+                    child.try_insert(no_shadow());
+                } else {
+                    child
+                        .try_remove::<(NotShadowCaster, PropagateOver<NotShadowCaster>)>(
+                        );
+                }
+            }
         }
     }
 

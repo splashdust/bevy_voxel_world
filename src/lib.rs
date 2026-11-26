@@ -198,6 +198,26 @@ pub mod rendering {
     //!   darkens panes in shade nearly to black. A custom material with a
     //!   fragment shader of its own handles Multiply in that shader.
     //!
+    //! Cutout faces cast shadows with the holes of their texture. A shadow
+    //! map holds only depth, so the shader that draws a shadow has holes only
+    //! where it discards. The prepass shader of `StandardMaterial` discards
+    //! by its `base_color_texture` alone, which the default material leaves
+    //! empty. So the crate gives the cutout faces of the default material a
+    //! prepass shader of its own. That shader reads alpha from the texture
+    //! array of the world, and discards below 0.5, as the main pass does. It
+    //! draws the shadows and the depth, normal and motion vector prepasses of
+    //! a camera. A custom material brings its own prepass shader, through
+    //! `prepass_fragment_shader` of `Material` or `MaterialExtension`, and
+    //! masks there.
+    //!
+    //! Blended and multiplied faces cast no shadow by default. The child
+    //! entities that draw them carry `NotShadowCaster`, with
+    //! `PropagateOver<NotShadowCaster>`. So removing a
+    //! `Propagate<NotShadowCaster>` from an ancestor, such as a sub-grid,
+    //! leaves glass without a shadow. Under
+    //! [`blended_shadows`](crate::prelude::TranslucentLook::blended_shadows),
+    //! they cast a full shadow, as opaque faces do.
+    //!
     //! # Custom vertex shaders
     //!
     //! A custom material can keep the crate's vertex shader and

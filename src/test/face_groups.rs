@@ -72,7 +72,8 @@ fn canopy(position: IVec3) -> WorldVoxel {
 
 /// A world of the voxels `voxels` returns, with leaves cutout, glass and water
 /// blended and tint multiplied when `declared`, seen from a camera at
-/// `camera`.
+/// `camera`. Its blended and multiplied faces cast shadows when
+/// `blended_shadows`.
 ///
 /// A camera with no render target casts no spawning rays, so only the chunk
 /// of the camera and the six beside it spawn.
@@ -81,6 +82,7 @@ struct FaceWorld {
     voxels: fn(IVec3) -> WorldVoxel,
     declared: bool,
     camera: Vec3,
+    blended_shadows: bool,
     /// Whether the plugin adds a custom material itself, rather than waiting
     /// for one added by hand.
     init_custom_materials: bool,
@@ -100,6 +102,7 @@ impl FaceWorld {
             voxels,
             declared: true,
             camera: Vec3::splat(10.0),
+            blended_shadows: false,
             init_custom_materials: true,
             #[cfg(feature = "light_propagation")]
             light: None,
@@ -134,6 +137,13 @@ impl VoxelWorldConfig for FaceWorld {
             (TINT, Translucency::multiplied()),
             (WATER, Translucency::blended()),
         ]
+    }
+
+    fn translucent_look(&self) -> TranslucentLook {
+        TranslucentLook {
+            blended_shadows: self.blended_shadows,
+            ..default()
+        }
     }
 
     fn init_custom_materials(&self) -> bool {
@@ -296,6 +306,36 @@ fn a_chunk_of_only_leaves_has_a_cutout_child_and_no_opaque_mesh() {
         material.base.alpha_mode
     });
     assert_eq!(modes, vec![AlphaMode::Mask(0.5)]);
+}
+
+#[test]
+fn hiding_a_chunk_of_only_leaves_or_its_parent_hides_its_cutout_child() {
+    let mut app = settled(FaceWorld::of(floating_leaves));
+    let chunk = chunk_entity(&mut app, IVec3::ZERO);
+    let children = group_children(&mut app, chunk);
+    assert_eq!(children.len(), 1);
+    let child = children[0];
+    let parent = app
+        .world()
+        .get::<ChildOf>(chunk)
+        .expect("the chunk has no parent")
+        .parent();
+    let shown = |app: &App| app.world().get::<InheritedVisibility>(child).unwrap().get();
+    let set = |app: &mut App, entity: Entity, visibility: Visibility| {
+        *app.world_mut()
+            .get_mut::<Visibility>(entity)
+            .expect("an entity of the hierarchy has no Visibility") = visibility;
+        app.update();
+    };
+    assert!(shown(&app));
+
+    set(&mut app, chunk, Visibility::Hidden);
+    assert!(!shown(&app), "the chunk is hidden but its child shows");
+    set(&mut app, chunk, Visibility::Inherited);
+    assert!(shown(&app));
+
+    set(&mut app, parent, Visibility::Hidden);
+    assert!(!shown(&app), "the parent is hidden but the child shows");
 }
 
 #[test]
@@ -646,6 +686,8 @@ fn the_variants_follow_a_material_added_by_hand_when_its_asset_changes() {
         (LinearRgba::BLUE, vec![LinearRgba::BLUE; 3])
     );
 }
+
+mod shadows;
 
 #[cfg(feature = "light_propagation")]
 mod lit {

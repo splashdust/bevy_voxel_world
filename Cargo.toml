@@ -114,6 +114,11 @@ harness = false
 test = false
 required-features = ["light_propagation"]
 
+[[test]]
+name = "translucency_render"
+harness = false
+test = false
+
 [[bench]]
 name = "chunk_lifecycle"
 harness = false
