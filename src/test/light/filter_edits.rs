@@ -210,27 +210,34 @@ fn view_lights(app: &App) -> HashMap<GridKey, Arc<ChunkLight>> {
 }
 
 /// Sets `voxel` at `at` in `app` and returns the last frame on which light
-/// changed, frame 0 being the frame that commits the voxel.
-fn frames_to_last_change(app: &mut App, at: IVec3, voxel: WorldVoxel) -> u32 {
+/// changed, frame 0 being the frame that commits the voxel, or `None` if
+/// light never changed.
+fn frames_to_last_change(app: &mut App, at: IVec3, voxel: WorldVoxel) -> Option<u32> {
     for _ in 0..5 {
         framed_update(app);
     }
     let mut lights = view_lights(app);
+    let mut last = None;
+    let mut note =
+        |app: &App, frame: u32, lights: &mut HashMap<GridKey, Arc<ChunkLight>>| {
+            let now = view_lights(app);
+            let changed = now.iter().any(|(key, light)| {
+                lights.get(key).is_none_or(|old| !old.same_light(light))
+            });
+            if changed {
+                last = Some(frame);
+            }
+            *lights = now;
+        };
     set_voxels(app, &[(at, voxel)]);
     app.update();
-    let (mut frame, mut last) = (0, 0);
+    note(app, 0, &mut lights);
+    let mut frame = 0;
     while !settled_but(app, None) {
         frame += 1;
         assert!(frame <= 30, "light hasn't settled after setting {voxel:?}");
         framed_update(app);
-        let now = view_lights(app);
-        let changed = now
-            .iter()
-            .any(|(key, light)| lights.get(key).is_none_or(|old| !old.same_light(light)));
-        if changed {
-            last = frame;
-        }
-        lights = now;
+        note(app, frame, &mut lights);
     }
     last
 }
@@ -252,8 +259,8 @@ fn an_edit_of_a_translucent_voxel_lands_within_2_frames_as_the_same_edit_of_ston
             for set in [voxel, was] {
                 let frames = frames_to_last_change(&mut app, at, set);
                 assert!(
-                    frames <= 2,
-                    "setting {set:?} at {at} last changed light on frame {frames}"
+                    frames.is_some_and(|frames| frames <= 2),
+                    "setting {set:?} at {at} last changed light on frame {frames:?}"
                 );
             }
         }
