@@ -105,6 +105,11 @@ pub(crate) struct LightSettings<C: VoxelWorldConfig> {
     pub fill_cells: FillCells,
     /// Set by `reset_light` until the light work picks it up.
     pub reset: AtomicBool,
+    /// Set with `reset` when every chunk holding a solid voxel generates
+    /// again after it, as when a material becomes translucent or opaque. The
+    /// inputs that the world view holds for those chunks are stale until
+    /// they land, so the reset records none of them in the sky record.
+    pub reset_regenerates: AtomicBool,
     /// How many frames have committed voxel edits. A chunk task or relight
     /// notes it when it starts, so a relight's light can wait for a mesh that
     /// shows the edits it read.
@@ -667,6 +672,7 @@ pub(crate) fn build<C: VoxelWorldConfig>(app: &mut App, world: &C) {
         record,
         fill_cells,
         reset: AtomicBool::new(false),
+        reset_regenerates: AtomicBool::new(false),
         edit_frame: AtomicU64::new(0),
         new_air: Mutex::new(Vec::new()),
         main_thread: cfg!(target_arch = "wasm32"),
@@ -1001,6 +1007,7 @@ pub(crate) fn follow_config<C: VoxelWorldConfig>(
                         &chunk_map,
                         &edits,
                         world.as_ref(),
+                        true,
                     ));
                 }
             }
@@ -1021,6 +1028,9 @@ pub(crate) fn follow_config<C: VoxelWorldConfig>(
             if let Some(probes) = probes.as_mut() {
                 probes.filters = settings.task.filters.clone();
             }
+            settings
+                .reset_regenerates
+                .store(true, std::sync::atomic::Ordering::Release);
             settings
                 .reset
                 .store(true, std::sync::atomic::Ordering::Release);
@@ -1073,6 +1083,7 @@ pub(crate) fn follow_config<C: VoxelWorldConfig>(
                     &chunk_map,
                     &edits,
                     world.as_ref(),
+                    true,
                 ));
             }
             (Some(rule), None) => {
@@ -1085,6 +1096,7 @@ pub(crate) fn follow_config<C: VoxelWorldConfig>(
                     &chunk_map,
                     &edits,
                     world.as_ref(),
+                    true,
                 ));
                 new_probes = Some(probes);
             }

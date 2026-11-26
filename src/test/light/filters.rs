@@ -887,3 +887,50 @@ fn forgetting_the_sky_record_under_light_filters_gives_the_same_light() {
         }
     }
 }
+
+/// Stone ground below y = -40, under a layer of water that fills the chunk
+/// positions at y = 1, from y = 32 to 64, over chunks of air.
+fn water_over_air(p: IVec3) -> WorldVoxel {
+    if p.y < -40 {
+        WorldVoxel::Solid(STONE)
+    } else if (32..64).contains(&p.y) {
+        WorldVoxel::Solid(WATER)
+    } else {
+        WorldVoxel::Air
+    }
+}
+
+#[test]
+fn making_water_opaque_or_translucent_again_settles_on_the_light_of_a_fresh_world() {
+    let with_water = translucent();
+    let without_water: Vec<(u8, Translucency)> = translucent()
+        .into_iter()
+        .filter(|(material, _)| *material != WATER)
+        .collect();
+    for (from, to) in [
+        (with_water.clone(), without_water.clone()),
+        (without_water, with_water),
+    ] {
+        // The chunks of air under the water hold no solid voxel, so they
+        // don't generate again, and only the sky record tells them what the
+        // water above them is now.
+        let world = |translucent| LampWorld {
+            scene: Arc::new(water_over_air),
+            light: Some(light_of(Kind::Sky, 30, LightPrecision::Steps16)),
+            translucent,
+            ..default()
+        };
+        let mut fresh = settled(world(to.clone()));
+        let mut app = settled(world(from));
+        app.world_mut().resource_mut::<LampWorld>().translucent = to.clone();
+        settle(&mut app, "the change of the translucent materials");
+        let water = to.iter().any(|(material, _)| *material == WATER);
+        for chunk in fully_loaded(&mut fresh) {
+            assert_eq!(
+                chunk_light(&mut app, chunk),
+                chunk_light(&mut fresh, chunk),
+                "in {chunk}, with water translucent: {water}"
+            );
+        }
+    }
+}

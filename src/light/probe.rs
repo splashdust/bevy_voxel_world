@@ -732,6 +732,7 @@ pub(crate) fn reset_light<C: VoxelWorldConfig>(
     if let (Some(mut fill), Some(field)) = (fill, field_of(&settings.config)) {
         fill.reset(field);
     }
+    let regenerates = settings.reset_regenerates.swap(false, Ordering::AcqRel);
     if let Some(mut probes) = probes {
         let mut record = settings.record.lock().unwrap();
         record.clear();
@@ -742,6 +743,7 @@ pub(crate) fn reset_light<C: VoxelWorldConfig>(
             &chunk_map,
             &edits,
             &configuration,
+            !regenerates,
         );
     }
     work.trigger_all();
@@ -752,6 +754,12 @@ pub(crate) fn reset_light<C: VoxelWorldConfig>(
 /// fill hints and `record`, under the sky rule of `probes`. Chunks whose
 /// answer changed get it in the world view `view`.
 ///
+/// With `record_solid` false, a chunk holding a solid voxel isn't recorded.
+/// Such chunks are about to generate again under a new split between opaque
+/// and translucent materials, so the inputs the view holds for them are
+/// stale. Each one records itself as its new light lands, and the chunks
+/// below read the positions above from sky probes until then.
+///
 /// Returns the positions of the chunks whose direct sky changed.
 pub(crate) fn answer_loaded_again<C: VoxelWorldConfig>(
     probes: &mut SkyProbes<C>,
@@ -760,12 +768,17 @@ pub(crate) fn answer_loaded_again<C: VoxelWorldConfig>(
     chunk_map: &ChunkMap<C, C::MaterialIndex>,
     edits: &VoxelEdits<C, C::MaterialIndex>,
     world: &C,
+    record_solid: bool,
 ) -> Vec<IVec3> {
     probes.clear();
     let loaded: Vec<(IVec3, Entity, ColumnAnswer)> = {
         let view = view.read();
         for (position, chunk) in view.world_chunks() {
             let inputs = &chunk.light.inputs;
+            if !record_solid && !matches!(inputs.solid(), super::inputs::Occupancy::Open)
+            {
+                continue;
+            }
             let open = record.keeps_cells().then(|| open_cells(inputs.solid()));
             record.insert(
                 position,
