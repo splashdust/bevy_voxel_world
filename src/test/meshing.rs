@@ -113,7 +113,7 @@ impl MeshQuad {
     /// Splits the quad into one quad per voxel face it covers, each with the
     /// attributes the quad has there.
     ///
-    /// The quad's ambient occlusion must not change along an axis on which it
+    /// The ambient occlusion of the quad must not change along an axis on which it
     /// covers more than one face.
     fn faces(&self) -> Vec<MeshQuad> {
         let [c0, c1, c2, c3] = self.corners;

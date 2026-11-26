@@ -148,7 +148,7 @@ impl Default for Filtered {
     }
 }
 
-/// A chunk's column answer: which of its columns sky light enters at its top,
+/// The column answer of a chunk: which of its columns sky light enters at its top,
 /// and how much the light filters above the chunk drop it.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct ColumnAnswer {
@@ -561,7 +561,7 @@ pub(crate) fn provisional(sky: Columns, filtered: Option<Box<Filtered>>) -> Colu
     }
 }
 
-/// The columns whose voxel in the chunk's padding row above it isn't opaque
+/// The columns whose voxel in the padding row of the chunk above it isn't opaque
 /// under the light filters `filters`.
 pub(crate) fn padding_row<I: Copy + PartialEq>(
     chunk: &ChunkData<I>,
@@ -591,7 +591,7 @@ pub(crate) fn padding_row<I: Copy + PartialEq>(
     }
 }
 
-/// Whether a voxel in the chunk's padding row above it holds a light filter
+/// Whether a voxel in the padding row of the chunk above it holds a light filter
 /// of `filters`.
 fn padding_holds_filter<I: Copy + PartialEq>(
     chunk: &ChunkData<I>,

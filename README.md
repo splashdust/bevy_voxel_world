@@ -107,6 +107,45 @@ See the [textures example](https://github.com/splashdust/bevy_voxel_world/blob/m
 
 If you need to customize materials futher, you can use `.with_material(MyCustomVoxelMaterial)`, when adding the plugin, to register your own Bevy material. This allows you to use your own custom shader with `bevy_voxel_world`. See [this example](https://github.com/splashdust/bevy_voxel_world/blob/main/examples/custom_material.rs) for more details.
 
+## Translucency
+
+<img width="800" alt="" src="https://raw.githubusercontent.com/splashdust/bevy_voxel_world/main/examples/translucency.png" />
+
+A world can declare some of its materials translucent, so the faces behind them show: leaves, grates, glass and water. Every other material stays opaque, and a world that declares none draws as before.
+
+```rust
+impl VoxelWorldConfig for MyWorld {
+    // ...
+    fn translucent_materials(&self) -> Vec<(u8, Translucency)> {
+        vec![
+            (LEAVES, Translucency::cutout()),
+            (GLASS, Translucency::blended()),
+            (STAINED_GLASS, Translucency::multiplied()),
+        ]
+    }
+}
+```
+
+There are two kinds of translucent material:
+
+- A **cutout** material, such as leaves, is fully opaque or fully clear at each point of its faces, by the alpha of its texture.
+- A **blended** material, such as glass or water, lets part of what's behind it show through. A blended material can also be drawn **multiplied**, as stained glass is: its faces darken and tint what's behind them, and add no light of their own.
+
+Each `Translucency` also says whether the faces between two voxels of the same material show, and how the material takes part in ambient occlusion. A wall of glass hides those inner faces, so it reads as one pane, while a canopy of leaves shows them. `VoxelWorldConfig::translucent_look` holds the settings for every translucent face of a world: mips for the texture, alpha to coverage, the order blended faces draw in, and shadows from blended faces.
+
+In a lit world, each translucent material also has a `LightFilter`, which dims light passing through it and can give the light a colour. Leaves at `LightFilter::dim(1.0)` shade the ground under a canopy, and red glass lays red light on the floor behind it. A filter never adds light. A filter with a colour makes the world compute light colours, as an emissive material with a colour does.
+
+A world built with its own Bevy material gives that material its translucent variants through `VoxelWorldPlugin::with_translucent_variants`. A world that draws with the built-in material, or with `StandardMaterial`, needs nothing more.
+
+The cost of translucency grows with the number of chunks that hold translucent voxels, and in a lit world with the number of light filters within light reach of each chunk. Light passing a coloured filter costs more than light passing a colourless one. Blended faces are sorted again as the camera moves, so they also cost time with each move, growing with the number of chunks around the camera that hold them. Every setting is documented on `Translucency`, `LightFilter` and `TranslucentLook`.
+
+The [`translucency` example](https://github.com/splashdust/bevy_voxel_world/blob/main/examples/translucency/main.rs) shows a Gothic cathedral by a river, with stained glass, clear glass, water and leaves. Its panel puts every setting beside the place in the world where it shows best. Built with `light_propagation`, light also passes through each material by its light filter.
+
+```bash
+$ cargo run -r --example translucency
+$ cargo run -r --example translucency --features light_propagation
+```
+
 ## Ray casting
 
 To find a voxel location in the world from a pixel location on the screen, for example the mouse location, you can ray cast into the voxel world.
@@ -170,7 +209,7 @@ Other `VoxelWorldConfig` methods that matter with LOD levels:
 - `chunk_data_shape` and `chunk_meshing_shape` can be used for sampling a level more or less densely than the default.
 - `voxel_lookup_delegate` is called with world positions, so it works unchanged at every level.
 - `chunk_meshing_delegate` builds its mesh as for a level-0 chunk, and the crate scales it to the chunk's size. A custom mesher should scale its own texture coordinates with `scale_texture_coordinates`.
-- `chunk_fill_hint` is an opt-in optimization that lets a world hint at the contents of a chunk. By hinting that a chunk is either 100% air or 100% solid material, the chunk streaming policy can decide to skip over it or stop at it, thereby avoiding unnecessary work.
+- `chunk_fill_hint` is an opt-in optimization that lets a world hint at the contents of a chunk. By hinting that a chunk is all air or all one material, the chunk streaming policy can decide to skip over it, or to stop at it when the material is opaque, thereby avoiding unnecessary work.
 
 The consuming code is responsible for hiding seams between levels. `examples/noise_terrain_lod.rs` streams terrain 500 chunks out in six levels, uses fill hints, and hides cracks with skirts by returning `WorldVoxel::Unset` in the padding of its level-1 chunks.
 

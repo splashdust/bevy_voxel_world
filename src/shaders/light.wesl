@@ -177,7 +177,7 @@ var light_texture: texture_3d<u32>;
 @group(constants::MATERIAL_BIND_GROUP) @binding(201)
 var<uniform> light_look: LightLook;
 
-// The world's tag map, under `SUB_GRIDS`: see `tag_map_entry`.
+// The tag map of the world, under `SUB_GRIDS`: see `tag_map_entry`.
 @if(SUB_GRIDS)
 @group(constants::MATERIAL_BIND_GROUP) @binding(202)
 var tag_map: texture_2d<u32>;
@@ -927,7 +927,7 @@ fn tag_map_key(position: vec3<i32>) -> vec2<u32> {
 // `EMPTY` if it holds none, then the packed sky light colour it holds beside
 // the tag, which only a tag with no slot shows.
 //
-// It follows the crate's lookup exactly. It hashes the position wrapped into
+// It follows the lookup of the crate exactly. It hashes the position wrapped into
 // the 21 bits per axis of an entry, and masks the hash by the capacity, a
 // power of two. From there it steps to the next entry, wrapping at the end,
 // until it finds the position or an empty entry. Entry `i` is texel
@@ -967,8 +967,8 @@ fn tag_map_entry(position: vec3<i32>) -> vec2<u32> {
 // holds its neighbours' cells. A chunk above LOD level 0 reads its cells, `1 << L`
 // voxels wide, from its own minimum corner. A tag with no slot reads its
 // levels from the tag, and under `SKY_COLOR` its sky light colour from the
-// entry. A position the tag map doesn't hold reads open sky with no lamps. A face never glows from the world's
-// lamps.
+// entry. A position the tag map doesn't hold reads open sky with no lamps. A face never glows from the lamps of
+// the world.
 @if(SUB_GRIDS)
 fn world_light(world_position: vec3<f32>, world_normal: vec3<f32>) -> LightLevels {
     let n = unit_normal(world_normal);

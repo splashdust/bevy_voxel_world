@@ -35,14 +35,14 @@ The chunk state of a chunk that exists in the world but is waiting for a chunk t
 The chunk state of a chunk whose chunk task is running.
 
 **Ready**:
-The chunk state of a chunk whose latest chunk task has been published; a Ready chunk may have no mesh (empty, solid, or nothing visible).
+The chunk state of a chunk whose latest chunk task has been published; a Ready chunk may have no mesh (empty, opaque throughout, or nothing visible).
 
 **Retiring**:
 The chunk state of a chunk that has been chosen for despawning and will be removed on the next frame.
 _Avoid_: despawning, dead
 
 **Chunk task**:
-The off-main-thread work that generates a chunk's voxel data and builds its mesh.
+The off-main-thread work that generates the voxel data of a chunk, or takes the voxels it has for a remesh, and builds its meshes.
 _Avoid_: chunk thread
 
 **Superseded task**:
@@ -50,13 +50,45 @@ A chunk task whose inputs went stale while it ran, because of a voxel edit or a 
 _Avoid_: cancelled task
 
 **Regenerate**:
-To run a chunk's task again from the generator alone, keeping none of the chunk's previous voxel data. A chunk regenerates when its voxel edits are cleared or forgotten, or when the world is told its generator changed.
-_Avoid_: invalidate, refresh, rebuild (meshing a chunk again from the voxels it has)
+To run the task of a chunk again from the generator alone, keeping none of its previous voxel data. A chunk regenerates when its voxel edits are cleared or forgotten, or when the world is told its generator changed.
+_Avoid_: invalidate, refresh, remesh (meshing a chunk again from the voxels it has)
+
+**Remesh**:
+To mesh a chunk again from the voxels and light it has, without generating its voxels or solving its light. A chunk remeshes when a change to the translucent materials of its world changes how faces are drawn, but not which voxels are opaque.
+_Avoid_: rebuild, regenerate (which generates the voxels again)
 
 **Publish**:
 To make a finished chunk task's voxel data readable through the voxel world, independent of whether a mesh is ever shown.
 
+**Face group**:
+The faces of a chunk that are drawn together, in one way: opaque, cutout, blended or multiplied. A world names the face group of each material, so a mesher only sorts faces into the groups it's told.
+_Avoid_: layer, pass, mesh kind
+
 ### Voxels
+
+**Solid voxel**:
+A voxel that holds a material, whether opaque or translucent. Air and unset voxels aren't solid.
+_Avoid_: filled voxel, block
+
+**Opaque voxel**:
+A solid voxel that isn't translucent. It blocks light and sight, and hides the faces of the voxels beside it.
+_Avoid_: solid (which a translucent voxel is too), occluder
+
+**Translucent voxel**:
+A solid voxel whose material a world declares translucent: it lets light and sight through it, so the faces of the voxels beside it show. It is either cutout or blended. In a lit world, its light filter may dim and colour the light passing through it.
+_Avoid_: transparent voxel, see-through voxel, non-opaque voxel
+
+**Cutout**:
+The kind of translucent voxel whose faces are, at each point, either fully opaque or fully clear, such as leaves or a grate.
+_Avoid_: alpha-tested, masked
+
+**Blended**:
+The kind of translucent voxel whose faces let part of what's behind them show through, such as glass or still water. A blended material can be drawn multiplied: its faces darken and tint what's behind them by their colour, and add no light of their own, as stained glass does.
+_Avoid_: transparent, alpha-blended
+
+**Inner face**:
+A face of a translucent voxel that touches another voxel of the same material. A world shows or hides them for each translucent material: a wall of glass hides them, so it reads as one pane, and a canopy of leaves shows them.
+_Avoid_: shared face, internal face
 
 **Voxel edit**:
 A voxel set through the voxel world. It replaces the generated voxel at its position until it is cleared or forgotten, or the world is dropped, across chunk despawns and respawns.
@@ -131,13 +163,13 @@ Voxels of one grid that an edit cut off from the rest of that grid, small enough
 _Avoid_: loose piece, island (a floating island the generator makes), debris, chunk
 
 **Enclosure**:
-How much sky a sub-grid's own voxels let through to a place on it, with the sky coming from every side. A place is fully open where a line along one of the sub-grid's axes leaves it without meeting one of its voxels, and enclosure fades inward from there as sky light does. In a lit world it caps the sky light and the world's voxel light a sub-grid's faces show, so the inside of a cabin goes dark under an open sky and beside the world's lamps. It doesn't depend on which way up the sub-grid is.
+How much sky the voxels of a sub-grid let through to a place on it, with the sky coming from every side. A place is open where a line along one of the axes of the sub-grid leaves it without meeting one of its opaque voxels: at full strength unless light filters on the line drop it, and in the colour of the coloured light filters it passes. Enclosure fades inward from there as sky light does. In a lit world it caps and tints the sky light and the voxel light of the world that the faces of a sub-grid show, so the inside of a cabin goes dark under an open sky and beside the lamps of the world, and takes the colour of its windows. It doesn't depend on which way up the sub-grid is.
 _Avoid_: openness (sky openness is a way of working out sky fill), interior light, own sky
 
 ### Light
 
 **Light propagation**:
-How light spreads from its sources through a world's non-solid voxels, so that a voxel with no path to a source is pitch black, however close it is to the surface. A world opts in to it.
+How light spreads from its sources through the voxels of a world that aren't opaque, so that a voxel with no path to a source is pitch black, however close it is to the surface. A world opts in to it.
 _Avoid_: occlusion, lighting (which also covers Bevy's lights)
 
 **Light level**:
@@ -149,11 +181,11 @@ Light that enters a world from the open sky, falling straight down. It doesn't d
 _Avoid_: sunlight (the world's directional light, which is a separate thing)
 
 **Direct sky**:
-What a voxel has when sky light reaches it at full strength: when it falls straight down onto it with no solid in the way, or, where a world uses sky openness, when the voxel sees most of the sky.
+What a voxel has when sky light falls straight down onto it with no opaque voxel in the way, or, where a world uses sky openness, when the voxel sees most of the sky. It's at full strength unless light filters in the way drop it, takes the colour of the coloured light filters it falls through, and falls any distance either way.
 _Avoid_: skylit, exposed
 
 **Sky fill**:
-Sky light that goes beyond direct sky into open space, so the ground under something high stays lit while a narrow opening lets none of it through. A world chooses how it's worked out: by the best path from the sky through openings, or by sky openness.
+Sky light that goes beyond direct sky into open space, so the ground under something high stays lit while a narrow opening lets none of it through. A translucent voxel stops it, as an opaque one does. A world chooses how it's worked out: by the best path from the sky through openings, or by sky openness.
 _Avoid_: ambient fill, bounce light
 
 **Paths**:
@@ -169,11 +201,11 @@ How much of the sky a place sees, from none of it to all of it, as one way of wo
 _Avoid_: sky view factor, ambient occlusion
 
 **Sky ceiling**:
-One height a world declares, above which nothing casts a shadow. A voxel with no solid above it up to the sky ceiling has direct sky.
+One height a world declares, above which nothing casts a shadow. A voxel with no opaque voxel above it up to the sky ceiling has direct sky.
 _Avoid_: world top, height limit
 
 **Sky clearance**:
-How many chunks straight above a chunk must hold no solid in a column for sky light to enter that column. It's for worlds with no known top, and a sealed space taller than this lights up on its floor.
+How many chunks straight above a chunk must hold no opaque voxel in a column for sky light to enter that column. It's for worlds with no known top, and a sealed space taller than this lights up on its floor.
 _Avoid_: sky height
 
 **Falloff**:
@@ -181,7 +213,7 @@ How a light level becomes a brightness when rendered. It's part of how a world c
 _Avoid_: attenuation (a light level dropping as it spreads, which falloff doesn't change)
 
 **Light reach**:
-How many voxels light spreads from a source before its light level reaches zero. Sky light and voxel light each have their own, and a world chooses them. It doesn't apply to direct sky, which falls any distance.
+How many voxels light spreads from a source before its light level reaches zero, fewer where it passes light filters. Sky light and voxel light each have their own, and a world chooses them. It doesn't apply to direct sky, which falls any distance.
 _Avoid_: radius, range
 
 **Light box**:
@@ -197,7 +229,7 @@ Light a chunk shows before everything that lights it is known: whether sky reach
 _Avoid_: temporary light, fallback light
 
 **Sky probe**:
-Generating the voxels of a chunk position only to learn which of its columns hold a solid. No chunk spawns from it.
+Generating the voxels of a chunk position only to learn which of its columns hold an opaque voxel or a light filter. No chunk spawns from it.
 _Avoid_: ghost chunk, hidden chunk
 
 **Fill probe**:
@@ -205,7 +237,7 @@ A sky probe that sky fill asks for, at the lowest priority, at a chunk position 
 _Avoid_: fill lookup
 
 **Sky record**:
-What a world remembers about which columns hold a solid at the chunk positions it has seen. Forgetting any of it costs only time, never different light.
+What a world remembers about which columns hold an opaque voxel, and how much the light filters in each drop each colour component of sky light, at the chunk positions it has seen. Forgetting any of it costs only time, never different light.
 _Avoid_: heightmap, top map
 
 **Hinted air**:
@@ -229,20 +261,20 @@ The relight a change of light settings starts: every chunk and light entry with 
 _Avoid_: full relight, rebuild
 
 **World view**:
-What a lit world shares with the tasks that solve light: each loaded level-0 chunk's light and what its neighbours' solves read of it, its occupancy and emissive voxels. Tasks read it off the main thread, the way chunk tasks read published chunks.
+What a lit world shares with the tasks that solve light: the light of each loaded level-0 chunk and what the solves of its neighbours read of it, its occupancy, light filters and emissive voxels. Tasks read it off the main thread, the way chunk tasks read published chunks.
 _Avoid_: light map, snapshot
 
 **Occupancy**:
-Which voxels of a chunk are solid, and so block light, and nothing else about them.
+Which voxels of a chunk are opaque, and so block light, and nothing else about them.
 _Avoid_: solid mask, opacity
 
 **Solver**:
-The one way a world works out a chunk's light: from the occupancy, direct sky, emissive voxels and sky fill within light reach of the chunk, with no light from neighbouring chunks, so the order chunks arrive in can't change it. One run of it is a solve, whether a chunk's first or a relight.
+The one way a world works out the light of a chunk: from the occupancy, light filters, direct sky, emissive voxels and sky fill within light reach of the chunk, with no light from neighbouring chunks, so the order chunks arrive in can't change it. One run of it is a solve, whether the first of a chunk or a relight.
 _Avoid_: propagator, light engine
 
 **Kernel**:
-The part of the solver that spreads light from its sources through open voxels: sky light or voxel light, one at a time, and voxel light one light colour at a time. Sky light and voxel light, first solves and relights all use the same one.
-_Avoid_: solver (which also gathers the kernel's inputs), flood fill
+The part of the solver that spreads light from its sources through open and translucent voxels: sky light or voxel light, one at a time, voxel light one light colour at a time, and each colour component on its own where light passes a coloured light filter. Sky light and voxel light, first solves and relights all use the same one.
+_Avoid_: solver (which also gathers the inputs of the kernel), flood fill
 
 **Voxel light**:
 Light emitted by emissive voxels.
@@ -253,8 +285,12 @@ A voxel whose material a world declares to be a source of voxel light.
 _Avoid_: light block, torch
 
 **Light colour**:
-The colour of voxel light. An emissive voxel gives off the one declared with its material, white unless declared, and the light at any voxel has the colour that the light colours reaching it mix to.
+The colour of voxel light or of sky light. An emissive voxel gives off the one declared with its material, white unless declared. Sky light starts out white, leaving the colour of the sky itself to the scene lighting of the game, until a coloured light filter colours it. The light at any voxel has the colour that the light colours reaching it mix to, after the light filters they passed.
 _Avoid_: tint, hue
+
+**Light filter**:
+What a translucent voxel does, in a lit world, to the light passing through it: it drops each colour component by some number of levels. A colourless light filter drops them all alike, as leaves dim light; a coloured one drops some more than others, as red glass passes red and holds back green and blue. Each translucent voxel the light passes drops it again, and a light filter never adds light.
+_Avoid_: tint (a light filter may only dim), absorption, opacity, transmittance
 
 **Slot**:
 Room for one chunk's light in the light texture of its world: a light level for each of the chunk's voxels and for each voxel just past its faces. A world has a fixed number of slots, and a chunk takes one only when its faces, or the faces of a sub-grid passing through it, see more than one sky light level, more than one voxel light level or more than one light colour.
@@ -281,5 +317,5 @@ How light shows on chunk faces: the falloffs, the sun gate, smoothing, the glow 
 _Avoid_: style, light settings (which include what relights)
 
 **Sun gate**:
-Where Bevy's directional lights shine on a lit world's chunks. By default only on direct sky, because Bevy's shadow map holds only spawned chunks and would let the sun into caves through rock that hasn't spawned.
+Where the directional lights of Bevy shine on the chunks of a lit world. By default only on direct sky at full strength, because the shadow map of Bevy holds only spawned chunks and would let the sun into caves through rock that hasn't spawned. So a light filter that dims shuts the sun below it.
 _Avoid_: sun mask, shadow gate

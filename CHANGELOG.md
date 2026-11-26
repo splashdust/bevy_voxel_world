@@ -27,6 +27,29 @@ The computational cost of coloured light grows mainly with these factors:
 - The number of colours within propagation reach of each chunk (solving)
 - The number of chunks where colours mix (memory)
 
+### Translucent materials
+
+A world can now declare some of its materials translucent, so the faces behind them show. It lists them from the new `VoxelWorldConfig::translucent_materials` hook, each with a `Translucency`:
+
+- `Translucency::cutout()` for leaves and grates, whose faces are fully opaque or fully clear at each point of the texture;
+- `Translucency::blended()` for glass and water, whose faces let part of what's behind them show through;
+- `Translucency::multiplied()` for stained glass, a blended material whose faces tint what's behind them and add no light of their own.
+
+`InnerFaces` says whether the faces between two voxels of one material show, and `Translucency` also sets how a material casts and takes ambient occlusion. The new `VoxelWorldConfig::translucent_look` hook returns a `TranslucentLook` for every translucent face of a world: `Mips` for the texture, alpha to coverage, the `BlendedOrder` blended faces draw in, and shadows from blended faces. Faces work in every world, lit or not, and a world that declares no translucent material meshes and draws as before. The declaration can change while the world runs: a change of how a material draws remeshes the loaded chunks, a change of a light filter relights them, and a change of which materials are translucent regenerates them.
+
+In a lit world, each translucent material has a `LightFilter`, which dims the light passing through it, and can give that light a colour. Sky light now takes a colour too, from the coloured filters it passes, and `LightLevels::sky_color` reports it. Faces show the sky light colour under the new `SKY_COLOR` shader def, and `LightLook::tinted_reflections` gives environment-map reflections that colour as well. A world whose filters all lack a colour computes no sky light colour.
+
+A custom material gives its cutout, blended and multiplied variants through `VoxelWorldPlugin::with_translucent_variants`. A custom PBR shader should call the new `finish_voxel_light` after the lighting of Bevy, in place of `remove_unshadowed_sun`, which stays and leaves reflections untinted.
+
+The cost of translucency grows with these factors:
+
+- The number of chunks that hold translucent voxels (meshing and drawing)
+- The number of chunks around the camera that hold blended faces, under `BlendedOrder::Sorted` (sorting as the camera moves)
+- The number of light filters within light reach of each chunk, and whether they have a colour (solving)
+- The number of loaded chunks, when the declaration changes (remeshing or relighting)
+
+The `translucency` example shows every setting in a cathedral by a river, and `light_mountain_house` gains leaves, glass and glowing crystals.
+
 ### One built-in mesher
 
 The binary mesher is now the only built-in mesher, and block-mesh is no longer a dependency, so a game build no longer pulls in `ilattice`, `ndcopy` and a second `glam`. Every world meshes and draws as before, with the same meshes.
@@ -36,6 +59,8 @@ A custom mesher now gets one `MeshingInput` and returns `ChunkMeshes`: see "Migr
 ### Other changes
 
 - A chunk meshing shape over a padded 64 voxels along an axis is resampled down to 64 by the built-in mesher, and the world warns once, naming the LOD level. A larger shape needs a custom mesher. Before, such shapes were meshed with block-mesh.
+- `ChunkPublished` no longer fires for a remesh, which meshes the published voxels of a chunk again after a change of how a material draws, and publishes no voxel data. It still fires after every chunk task that publishes voxel data. `ChunkWillRemesh` fires before every chunk task, a remesh included.
+- Streaming stops only at opaque voxels. The occupancy that spawning rays and fill hints read now tells open, mixed and opaque chunks apart, so rays pass through translucent voxels, and a chunk hinted as one translucent material spawns.
 - Voxel gizmos now draw in `PostUpdate`, after transform propagation, so a gizmo on a sub-grid stays on its voxel as the sub-grid moves.
 
 ### Bug fixes
@@ -72,7 +97,7 @@ out.world_grid_position = out.world_position.xyz;
 
 #### 3. `LightPropagation` and `LightLook` have new fields
 
-`LightPropagation` gains `skip_unreached_colors`, and with `sub_grids` also `sub_grid_sky`. `LightLook` gains `tinted_glow`. A `LightPropagation` or `LightLook` written out in full needs them, or `..default()`:
+`LightPropagation` gains `skip_unreached_colors`, and with `sub_grids` also `sub_grid_sky`. `LightLook` gains `tinted_glow` and `tinted_reflections`. A `LightPropagation` or `LightLook` written out in full needs them, or `..default()`:
 
 ```rust
 // now
@@ -112,7 +137,7 @@ Box::new(|input: MeshingInput<u8>| {
 
 #### 6. `generate_chunk_mesh` takes `&MeshingInput`
 
-`generate_chunk_mesh` takes the input of the meshing function and returns `ChunkMeshes`. It resamples to the mesh shape, so `generate_chunk_mesh_for_shape` is gone. It also scales its texture coordinates by the LOD level, so a mesher that called `scale_texture_coordinates` after it must stop, or the texture shrinks on coarse chunks. `mesh_from_quads` is gone with block-mesh.
+`generate_chunk_mesh` takes the input of the meshing function and returns `ChunkMeshes`. It resamples to the mesh shape, so `generate_chunk_mesh_for_shape` is gone. It also scales its texture coordinates by the LOD level, so a mesher that called `scale_texture_coordinates` after it must stop, or the texture shrinks on coarse chunks. `mesh_from_quads` is gone with block-mesh. `generate_chunk_mesh` and `default_chunk_meshing_delegate` now need a material index that is `Copy + Eq + Hash`, which every `MaterialIndex` already is.
 
 ```rust
 // 0.19.3
@@ -126,6 +151,18 @@ let meshes = generate_chunk_mesh(&input);
 #### 7. `WorldVoxel` no longer implements the traits of block-mesh
 
 `WorldVoxel` no longer implements `Voxel` and `MergeVoxel` of block-mesh, which is no longer a dependency. A game that meshes with block-mesh depends on it itself, wraps `WorldVoxel` in a type of its own, and implements the traits for that type. The `custom_meshing` example shows the wrapper, `BlockVoxel`.
+
+#### 8. The `LightLevels` of the shader gains `sky_color`
+
+A custom shader that builds a `LightLevels` must pass `sky_color` as its last field: the colour sky light took from light filters, white without `SKY_COLOR`. A shader that only reads `LightLevels` doesn't change, and one that doesn't use Bevy PBR shows sky light as `sky_brightness(levels.sky) * levels.sky_color`. The shader functions `read_front`, `smoothed_read` and `eight_read` take a `sky_colors` argument, and the shader `LightLook` gains `tinted_reflections` as its last field, which breaks only a shader that declares its own copy of it.
+
+```wesl
+// before
+LightLevels(sky, voxel, own_voxel, voxel_color, own_voxel_color)
+
+// now
+LightLevels(sky, voxel, own_voxel, voxel_color, own_voxel_color, vec3<f32>(1.0))
+```
 
 ## 0.19.3
 

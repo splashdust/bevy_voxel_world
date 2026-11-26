@@ -14,9 +14,9 @@
 // `sample_face_light` reads applied by `apply_voxel_light` before Bevy's
 // lighting and `finish_voxel_light` after it. Under `BLEND_MULTIPLY` it
 // returns the unlit base colour times alpha instead. Under
-// `MATERIAL_OIT_ENABLED` it hands blended colours to `oit_draw`, as Bevy's
-// own shader does. Vertex colours tint the base colour as in Bevy's own
-// shader. They belong to the mesher, so they
+// `MATERIAL_OIT_ENABLED` it hands blended colours to `oit_draw`, as the
+// shader of Bevy does. Vertex colours tint the base colour as in the shader
+// of Bevy. They belong to the mesher, so they
 // are not read as ambient occlusion, and the look's AO setting doesn't apply.
 //
 // Chunk meshes are never skinned or morphed, so neither is handled here.

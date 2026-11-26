@@ -298,8 +298,8 @@ impl ChunkLines {
     }
 }
 
-/// Which of a voxel's six lines leave the sub-grid without meeting an opaque
-/// voxel.
+/// Which of the six lines of a voxel leave the sub-grid without meeting an
+/// opaque voxel.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct OpenLines(u8);
 
@@ -734,13 +734,14 @@ impl Row {
 }
 
 /// The coordinates along a row whose line test in one direction flips when
-/// the row's first and last opaque voxel move from `before` to `after`, within
-/// `bounds`.
+/// the first and last opaque voxels of the row move from `before` to
+/// `after`, within `bounds`.
 ///
-/// Toward larger coordinates a voxel's test is open past the row's last opaque
-/// voxel, and toward smaller ones before its first. So the tests that flip lie
-/// between the old and the new end, or from that end to the edge of `bounds`
-/// when the row held no opaque voxel before or holds none after.
+/// Toward larger coordinates the test of a voxel is open past the last
+/// opaque voxel of the row, and toward smaller ones before its first. So the
+/// tests that flip lie between the old and the new end, or from that end to
+/// the edge of `bounds` when the row held no opaque voxel before or holds
+/// none after.
 fn flipped_span(
     before: Option<(i32, i32)>,
     after: Option<(i32, i32)>,

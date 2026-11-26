@@ -1547,13 +1547,13 @@ type Lit<'a> = (&'a DirectCells, &'a [(u32, Box<DirectCells>)]);
 
 /// Spreads light through the box around the chunk at the centre of
 /// `neighbours`, from `seeds`, from the voxels set in `lit`, a plane per
-/// chunk of the neighbourhood, and from sky fill's seeds in `fill`. The
+/// chunk of the neighbourhood, and from the seeds of sky fill in `fill`. The
 /// positions of `neighbours` that hold nothing read as `missing` says.
-/// Light meets every light filter by its dim alone. Returns the chunk's
-/// levels and face hashes.
+/// Light meets every light filter by its dim alone. Returns the levels
+/// and face hashes of the chunk.
 ///
-/// A voxel `lit` sets at the end of a round joins the light then, as sky
-/// fill's seeds do, even where it holds a light filter. It holds the level
+/// A voxel `lit` sets at the end of a round joins the light then, as the
+/// seeds of sky fill do, even where it holds a light filter. It holds the level
 /// of that round.
 fn spread(
     neighbours: &Neighbourhood,

@@ -938,8 +938,8 @@ impl<'a, C: VoxelWorldConfig> GridVoxels<'a, C> {
         let tints = capped && caps_voxel;
         let (world_voxel, world_color) = if tints {
             let tinted = multiply(world.voxel_color, own.sky_color);
-            // Light the colour of the sub-grid's sky passes none of stays
-            // out.
+            // Light of a colour that the sky of the sub-grid passes none of
+            // stays out.
             let voxel = if tinted.red.max(tinted.green).max(tinted.blue) > 0.0 {
                 world.voxel.min(own.sky)
             } else {

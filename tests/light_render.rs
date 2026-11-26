@@ -80,8 +80,8 @@
 //!   reflects grey again, and red once the setting is back on. A second world
 //!   beside it, on the default material, draws in each of those steps.
 //! - On native, a tank of glass filled with water draws the same under
-//!   `BlendedOrder::OrderIndependent`, through Bevy's order-independent
-//!   transparency, as under `BlendedOrder::Sorted`.
+//!   `BlendedOrder::OrderIndependent`, through the order-independent
+//!   transparency of Bevy, as under `BlendedOrder::Sorted`.
 //!
 //! The lamp room's checks run with sky light off because the room spans a
 //! chunk boundary with more open columns than a chunk's walk can settle, so

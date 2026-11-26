@@ -69,7 +69,7 @@ impl VoxelWorldConfig for MyMainWorld {
         Some(Box::new(
             |pos: IVec3, _lod, _data_shape, _mesh_shape, _previous| {
                 Box::new(move |input: MeshingInput<u8>| {
-                    // Use the crate's default meshing to build the meshes.
+                    // Use the default meshing of the crate to build the meshes.
                     let meshes = generate_chunk_mesh(&input);
                     let voxels = &input.voxels;
 

@@ -1,6 +1,6 @@
 //! The check of order-independent transparency: a world set to
-//! `BlendedOrder::OrderIndependent` draws its blended faces through Bevy's
-//! OIT as a sorted world draws them.
+//! `BlendedOrder::OrderIndependent` draws its blended faces through the
+//! OIT of Bevy as a sorted world draws them.
 //!
 //! This module renders a lit world that holds a tank of red glass filled with
 //! blue water, seen from outside, against a grey clear colour. It takes one

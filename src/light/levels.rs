@@ -105,6 +105,12 @@ pub struct LightLevels {
     /// the colour the light mixes to. The colour is white where `sky` is 0,
     /// and everywhere in a world whose light filters all lack a colour.
     ///
+    /// On a sub-grid, `GridVoxels::light_at` reports a product instead: the
+    /// sky light colour of the world there times the sky light colour of the
+    /// sub-grid, component by component. That product isn't scaled again, so
+    /// its brightest component may be below 1. Under a blue window of the
+    /// world, a red windscreen reads close to black.
+    ///
     /// The colour of the sky itself isn't part of it: that comes from the
     /// scene lighting of the game, such as its ambient light, environment map
     /// and directional light. To tint an entity as the world tints its faces,
@@ -160,8 +166,8 @@ impl LightLevels {
     }
 
     /// Whether the voxel has direct sky at full strength: sky light falls
-    /// straight onto it at level 15. That is where Bevy's sun shines by
-    /// default.
+    /// straight onto it at level 15. That is where the sun of Bevy shines
+    /// by default.
     ///
     /// Sky light falling through clear glass keeps its full strength, so the
     /// floor under a glass roof has direct sky. Under leaves or other

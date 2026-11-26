@@ -2,7 +2,7 @@
 //!
 //! A chunk whose task couldn't settle every column it lets sky light into waits
 //! here, with the positions above it whose voxels its answer takes in. A sky
-//! probe reads one of the other positions through the world's lookups and keeps
+//! probe reads one of the other positions through the lookups of the world and keeps
 //! only which of its columns hold an opaque voxel, and the light filters in
 //! the others: it creates no entity, mesh or voxel data, and doesn't touch the
 //! streaming policy. What it read goes into the [sky record](super::record)
