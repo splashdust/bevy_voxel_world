@@ -686,6 +686,11 @@ pub(crate) struct LightRoute<C> {
     /// Level-0 chunks with a slot that need a colour slot of either kind and
     /// have none.
     color_starved: HashSet<RouteId>,
+    /// How many times the route counted the colours of a level-0 chunk to
+    /// find its most common light colour or sky light colour. Tests read it.
+    /// It is atomic, since the counting runs through a shared reference.
+    #[cfg(test)]
+    colors_counted: std::sync::atomic::AtomicU64,
     /// The colour texture a larger one replaced, until the render world
     /// copies it into the new one.
     color_grown_from: Option<AssetId<Image>>,
@@ -827,6 +832,8 @@ impl<C: VoxelWorldConfig> LightRoute<C> {
             color_texture_slots: 0,
             color_uploads: HashMap::default(),
             color_starved: HashSet::default(),
+            #[cfg(test)]
+            colors_counted: Default::default(),
             color_grown_from: None,
             max_side: None,
             copies_3d: true,
@@ -2140,21 +2147,23 @@ impl<C: VoxelWorldConfig> LightRoute<C> {
         sees: &FacesSee,
         face: Option<Face>,
     ) -> u16 {
-        let (needs, shown) = match kind {
-            ColorKind::Voxel => (
-                sees.needs_color_slot(),
-                self.shown_color(id, light, sees, None),
-            ),
-            ColorKind::Sky => (
-                sees.needs_sky_color_slot(),
-                self.shown_sky_color(id, light, sees),
-            ),
+        // The colour an entry shows without a colour slot is worked out only
+        // where the entry needs it. For a chunk whose faces see more than one
+        // colour, it is the most common colour, whose cost grows with the
+        // voxels of the chunk.
+        let shown = |route: &Self| match kind {
+            ColorKind::Voxel => route.shown_color(id, light, sees, None),
+            ColorKind::Sky => route.shown_sky_color(id, light, sees),
+        };
+        let needs = match kind {
+            ColorKind::Voxel => sees.needs_color_slot(),
+            ColorKind::Sky => sees.needs_sky_color_slot(),
         };
         if !needs {
             if self.free_color_slot(id, kind) {
                 self.counters.color_given_back += 1;
             }
-            return shown;
+            return shown(self);
         }
         let chunk = &self.chunks[&id];
         let (slot, whole) = match chunk.color_slot[kind as usize] {
@@ -2169,7 +2178,7 @@ impl<C: VoxelWorldConfig> LightRoute<C> {
                     }
                     None => {
                         self.color_starved.insert(id);
-                        return shown;
+                        return shown(self);
                     }
                 }
             }
@@ -2363,6 +2372,9 @@ impl<C: VoxelWorldConfig> LightRoute<C> {
         light: &ChunkLight,
         level: Option<u8>,
     ) -> u16 {
+        #[cfg(test)]
+        self.colors_counted
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let chunk = &self.chunks[&id];
         let mut counts = Vec::new();
         let own = if chunk.kept {
@@ -2408,6 +2420,9 @@ impl<C: VoxelWorldConfig> LightRoute<C> {
             Seen::Nothing => WHITE,
             Seen::One(color) => color,
             Seen::Mixed => {
+                #[cfg(test)]
+                self.colors_counted
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 let chunk = &self.chunks[&id];
                 let mut counts = Vec::new();
                 let own = if chunk.kept {
@@ -4452,6 +4467,36 @@ mod tests {
         let (light, own) = light_seeing_two_colors();
         route.light_landed(keys[0], entities[0], light, own, SlotParts::default(), true);
         assert_eq!(route.counters.color_planes_built, built + 3);
+    }
+
+    #[test]
+    fn a_chunk_holding_a_colour_slot_counts_no_most_common_colour_as_light_lands() {
+        let mut route = route();
+        route.set_light_colors(Some(&[pack(LinearRgba::RED)]));
+        let entities = [1, 2].map(|i| Entity::from_raw_u32(i).unwrap());
+        let keys = [IVec3::ZERO, IVec3::X].map(in_world);
+        for (entity, key) in entities.iter().zip(keys) {
+            let (light, own) = light_seeing_two_colors();
+            route.light_landed(key, *entity, light, own, SlotParts::default(), true);
+            route.show(*entity, key, false);
+        }
+        for entity in entities {
+            assert!(route.chunks[&RouteId::Entity(entity)].color_slot[0].is_some());
+        }
+        let counted = route
+            .colors_counted
+            .load(std::sync::atomic::Ordering::Relaxed);
+
+        // The entries of both chunks name their colour slots, so neither
+        // chunk counts its colours, though both settle.
+        let (light, own) = light_seeing_two_colors();
+        route.light_landed(keys[0], entities[0], light, own, SlotParts::default(), true);
+        assert_eq!(
+            route
+                .colors_counted
+                .load(std::sync::atomic::Ordering::Relaxed),
+            counted
+        );
     }
 
     #[test]
