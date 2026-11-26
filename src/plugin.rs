@@ -243,20 +243,27 @@ impl<C, M: Material> WorldMaterial<C, M> {
         if world_material.cutout_mode == mode {
             return;
         }
-        world_material.cutout_mode = mode;
         let (Some(mut materials), Some(make_variant)) =
             (materials, world_material.make_variant.clone())
         else {
+            world_material.cutout_mode = mode;
             return;
         };
-        let Some((made_from, variants)) = &mut world_material.variants else {
+        let Some((made_from, _)) = &world_material.variants else {
+            world_material.cutout_mode = mode;
             return;
         };
+        // An opaque material that isn't loaded leaves the mode to apply, so
+        // the system runs again next frame.
         let Some(opaque) = materials.get(*made_from).cloned() else {
             return;
         };
+        world_material.cutout_mode = mode;
         let cutout = materials.add(make_variant(&opaque, mode));
-        if let Some(at) = FaceGroup::CUTOUT.variant_index() {
+        if let (Some(at), Some((_, variants))) = (
+            FaceGroup::CUTOUT.variant_index(),
+            world_material.variants.as_mut(),
+        ) {
             variants[at] = cutout.clone();
         }
         for children in &chunks {
@@ -314,8 +321,12 @@ pub(crate) fn add_material_path<C: VoxelWorldConfig, M: Material>(
         (
             WorldMaterial::<C, M>::follow_opaque_material
                 .run_if(resource_exists::<Assets<M>>),
-            WorldMaterial::<C, M>::follow_alpha_to_coverage
-                .run_if(resource_changed::<WorldMaterials<C>>),
+            WorldMaterial::<C, M>::follow_alpha_to_coverage.run_if(
+                |materials: Res<WorldMaterials<C>>,
+                 world_material: Res<WorldMaterial<C, M>>| {
+                    world_material.cutout_mode != cutout_alpha_mode(&materials.look)
+                },
+            ),
             warn_of_alpha_to_coverage_without_msaa::<C>.run_if(
                 |materials: Res<WorldMaterials<C>>| materials.look.alpha_to_coverage,
             ),
