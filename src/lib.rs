@@ -33,6 +33,7 @@ mod pool_budget;
 mod streaming_policy;
 #[cfg(feature = "sub_grids")]
 mod sub_grid;
+mod texture_mips;
 mod translucency;
 mod voxel;
 mod voxel_edits;
@@ -176,7 +177,10 @@ pub mod rendering {
     //! [`with_translucent_variants`](crate::prelude::VoxelWorldPlugin::with_translucent_variants),
     //! which gets one of these alpha modes:
     //!
-    //! - `AlphaMode::Mask(0.5)` for cutout faces;
+    //! - `AlphaMode::Mask(0.5)` for cutout faces, or
+    //!   `AlphaMode::AlphaToCoverage` when the
+    //!   [`TranslucentLook`](crate::prelude::TranslucentLook) of the world
+    //!   turns on `alpha_to_coverage`;
     //! - `AlphaMode::Blend` for blended faces;
     //! - `AlphaMode::Multiply` for multiplied faces.
     //!
@@ -186,6 +190,10 @@ pub mod rendering {
     //! - Cutout faces call `alpha_discard` of Bevy, which drops the pixels
     //!   with alpha under the cutoff. Bevy compiles the discard only into
     //!   pipelines of the `Mask` mode, so opaque faces don't pay for it.
+    //! - Under `AlphaToCoverage`, the alpha of a pixel decides how many MSAA
+    //!   samples it covers, so the edges of the holes in a cutout texture
+    //!   smooth. On a camera with `Msaa::Off`, Bevy compiles the discard into
+    //!   the pipeline instead, and cutout faces draw as under `Mask(0.5)`.
     //! - Under the `BLEND_MULTIPLY` shader def, the shaders return the base
     //!   colour times alpha, `vec4(base.rgb * base.a, base.a)`, unlit and not
     //!   tonemapped. The blend state of Multiply then multiplies what is

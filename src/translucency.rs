@@ -441,11 +441,15 @@ pub struct TranslucentLook {
     /// cutout materials use shrink, and every other layer averages its
     /// texels.
     ///
-    /// The crate builds the levels on the CPU, once when the texture loads and
-    /// again on each change, which makes a new texture. That work grows with
-    /// the size of the texture, and the levels take a third more GPU memory
-    /// than the texture alone. A custom material brings its own textures and
-    /// mips, and ignores this.
+    /// The crate builds the levels on the CPU, once when the texture loads.
+    /// It builds them again, as a new texture, when this setting changes, and
+    /// when the texture layers of the cutout materials change. That work grows
+    /// with the size of the texture, and the levels take a third more GPU
+    /// memory than the texture alone. The texture needs 8-bit RGBA texels, as
+    /// a PNG file gives. A texture in another format draws without mips, and
+    /// the world logs a warning once.
+    ///
+    /// A custom material brings its own textures and mips, and ignores this.
     pub mips: Option<Mips>,
 
     /// Whether cutout faces draw with alpha to coverage, which smooths the

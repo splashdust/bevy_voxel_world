@@ -13,6 +13,8 @@ use bevy::render::render_resource::AsBindGroup;
 use super::{chunk_keys, chunk_status, meshing_app, update_until, DefaultVoxelMaterial};
 use crate::prelude::*;
 use crate::rendering::VoxelWorldMaterialHandle;
+use crate::texture_mips::{coverage, level_bytes, tests::holed_texture};
+use crate::voxel_material::LoadingTexture;
 
 const STONE: u8 = 1;
 const LEAVES: u8 = 2;
@@ -72,8 +74,7 @@ fn canopy(position: IVec3) -> WorldVoxel {
 
 /// A world of the voxels `voxels` returns, with leaves cutout, glass and water
 /// blended and tint multiplied when `declared`, seen from a camera at
-/// `camera`. Its blended and multiplied faces cast shadows when
-/// `blended_shadows`.
+/// `camera`, drawn under `look`.
 ///
 /// A camera with no render target casts no spawning rays, so only the chunk
 /// of the camera and the six beside it spawn.
@@ -82,10 +83,10 @@ struct FaceWorld {
     voxels: fn(IVec3) -> WorldVoxel,
     declared: bool,
     camera: Vec3,
-    blended_shadows: bool,
     /// Whether the plugin adds a custom material itself, rather than waiting
     /// for one added by hand.
     init_custom_materials: bool,
+    look: TranslucentLook,
     #[cfg(feature = "light_propagation")]
     light: Option<LightPropagation>,
 }
@@ -102,8 +103,8 @@ impl FaceWorld {
             voxels,
             declared: true,
             camera: Vec3::splat(10.0),
-            blended_shadows: false,
             init_custom_materials: true,
+            look: TranslucentLook::default(),
             #[cfg(feature = "light_propagation")]
             light: None,
         }
@@ -139,15 +140,22 @@ impl VoxelWorldConfig for FaceWorld {
         ]
     }
 
-    fn translucent_look(&self) -> TranslucentLook {
-        TranslucentLook {
-            blended_shadows: self.blended_shadows,
-            ..default()
-        }
-    }
-
     fn init_custom_materials(&self) -> bool {
         self.init_custom_materials
+    }
+
+    fn translucent_look(&self) -> TranslucentLook {
+        self.look.clone()
+    }
+
+    /// Leaves draw layer 1, which stone shares on its sides, and glass, tint
+    /// and water draw layer 2. Stone draws layer 3 on its top and bottom.
+    fn texture_index_mapper(&self) -> TextureIndexMapperFn<u8> {
+        Arc::new(|material| match material {
+            STONE => [3, 1, 3],
+            LEAVES => [1, 1, 1],
+            _ => [2, 2, 2],
+        })
     }
 
     #[cfg(feature = "light_propagation")]
@@ -687,6 +695,338 @@ fn the_variants_follow_a_material_added_by_hand_when_its_asset_changes() {
     );
 }
 
+/// The voxel texture of every material instance that draws the chunks of
+/// the world, opaque and translucent.
+fn drawn_textures<M: Material>(
+    app: &mut App,
+    texture: impl Fn(&M) -> Handle<Image>,
+) -> HashSet<Handle<Image>> {
+    let handles: Vec<Handle<M>> = app
+        .world_mut()
+        .query::<&MeshMaterial3d<M>>()
+        .iter(app.world())
+        .map(|material| material.0.clone())
+        .collect();
+    let materials = app.world().resource::<Assets<M>>();
+    handles
+        .iter()
+        .map(|handle| texture(materials.get(handle).unwrap()))
+        .collect()
+}
+
+fn default_texture(material: &DefaultVoxelMaterial) -> Handle<Image> {
+    material.extension.voxels_texture.clone()
+}
+
+/// Replaces the texture the world loaded with [`holed_texture`], whose layer
+/// 1 has holes, as layer 2 does.
+fn load_holed_texture(app: &mut App) {
+    let handle = app
+        .world()
+        .resource::<LoadingTexture<FaceWorld>>()
+        .handle
+        .clone();
+    app.world_mut()
+        .resource_mut::<Assets<Image>>()
+        .insert(&handle, holed_texture())
+        .unwrap();
+}
+
+/// Sets the mips of the world, and returns the one texture that every
+/// instance of the material draws once the change lands.
+fn change_mips<M: Material>(
+    app: &mut App,
+    mips: Option<Mips>,
+    texture: impl Fn(&M) -> Handle<Image>,
+) -> Handle<Image> {
+    app.world_mut().resource_mut::<FaceWorld>().look.mips = mips;
+    for _ in 0..3 {
+        app.update();
+    }
+    let drawn = drawn_textures(app, texture);
+    assert_eq!(
+        drawn.len(),
+        1,
+        "the instances draw {} textures",
+        drawn.len()
+    );
+    drawn.into_iter().next().unwrap()
+}
+
+#[test]
+fn mips_are_off_by_default_and_the_chunks_draw_the_texture_as_loaded() {
+    let mut app = settled(FaceWorld::default());
+    let loaded = app
+        .world()
+        .resource::<LoadingTexture<FaceWorld>>()
+        .handle
+        .clone();
+
+    let drawn = drawn_textures(&mut app, default_texture);
+    assert_eq!(drawn, HashSet::from([loaded.clone()]));
+    let image = app
+        .world()
+        .resource::<Assets<Image>>()
+        .get(&loaded)
+        .unwrap();
+    assert_eq!(image.texture_descriptor.mip_level_count, 1);
+    let sampler = match &image.sampler {
+        bevy::image::ImageSampler::Descriptor(sampler) => sampler.mipmap_filter,
+        bevy::image::ImageSampler::Default => Default::default(),
+    };
+    assert_eq!(sampler, bevy::image::ImageFilterMode::Nearest);
+}
+
+#[test]
+fn a_change_of_mips_builds_a_new_image_that_every_instance_draws() {
+    let mut app = settled(FaceWorld::default());
+    load_holed_texture(&mut app);
+    let loaded = app
+        .world()
+        .resource::<LoadingTexture<FaceWorld>>()
+        .handle
+        .clone();
+    let top_coverage = coverage(&holed_texture(), 1, 0);
+
+    let mut seen = vec![loaded];
+    for kind in [Mips::Box, Mips::KeepCoverage, Mips::Dark] {
+        let drawn = change_mips(&mut app, Some(kind), default_texture);
+        assert!(
+            !seen.contains(&drawn),
+            "{kind:?} drew an image already drawn"
+        );
+        seen.push(drawn.clone());
+        let images = app.world().resource::<Assets<Image>>();
+        let image = images.get(&drawn).unwrap();
+        // 16 × 16 texels give five levels.
+        assert_eq!(image.texture_descriptor.mip_level_count, 5, "{kind:?}");
+
+        // Layer 1 is the layer of the cutout leaves, which stone shares on
+        // its sides. Layer 2, with the same holes, is the layer of glass.
+        let kept = coverage(image, 1, 3);
+        match kind {
+            Mips::Box => assert_eq!(
+                level_bytes(image, 1, 3),
+                level_bytes(image, 2, 3),
+                "box mips treat cutout layers as any other"
+            ),
+            Mips::KeepCoverage => assert!(
+                (kept - top_coverage).abs() <= 0.25,
+                "leaves cover {kept} of the 2 × 2 level, against {top_coverage}"
+            ),
+            Mips::Dark => assert_eq!(kept, 1.0, "dark leaves cover fully"),
+        }
+        if kind != Mips::Box {
+            assert_ne!(
+                level_bytes(image, 1, 3),
+                level_bytes(image, 2, 3),
+                "{kind:?} shrank layer 2 as a cutout layer"
+            );
+        }
+    }
+
+    let drawn = change_mips(&mut app, None, default_texture);
+    assert!(!seen.contains(&drawn), "turning mips off reused an image");
+    let image = app.world().resource::<Assets<Image>>().get(&drawn).unwrap();
+    assert_eq!(image.texture_descriptor.mip_level_count, 1);
+    assert_eq!(image.data, holed_texture().data);
+}
+
+/// Counts the remeshes that world [`FaceWorld`] announces.
+#[derive(Resource, Default)]
+struct Remeshes(usize);
+
+fn count_remeshes(
+    mut remeshes: ResMut<Remeshes>,
+    mut messages: MessageReader<ChunkWillRemesh<FaceWorld>>,
+) {
+    remeshes.0 += messages.read().count();
+}
+
+/// The entity, alpha mode, material and mesh of each child of `chunk`, in
+/// the order of the entities.
+fn children_of<M: Material>(
+    app: &mut App,
+    chunk: Entity,
+    alpha: impl Fn(&M) -> AlphaMode,
+) -> Vec<(Entity, AlphaMode, Handle<M>, Handle<Mesh>)> {
+    let mut children = group_children(app, chunk);
+    children.sort();
+    children
+        .into_iter()
+        .map(|child| {
+            let material = app
+                .world()
+                .get::<MeshMaterial3d<M>>(child)
+                .unwrap()
+                .0
+                .clone();
+            let mesh = app.world().get::<Mesh3d>(child).unwrap().0.clone();
+            let mode = alpha(app.world().resource::<Assets<M>>().get(&material).unwrap());
+            (child, mode, material, mesh)
+        })
+        .collect()
+}
+
+fn is_cutout(mode: AlphaMode) -> bool {
+    matches!(mode, AlphaMode::Mask(_) | AlphaMode::AlphaToCoverage)
+}
+
+#[test]
+fn a_change_of_alpha_to_coverage_swaps_the_cutout_instances_with_no_remesh() {
+    let mut app = settled(FaceWorld::default());
+    app.init_resource::<Remeshes>()
+        .add_systems(Update, count_remeshes);
+    // The reader first reads the messages of the last frames of streaming.
+    for _ in 0..3 {
+        app.update();
+    }
+    app.world_mut().resource_mut::<Remeshes>().0 = 0;
+    let chunk = chunk_entity(&mut app, IVec3::NEG_Y);
+    let alpha = |material: &DefaultVoxelMaterial| material.base.alpha_mode;
+    let before = children_of(&mut app, chunk, alpha);
+
+    app.world_mut()
+        .resource_mut::<FaceWorld>()
+        .look
+        .alpha_to_coverage = true;
+    for _ in 0..3 {
+        app.update();
+    }
+
+    let after = children_of(&mut app, chunk, alpha);
+    let modes = after.iter().map(|child| child.1).collect();
+    assert_eq!(
+        sorted(modes),
+        sorted(vec![
+            AlphaMode::AlphaToCoverage,
+            AlphaMode::Blend,
+            AlphaMode::Multiply
+        ])
+    );
+    assert_eq!(after.len(), before.len());
+    for (before, after) in before.iter().zip(&after) {
+        assert_eq!(before.0, after.0, "the children changed");
+        assert_eq!(
+            before.3, after.3,
+            "the {:?} child changed its mesh",
+            after.1
+        );
+        assert_eq!(
+            before.2 != after.2,
+            is_cutout(after.1),
+            "the {:?} child swapped its instance, or kept it",
+            after.1
+        );
+    }
+    assert_eq!(
+        app.world().resource::<Remeshes>().0,
+        0,
+        "the change remeshed"
+    );
+    let cutout = after
+        .iter()
+        .find(|child| is_cutout(child.1))
+        .unwrap()
+        .2
+        .clone();
+
+    // A chunk that shows cutout faces later draws the new instance too.
+    set_voxel(&mut app, IVec3::new(40, 5, 5), WorldVoxel::Solid(LEAVES));
+    let beside = chunk_entity(&mut app, IVec3::X);
+    update_until(&mut app, "the leaves to show", |app| {
+        group_children(app, beside).len() == 1
+    });
+    assert_eq!(children_of(&mut app, beside, alpha)[0].2, cutout);
+
+    app.world_mut()
+        .resource_mut::<FaceWorld>()
+        .look
+        .alpha_to_coverage = false;
+    for _ in 0..3 {
+        app.update();
+    }
+    let modes = children_of(&mut app, chunk, alpha)
+        .into_iter()
+        .map(|child| child.1)
+        .collect();
+    assert_eq!(sorted(modes), the_three_groups());
+}
+
+#[test]
+fn the_closure_of_a_custom_material_gets_alpha_to_coverage_for_cutout_faces() {
+    let called = Arc::new(Mutex::new(Vec::new()));
+    let calls = called.clone();
+    let mut app = meshing_app();
+    app.init_asset::<PaneMaterial>()
+        .add_plugins(
+            VoxelWorldPlugin::with_config(FaceWorld {
+                look: TranslucentLook {
+                    alpha_to_coverage: true,
+                    ..default()
+                },
+                ..default()
+            })
+            .with_material(PaneMaterial::opaque(LinearRgba::WHITE))
+            .with_translucent_variants(move |material, alpha_mode| {
+                calls.lock().unwrap().push(alpha_mode);
+                same_tint(material, alpha_mode)
+            }),
+        )
+        .add_systems(Startup, spawn_camera);
+    settle(&mut app);
+
+    assert_eq!(
+        sorted(called.lock().unwrap().clone()),
+        sorted(vec![
+            AlphaMode::AlphaToCoverage,
+            AlphaMode::Blend,
+            AlphaMode::Multiply
+        ])
+    );
+    let chunk = chunk_entity(&mut app, IVec3::NEG_Y);
+    let modes = child_materials::<PaneMaterial>(&mut app, chunk)
+        .into_iter()
+        .map(|child| child.alpha_mode)
+        .collect();
+    assert_eq!(
+        sorted(modes),
+        sorted(vec![
+            AlphaMode::AlphaToCoverage,
+            AlphaMode::Blend,
+            AlphaMode::Multiply
+        ])
+    );
+}
+
+#[test]
+fn alpha_to_coverage_warns_once_with_every_camera_at_msaa_off() {
+    super::warnings::warnings();
+    let mut app = meshing_app();
+    app.add_plugins(VoxelWorldPlugin::with_config(FaceWorld {
+        look: TranslucentLook {
+            alpha_to_coverage: true,
+            ..default()
+        },
+        ..default()
+    }))
+    .add_systems(Startup, |mut commands: Commands, world: Res<FaceWorld>| {
+        commands.spawn((
+            Camera3d::default(),
+            Msaa::Off,
+            Transform::from_translation(world.camera).looking_to(Vec3::NEG_Y, Vec3::Z),
+            VoxelWorldCamera::<FaceWorld>::default(),
+        ));
+        commands.spawn((Camera3d::default(), Msaa::Off));
+    });
+    settle(&mut app);
+    for _ in 0..3 {
+        app.update();
+    }
+
+    assert_eq!(super::warnings::warned("every camera has `Msaa::Off`"), 1);
+}
+
 mod shadows;
 
 #[cfg(feature = "light_propagation")]
@@ -781,6 +1121,41 @@ mod lit {
             .tint = LinearRgba::GREEN;
 
         assert_eq!(tints(&mut app), vec![LinearRgba::GREEN; 3]);
+    }
+
+    #[test]
+    fn the_look_settings_reach_every_instance_of_the_lit_default_material() {
+        let mut app = settled(lit_world());
+        let chunk = chunk_entity(&mut app, IVec3::NEG_Y);
+
+        let texture = |material: &VoxelWorldMaterial<DefaultVoxelMaterial>| {
+            material.base.extension.voxels_texture.clone()
+        };
+        let drawn = change_mips(&mut app, Some(Mips::KeepCoverage), texture);
+        let image = app.world().resource::<Assets<Image>>().get(&drawn).unwrap();
+        assert_eq!(image.texture_descriptor.mip_level_count, 5);
+
+        app.world_mut()
+            .resource_mut::<FaceWorld>()
+            .look
+            .alpha_to_coverage = true;
+        for _ in 0..3 {
+            app.update();
+        }
+        let modes = child_alpha_modes::<VoxelWorldMaterial<DefaultVoxelMaterial>>(
+            &mut app,
+            chunk,
+            |material| material.base.base.alpha_mode,
+        );
+        assert_eq!(
+            sorted(modes),
+            sorted(vec![
+                AlphaMode::AlphaToCoverage,
+                AlphaMode::Blend,
+                AlphaMode::Multiply
+            ])
+        );
+        assert_eq!(drawn_textures(&mut app, texture), HashSet::from([drawn]));
     }
 
     #[test]

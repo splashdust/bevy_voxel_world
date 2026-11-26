@@ -97,6 +97,14 @@ pub(crate) struct NeedsMaterial<C>(PhantomData<C>);
 #[derive(Component, Clone, Copy, PartialEq, Debug)]
 pub(crate) struct GroupChildren([Option<Entity>; 3]);
 
+impl GroupChildren {
+    /// Returns the child that draws the faces of `group`, if the chunk has
+    /// faces in it.
+    pub(crate) fn of(&self, group: FaceGroup) -> Option<Entity> {
+        group.child_index().and_then(|at| self.0[at])
+    }
+}
+
 /// Returns whether the child that draws `group` casts no shadow under
 /// `look`: blended and multiplied faces cast none unless
 /// [`TranslucentLook::blended_shadows`] lets them.

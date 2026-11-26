@@ -8,16 +8,20 @@ use bevy::{asset::load_internal_asset, ecs::system::EntityCommands, prelude::*};
 
 use crate::{
     blended_order::{resort_blended_faces, ResortsPerFrame},
+    chunk::Chunk,
     chunk_lifecycle::ChunkLifecycle,
     configuration::{DefaultWorld, VoxelWorldConfig},
     edits::EditsCommitted,
     material_table::WorldMaterials,
     meshing::FaceGroup,
+    translucency::TranslucentLook,
     voxel_material::{
-        add_shaders, default_material, DefaultVoxelMaterial, VOXEL_TEXTURE_SHADER_HANDLE,
+        add_shaders, default_material, follow_mips, prepare_texture,
+        DefaultVoxelMaterial, LoadingTexture, VoxelTextureMaterial,
+        VOXEL_TEXTURE_SHADER_HANDLE,
     },
     voxel_world::*,
-    voxel_world_internal::{Internals, SpawnMeshes},
+    voxel_world_internal::{GroupChildren, Internals, SpawnMeshes},
 };
 
 /// The handle of a custom material of type `M`.
@@ -46,10 +50,21 @@ pub struct VoxelWorldMaterialHandle<M: Material> {
 /// from the opaque material of a world and the alpha mode of the group.
 pub(crate) type VariantFn<M> = Arc<dyn Fn(&M, AlphaMode) -> M + Send + Sync>;
 
-/// The alpha mode each face group of translucent faces draws with, in the
-/// order of [`FaceGroup::OF_CHILDREN`].
-const VARIANT_ALPHA_MODES: [AlphaMode; 3] =
-    [AlphaMode::Mask(0.5), AlphaMode::Blend, AlphaMode::Multiply];
+/// Returns the alpha mode each face group of translucent faces draws with,
+/// in the order of [`FaceGroup::OF_CHILDREN`], with `cutout` for cutout
+/// faces.
+fn variant_alpha_modes(cutout: AlphaMode) -> [AlphaMode; 3] {
+    [cutout, AlphaMode::Blend, AlphaMode::Multiply]
+}
+
+/// Returns the alpha mode cutout faces draw with under `look`.
+fn cutout_alpha_mode(look: &TranslucentLook) -> AlphaMode {
+    if look.alpha_to_coverage {
+        AlphaMode::AlphaToCoverage
+    } else {
+        AlphaMode::Mask(0.5)
+    }
+}
 
 /// Returns how to make the variants of material `M` when `M` is exactly
 /// `StandardMaterial`: a clone with the alpha mode of the group. Returns
@@ -84,6 +99,9 @@ pub(crate) struct WorldMaterial<C, M: Material> {
     /// They are made the first time a chunk shows translucent faces, so a
     /// world without them holds only its opaque material.
     variants: Option<(AssetId<M>, [Handle<M>; 3])>,
+    /// The alpha mode cutout faces draw with, which the translucent look of
+    /// the world sets.
+    cutout_mode: AlphaMode,
     /// Whether the world has warned that its translucent faces draw with the
     /// opaque material, for want of `make_variant`.
     warned_of_no_variants: bool,
@@ -100,6 +118,7 @@ impl<C, M: Material> WorldMaterial<C, M> {
             handle,
             make_variant,
             variants: None,
+            cutout_mode: AlphaMode::Mask(0.5),
             warned_of_no_variants: false,
             insert_chunk_components: |_| {},
             _world: PhantomData,
@@ -142,7 +161,7 @@ impl<C, M: Material> WorldMaterial<C, M> {
             .is_none_or(|(made_from, _)| *made_from != handle.id())
         {
             let opaque = materials.get(handle)?.clone();
-            let variants = VARIANT_ALPHA_MODES
+            let variants = variant_alpha_modes(self.cutout_mode)
                 .map(|alpha_mode| materials.add(make_variant(&opaque, alpha_mode)));
             self.variants = Some((handle.id(), variants));
         }
@@ -182,9 +201,61 @@ impl<C, M: Material> WorldMaterial<C, M> {
         let Some(opaque) = materials.get(*made_from).cloned() else {
             return;
         };
-        for (variant, alpha_mode) in variants.iter().zip(VARIANT_ALPHA_MODES) {
+        let alpha_modes = variant_alpha_modes(world_material.cutout_mode);
+        for (variant, alpha_mode) in variants.iter().zip(alpha_modes) {
             if let Some(mut material) = materials.get_mut(variant) {
                 *material = make_variant(&opaque, alpha_mode);
+            }
+        }
+    }
+
+    /// Returns the opaque material and each variant made from it.
+    pub(crate) fn instances(&self) -> impl Iterator<Item = &Handle<M>> {
+        let variants = self.variants.iter().flat_map(|(_, variants)| variants);
+        self.handle.iter().chain(variants)
+    }
+
+    /// Makes a new cutout variant when the alpha mode of cutout faces
+    /// changes, and gives it to every cutout child of the world.
+    ///
+    /// The meshes stay, so the change needs no remesh. The blended and
+    /// multiplied variants stay too. A world whose variants aren't made yet
+    /// makes them in the new mode when a chunk first shows translucent
+    /// faces.
+    fn follow_alpha_to_coverage(
+        mut commands: Commands,
+        world_materials: Res<WorldMaterials<C>>,
+        mut world_material: ResMut<Self>,
+        materials: Option<ResMut<Assets<M>>>,
+        chunks: Query<&GroupChildren, With<Chunk<C>>>,
+    ) where
+        C: VoxelWorldConfig,
+    {
+        let mode = cutout_alpha_mode(&world_materials.look);
+        if world_material.cutout_mode == mode {
+            return;
+        }
+        world_material.cutout_mode = mode;
+        let (Some(mut materials), Some(make_variant)) =
+            (materials, world_material.make_variant.clone())
+        else {
+            return;
+        };
+        let Some((made_from, variants)) = &mut world_material.variants else {
+            return;
+        };
+        let Some(opaque) = materials.get(*made_from).cloned() else {
+            return;
+        };
+        let cutout = materials.add(make_variant(&opaque, mode));
+        if let Some(at) = FaceGroup::CUTOUT.child_index() {
+            variants[at] = cutout.clone();
+        }
+        for children in &chunks {
+            if let Some(child) = children.of(FaceGroup::CUTOUT) {
+                commands
+                    .entity(child)
+                    .try_insert(MeshMaterial3d(cutout.clone()));
             }
         }
     }
@@ -232,8 +303,15 @@ pub(crate) fn add_material_path<C: VoxelWorldConfig, M: Material>(
     }
     app.add_systems(
         Update,
-        WorldMaterial::<C, M>::follow_opaque_material
-            .run_if(resource_exists::<Assets<M>>)
+        (
+            WorldMaterial::<C, M>::follow_opaque_material
+                .run_if(resource_exists::<Assets<M>>),
+            WorldMaterial::<C, M>::follow_alpha_to_coverage
+                .run_if(resource_changed::<WorldMaterials<C>>),
+            warn_of_alpha_to_coverage_without_msaa::<C>.run_if(
+                |materials: Res<WorldMaterials<C>>| materials.look.alpha_to_coverage,
+            ),
+        )
             .before(assign_material),
     );
     app.insert_resource(WorldMaterial::<C, M>::new(handle, make_variant));
@@ -243,6 +321,32 @@ pub(crate) fn add_material_path<C: VoxelWorldConfig, M: Material>(
             .run_if(resource_changed::<WorldMaterials<C>>),
     );
     app.add_systems(Last, Internals::<C>::mirror_mesh_tags);
+}
+
+/// Warns once when cutout faces of world `C` should draw with alpha to
+/// coverage, but every camera has MSAA off.
+///
+/// Bevy draws alpha to coverage without MSAA as a cutoff at alpha 0.5, so
+/// nothing else needs doing. A world with no camera yet waits for one.
+fn warn_of_alpha_to_coverage_without_msaa<C: VoxelWorldConfig>(
+    cameras: Query<Option<&Msaa>, With<Camera>>,
+    mut warned: Local<bool>,
+) {
+    if *warned || cameras.is_empty() {
+        return;
+    }
+    // A camera without `Msaa` takes the default of Bevy, which has MSAA.
+    if cameras.iter().any(|msaa| msaa != Some(&Msaa::Off)) {
+        return;
+    }
+    *warned = true;
+    warn!(
+        "World {} draws cutout faces with alpha to coverage, which needs MSAA, \
+         but every camera has `Msaa::Off`. Cutout faces draw with a cutoff at \
+         alpha 0.5 instead. Give a camera MSAA, or turn off \
+         `TranslucentLook::alpha_to_coverage`.",
+        std::any::type_name::<C>(),
+    );
 }
 
 /// Makes a variant of the default material with the alpha mode of a group.
@@ -270,6 +374,9 @@ fn add_default_material_path<C: VoxelWorldConfig>(app: &mut App, config: &C) {
             config,
             &light,
         );
+        add_mips::<C, crate::light::material::VoxelWorldMaterial<DefaultVoxelMaterial>>(
+            app,
+        );
         return;
     }
     if app
@@ -287,6 +394,24 @@ fn add_default_material_path<C: VoxelWorldConfig>(app: &mut App, config: &C) {
         Some(handle),
         Some(Arc::new(default_material_variant)),
         false,
+    );
+    add_mips::<C, DefaultVoxelMaterial>(app);
+}
+
+/// Sets up the mips of the voxel texture of world `C`, whose default
+/// material has type `M`.
+///
+/// The mips land in the frame the texture loads, before chunks first get
+/// their material, so a world with mips on never draws without them.
+fn add_mips<C: VoxelWorldConfig, M: VoxelTextureMaterial>(app: &mut App) {
+    app.add_systems(
+        Update,
+        follow_mips::<C, M>
+            .run_if(|config: Res<C>, texture: Res<LoadingTexture<C>>| {
+                config.is_changed() || texture.is_changed()
+            })
+            .after(prepare_texture::<C>)
+            .before(Internals::<C>::assign_material::<M>),
     );
 }
 
@@ -423,7 +548,10 @@ where
     /// closure gets the material of [`with_material`](Self::with_material)
     /// and one of these modes:
     ///
-    /// - `AlphaMode::Mask(0.5)` for cutout faces;
+    /// - `AlphaMode::Mask(0.5)` for cutout faces, or
+    ///   `AlphaMode::AlphaToCoverage` when the
+    ///   [`TranslucentLook`](crate::prelude::TranslucentLook) of the world
+    ///   turns on `alpha_to_coverage`;
     /// - `AlphaMode::Blend` for blended faces;
     /// - `AlphaMode::Multiply` for multiplied faces.
     ///
@@ -432,7 +560,8 @@ where
     /// crate calls it the first time a chunk shows translucent faces. It calls
     /// it again each time the material of the world changes, so the variants
     /// follow your edits, for a material added by hand through
-    /// [`VoxelWorldMaterialHandle`] too.
+    /// [`VoxelWorldMaterialHandle`] too. A change of `alpha_to_coverage` calls
+    /// it once more for cutout faces.
     ///
     /// A world whose material is `StandardMaterial` needs no closure, since
     /// the crate copies the material and sets its `alpha_mode`. Any other

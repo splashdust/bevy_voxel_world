@@ -43,7 +43,10 @@ fn expected(glass_casts_none: bool) -> Vec<(String, bool, bool)> {
 }
 
 fn set_blended_shadows(app: &mut App, on: bool) {
-    app.world_mut().resource_mut::<FaceWorld>().blended_shadows = on;
+    app.world_mut()
+        .resource_mut::<FaceWorld>()
+        .look
+        .blended_shadows = on;
 }
 
 #[test]
@@ -71,7 +74,10 @@ fn blended_shadows_let_blended_and_multiplied_children_cast_from_the_next_frame(
 #[test]
 fn a_world_with_blended_shadows_spawns_children_that_cast() {
     let mut app = settled(FaceWorld {
-        blended_shadows: true,
+        look: TranslucentLook {
+            blended_shadows: true,
+            ..default()
+        },
         ..default()
     });
 

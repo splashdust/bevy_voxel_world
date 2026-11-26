@@ -252,6 +252,20 @@ impl<I: Copy + Eq + std::hash::Hash> MaterialTable<I> {
             .collect()
     }
 
+    /// Returns every cutout material, the materials whose texture layers
+    /// shrink by the mips the world picks.
+    pub fn cutout_materials(&self) -> Vec<I> {
+        self.materials
+            .iter()
+            .filter(|(_, properties)| {
+                properties
+                    .drawn
+                    .is_some_and(|drawn| drawn.kind == TranslucentKind::Cutout)
+            })
+            .map(|(material, _)| *material)
+            .collect()
+    }
+
     /// Returns a lookup that reads runs of voxels from this table.
     pub fn lookup(&self) -> MaterialLookup<'_, I> {
         MaterialLookup {
