@@ -2277,22 +2277,21 @@ mod tests {
 
     #[test]
     fn an_emissive_filter_cell_lights_the_cells_around_it() {
-        for crystal in [UVec3::splat(16)] {
-            let solved = solve(
-                None,
-                &chunk(|cell| {
-                    if cell == crystal {
-                        WorldVoxel::Solid(CRYSTAL)
-                    } else if cell.y < 4 {
-                        WorldVoxel::Solid(STONE)
-                    } else {
-                        WorldVoxel::Air
-                    }
-                }),
-            );
-            let (_, beside) = levels(&solved, crystal + UVec3::X);
-            assert_eq!(beside, coarse_level(1), "beside the crystal at {crystal}");
-        }
+        let crystal = UVec3::splat(16);
+        let solved = solve(
+            None,
+            &chunk(|cell| {
+                if cell == crystal {
+                    WorldVoxel::Solid(CRYSTAL)
+                } else if cell.y < 4 {
+                    WorldVoxel::Solid(STONE)
+                } else {
+                    WorldVoxel::Air
+                }
+            }),
+        );
+        let (_, beside) = levels(&solved, crystal + UVec3::X);
+        assert_eq!(beside, coarse_level(1));
         let uniform = ChunkData {
             fill_type: FillType::Uniform(WorldVoxel::Solid(CRYSTAL)),
             voxels: None,
