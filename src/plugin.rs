@@ -180,6 +180,10 @@ impl<C, M: Material> WorldMaterial<C, M> {
     /// change. In a lit world the crate also edits the opaque material as the
     /// light textures change. The variants then get the same edit twice,
     /// which costs one more preparation of their bind groups.
+    ///
+    /// The system runs only once the variants are made. Its first run may
+    /// read edits from the frames just before, which makes the variants once
+    /// more from the same opaque material and changes nothing drawn.
     fn follow_opaque_material(
         world_material: Res<Self>,
         mut changes: MessageReader<AssetEvent<M>>,
@@ -319,8 +323,13 @@ pub(crate) fn add_material_path<C: VoxelWorldConfig, M: Material>(
     app.add_systems(
         Update,
         (
+            // A world that has shown no translucent face has no variants to
+            // follow, so the system waits for them without a task each frame.
             WorldMaterial::<C, M>::follow_opaque_material
-                .run_if(resource_exists::<Assets<M>>),
+                .run_if(resource_exists::<Assets<M>>)
+                .run_if(|world_material: Res<WorldMaterial<C, M>>| {
+                    world_material.variants.is_some()
+                }),
             WorldMaterial::<C, M>::follow_alpha_to_coverage.run_if(
                 |materials: Res<WorldMaterials<C>>,
                  world_material: Res<WorldMaterial<C, M>>| {
