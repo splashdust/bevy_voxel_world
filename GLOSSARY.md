@@ -90,6 +90,10 @@ _Avoid_: transparent, alpha-blended
 A face of a translucent voxel that touches another voxel of the same material. A world shows or hides them for each translucent material: a wall of glass hides them, so it reads as one pane, and a canopy of leaves shows them.
 _Avoid_: shared face, internal face
 
+**Back face**:
+A second face on the square of a face of a translucent voxel beside air or `Unset`, which looks back into the voxel. A world shows or hides them for each translucent material: a lone block of glass that shows them shows its far sides through its near ones.
+_Avoid_: double-sided face, inward face
+
 **Voxel edit**:
 A voxel set through the voxel world. It replaces the generated voxel at its position until it is cleared or forgotten, or the world is dropped, across chunk despawns and respawns.
 _Avoid_: modified voxel, voxel write

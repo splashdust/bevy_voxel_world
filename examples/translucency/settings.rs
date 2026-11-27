@@ -175,6 +175,7 @@ pub struct MaterialFaces {
     /// Whether a blended material draws multiplied.
     pub multiplied: bool,
     pub inner_faces: InnerFaces,
+    pub back_faces: BackFaces,
     pub casts_ao: bool,
     pub takes_ao: bool,
 }
@@ -184,13 +185,19 @@ impl MaterialFaces {
     /// them.
     pub fn of(kind: Kind, multiplied: bool) -> Self {
         let cutout = kind == Kind::Cutout;
+        let multiplied = multiplied && kind == Kind::Blended;
         Self {
             kind,
-            multiplied: multiplied && kind == Kind::Blended,
+            multiplied,
             inner_faces: if cutout {
                 InnerFaces::Shown
             } else {
                 InnerFaces::Hidden
+            },
+            back_faces: if kind == Kind::Blended && !multiplied {
+                BackFaces::Shown
+            } else {
+                BackFaces::Hidden
             },
             casts_ao: cutout,
             takes_ao: true,
@@ -209,6 +216,7 @@ impl MaterialFaces {
             translucency
                 .with_light_filter(filter)
                 .with_inner_faces(self.inner_faces)
+                .with_back_faces(self.back_faces)
                 .with_casts_ao(self.casts_ao)
                 .with_takes_ao(self.takes_ao),
         )
@@ -500,7 +508,7 @@ fn not_opaque(faces: &MaterialFaces) -> bool {
 }
 
 /// Every setting the panel offers, in the order it lists them.
-pub const SETTINGS: [Setting; 12] = [
+pub const SETTINGS: [Setting; 13] = [
     Setting {
         label: "Kind",
         rust: "Translucency::cutout(), ::blended() or none",
@@ -560,6 +568,25 @@ pub const SETTINGS: [Setting; 12] = [
             get: |faces| (faces.inner_faces == InnerFaces::Hidden) as usize,
             set: |faces, option| {
                 faces.inner_faces = [InnerFaces::Shown, InnerFaces::Hidden][option]
+            },
+            shown: not_opaque,
+        },
+    },
+    Setting {
+        label: "Back faces",
+        rust: ".with_back_faces(BackFaces::Shown)",
+        tab: Tab::Faces,
+        applies: Applies::Remesh,
+        about: "The insides of the faces beside air. Shown, a lone block shows its \
+                far sides through its near ones. Hidden, it shows only the sides \
+                that face the camera, and looks hollow. Stained glass shown takes \
+                its colour twice and darkens.",
+        place: |_| Place::Blocks,
+        options: &["Shown", "Hidden"],
+        access: Access::Material {
+            get: |faces| (faces.back_faces == BackFaces::Hidden) as usize,
+            set: |faces, option| {
+                faces.back_faces = [BackFaces::Shown, BackFaces::Hidden][option]
             },
             shown: not_opaque,
         },
@@ -809,8 +836,10 @@ mod tests {
         // Stained glass is multiplied, clear glass blended and leaves cutout.
         let stained = |filter| Some(Translucency::multiplied().with_light_filter(filter));
         let mut settings = Settings::default();
-        let filter = &SETTINGS[8];
-        assert_eq!(filter.label, "Light filter");
+        let filter = SETTINGS
+            .iter()
+            .find(|setting| setting.label == "Light filter")
+            .unwrap();
         filter.set(&mut settings, Glass::Stained, 0);
         assert_eq!(
             filter_of(&settings, RED_GLASS),

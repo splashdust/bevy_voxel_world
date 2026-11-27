@@ -59,14 +59,18 @@ use bevy::reflect::Reflect;
 /// - Where two voxels of one translucent material meet, their faces are inner
 ///   faces, which [`with_inner_faces`](Self::with_inner_faces) shows or hides.
 ///
-/// A face is drawn only from the side it faces, so a camera inside a
-/// translucent volume, such as under water, sees none of its faces.
+/// Each face draws only from the side it faces. A material can also show its
+/// back faces with [`with_back_faces`](Self::with_back_faces): where a face
+/// is beside air or `Unset`, a second face on the same square looks back into
+/// the voxel. A lone block of glass then shows its far sides through its near
+/// ones, and a camera under water sees the surface above it.
 ///
 /// # Defaults
 ///
 /// | | cutout | blended | multiplied |
 /// |---|---|---|---|
 /// | Inner faces | shown | hidden | hidden |
+/// | Back faces | hidden | shown | hidden |
 /// | Casts ambient occlusion | yes | no | no |
 /// | Takes ambient occlusion | yes | yes | yes |
 /// | Light filter | clear | clear | clear |
@@ -79,6 +83,7 @@ pub struct Translucency {
     pub(crate) kind: TranslucentKind,
     pub(crate) light_filter: LightFilter,
     pub(crate) inner_faces: InnerFaces,
+    pub(crate) back_faces: BackFaces,
     pub(crate) casts_ao: bool,
     pub(crate) takes_ao: bool,
 }
@@ -106,6 +111,7 @@ impl Translucency {
             kind: TranslucentKind::Cutout,
             light_filter: LightFilter::default(),
             inner_faces: InnerFaces::Shown,
+            back_faces: BackFaces::Hidden,
             casts_ao: true,
             takes_ao: true,
         }
@@ -117,13 +123,15 @@ impl Translucency {
     /// Blended faces draw after the opaque and cutout faces, in the order that
     /// [`TranslucentLook::blended_order`] sets. Inner faces are hidden, so a
     /// wall of glass reads as one pane, and a lake as one layer of water
-    /// however deep it is. Its voxels cast no ambient occlusion, so the ground
-    /// under water doesn't darken.
+    /// however deep it is. Back faces show, so a lone block of glass shows its
+    /// far sides through its near ones. Its voxels cast no ambient occlusion,
+    /// so the ground under water doesn't darken.
     pub fn blended() -> Self {
         Self {
             kind: TranslucentKind::Blended,
             light_filter: LightFilter::default(),
             inner_faces: InnerFaces::Hidden,
+            back_faces: BackFaces::Shown,
             casts_ao: false,
             takes_ao: true,
         }
@@ -141,10 +149,13 @@ impl Translucency {
     /// outwards only where something behind it is lit.
     ///
     /// Multiplied faces give the same result in any order, so they never sort.
-    /// The other defaults are those of [`blended`](Self::blended).
+    /// Back faces are hidden, since light seen through both sides of a block
+    /// would take its colour twice and darken. The other defaults are those of
+    /// [`blended`](Self::blended).
     pub fn multiplied() -> Self {
         Self {
             kind: TranslucentKind::Multiplied,
+            back_faces: BackFaces::Hidden,
             ..Self::blended()
         }
     }
@@ -172,6 +183,27 @@ impl Translucency {
             inner_faces,
             ..self
         }
+    }
+
+    /// Returns this material with its back faces shown or hidden. A back face
+    /// is a second face on the square of a face beside air or `Unset`, which
+    /// looks back into the voxel.
+    ///
+    /// Shown by default for blended, and hidden for cutout and multiplied.
+    /// Shown back faces let a lone block of glass show its far sides through
+    /// its near ones, and let a camera under water see the surface above it.
+    /// In a lit world, a back face takes the light inside the voxel. Its
+    /// ambient occlusion comes from the voxels beside the voxel, so the inside
+    /// of a block of glass on stone darkens along the stone.
+    ///
+    /// Where two translucent materials meet, neither shows a back face, since
+    /// the face of the other material already covers the square from that
+    /// side.
+    ///
+    /// Each back face is one more face to mesh, draw and sort. So showing them
+    /// doubles the faces of the material beside air.
+    pub fn with_back_faces(self, back_faces: BackFaces) -> Self {
+        Self { back_faces, ..self }
     }
 
     /// Returns this material with its voxels casting ambient occlusion on the
@@ -209,6 +241,17 @@ pub enum InnerFaces {
     /// leaves outside them.
     Shown,
     /// Hidden, so a wall of glass reads as one pane.
+    Hidden,
+}
+
+/// Whether the faces of a translucent voxel beside air or `Unset` also draw
+/// from inside the voxel.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Reflect)]
+pub enum BackFaces {
+    /// Drawn, so a lone block of glass shows its far sides through its near
+    /// ones.
+    Shown,
+    /// Hidden, so each face draws only from outside the voxel.
     Hidden,
 }
 
@@ -562,15 +605,20 @@ mod tests {
             Translucency::cutout(),
             Translucency::cutout()
                 .with_inner_faces(InnerFaces::Shown)
+                .with_back_faces(BackFaces::Hidden)
                 .with_casts_ao(true)
                 .with_takes_ao(true)
                 .with_light_filter(LightFilter::dim(0.0))
         );
-        for hidden in [Translucency::blended(), Translucency::multiplied()] {
+        for (hidden, back_faces) in [
+            (Translucency::blended(), BackFaces::Shown),
+            (Translucency::multiplied(), BackFaces::Hidden),
+        ] {
             assert_eq!(
                 hidden,
                 hidden
                     .with_inner_faces(InnerFaces::Hidden)
+                    .with_back_faces(back_faces)
                     .with_casts_ao(false)
                     .with_takes_ao(true)
                     .with_light_filter(LightFilter::dim(0.0))

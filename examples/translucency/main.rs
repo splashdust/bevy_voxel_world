@@ -13,7 +13,7 @@
 //!
 //! - **Faces:** how the faces of each material draw. The settings of a
 //!   material apply to the material picked at the top: its kind, whether it
-//!   draws multiplied, its inner faces and its ambient occlusion. The
+//!   draws multiplied, its inner and back faces, and its ambient occlusion. The
 //!   settings below them apply to every translucent face: mips, alpha to
 //!   coverage and the order blended faces draw in.
 //! - **Light**, built with `light_propagation` only: the light filter of the
@@ -28,7 +28,7 @@
 //! and the cross beside it resets it.
 //!
 //! The bar at the bottom moves the camera to the places where the settings
-//! show best, as do the keys 1 to 7:
+//! show best, as do the keys 1 to 8:
 //!
 //! 1. The nave, from its west end, looking across the arcade at the floor
 //!    of the north aisle, where each window lays a band of its colour.
@@ -44,6 +44,7 @@
 //! 6. The high altar, with the sanctuary lamp inside red glass on it.
 //! 7. The cathedral and the tree from across the river and far off, where
 //!    mips show.
+//! 8. A row of lone blocks of each material on the square, for back faces.
 //!
 //! The bar lights up the place the camera is at, and underlines the place
 //! the hovered setting shows best from. The right mouse button orbits the

@@ -324,11 +324,15 @@ fn a_change_of_kind_remeshes_the_chunks_from_their_voxels_with_no_publish() {
 type Change = fn(&mut DrawWorld);
 
 #[test]
-fn a_change_of_inner_faces_ambient_occlusion_or_blended_order_remeshes() {
-    let changes: [(&str, Change); 4] = [
+fn a_change_of_faces_ambient_occlusion_or_blended_order_remeshes() {
+    let changes: [(&str, Change); 5] = [
         ("inner faces", |world| {
             world.glass =
                 Some(Translucency::blended().with_inner_faces(InnerFaces::Shown));
+        }),
+        ("back faces", |world| {
+            world.glass =
+                Some(Translucency::blended().with_back_faces(BackFaces::Hidden));
         }),
         ("casting ambient occlusion", |world| {
             world.leaves = Some(Translucency::cutout().with_casts_ao(false));

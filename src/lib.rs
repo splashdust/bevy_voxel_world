@@ -74,7 +74,8 @@ pub mod prelude {
         StampError, StampPreview, StampVoxel, Stamped, SubGrid,
     };
     pub use crate::translucency::{
-        BlendedOrder, InnerFaces, LightFilter, Mips, Translucency, TranslucentLook,
+        BackFaces, BlendedOrder, InnerFaces, LightFilter, Mips, Translucency,
+        TranslucentLook,
     };
     pub use crate::voxel::{VoxelFace, WorldVoxel, VOXEL_SIZE};
     pub use crate::voxel_world::{
@@ -121,7 +122,7 @@ pub mod rendering {
     //! | 2 | `uv` | The mesher's texture coordinates. |
     //! | 5 | `color` | The mesher's vertex colour. The crate's mesher puts ambient occlusion in it. |
     //! | 6 | `instance_index` | Flat. Present under Bevy's `VERTEX_OUTPUT_INSTANCE_INDEX` shader def. |
-    //! | 8 | `tex_idx` | Flat. The voxel's top, side and bottom texture indices from [`texture_index_mapper`](crate::prelude::VoxelWorldConfig::texture_index_mapper). |
+    //! | 8 | `tex_idx` | Flat. The top, side and bottom texture indices of the voxel, from [`texture_index_mapper`](crate::prelude::VoxelWorldConfig::texture_index_mapper). A back face holds them with the top and bottom swapped, so a shader that picks the face from `local_normal` shows the top texture on the inside of the top. |
     //! | 9 | `local_position` | The position in the chunk's padded local coordinates, centroid-sampled. |
     //! | 10 | `local_normal` | The normal in the chunk's padded local coordinates, as the mesh holds it. |
     //! | 11 | `light_tag` | Flat. The chunk's `MeshTag`, present only under the `VOXEL_LIGHT` shader def of a lit world. |

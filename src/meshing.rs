@@ -15,10 +15,23 @@
 //! # Translucent faces
 //!
 //! A face of a translucent voxel shows beside air, beside `Unset` and beside
-//! another translucent material, and never against an opaque voxel. With back
-//! faces culled, a blended voxel draws only the faces turned to the camera.
-//! So a lake whose material hides its inner faces draws one layer of tint,
-//! however deep the lake is.
+//! another translucent material, and never against an opaque voxel. Each face
+//! draws only from its front, so a lake whose material hides its inner faces
+//! draws one layer of tint from above, however deep the lake is.
+//!
+//! A material that shows its back faces gets a second face on the square of
+//! each face beside air or `Unset`, facing back into the voxel. Then a lone
+//! block of glass shows its far sides through its near ones. The mesh holds
+//! back faces as faces of their own rather than drawing every face from both
+//! sides, for three reasons:
+//!
+//! - The light of a face is read from the cell its normal points into. A back
+//!   face has a normal of its own, so it reads the cell of the translucent
+//!   voxel. A face drawn from behind would read the cell outside the voxel.
+//! - Each material decides for itself. Culling is a setting of the pipeline
+//!   of a face group, so turning it off would draw every material of the
+//!   group from both sides.
+//! - A custom material and its shader draw back faces with no change.
 //!
 //! Blended faces stay one quad per voxel side, since the crate sorts blended
 //! meshes by the centre of each triangle, and a merged quad has one centre
@@ -131,7 +144,8 @@ impl<I: Copy + Eq + Hash> MeshingMaterials<I> {
     /// - Between two voxels of one translucent material, the faces follow the
     ///   [`InnerFaces`](crate::prelude::InnerFaces) of the material.
     ///
-    /// Air and `Unset` voxels have no faces.
+    /// Air and `Unset` voxels have no faces. A face that shows may show its
+    /// back too, as [`back_face_shows`](Self::back_face_shows) says.
     pub fn face_shows(&self, voxel: WorldVoxel<I>, neighbour: WorldVoxel<I>) -> bool {
         let WorldVoxel::Solid(material) = voxel else {
             return false;
@@ -147,6 +161,32 @@ impl<I: Copy + Eq + Hash> MeshingMaterials<I> {
             return false;
         }
         !(beside == material && neighbour.hides_inner_faces())
+    }
+
+    /// Returns whether the face of `voxel` towards `neighbour` also shows its
+    /// back: a second face on the same square, which looks from `neighbour`
+    /// into `voxel`.
+    ///
+    /// A back face shows where `voxel` is translucent, its material shows its
+    /// [`BackFaces`](crate::prelude::BackFaces), and `neighbour` is air or
+    /// `Unset`. A mesher builds the back face as the face of `neighbour`
+    /// towards `voxel` would be, with its normal and ambient occlusion on that
+    /// side, in the face group of the material of `voxel`. It swaps the
+    /// texture layers of the top and the bottom, since a shader picks the
+    /// layer by the normal: the inside of the top of a voxel faces down and
+    /// still shows the top texture.
+    pub fn back_face_shows(
+        &self,
+        voxel: WorldVoxel<I>,
+        neighbour: WorldVoxel<I>,
+    ) -> bool {
+        let WorldVoxel::Solid(material) = voxel else {
+            return false;
+        };
+        let Some(table) = self.table() else {
+            return false;
+        };
+        !neighbour.is_solid() && table.get(material).shows_back_faces()
     }
 
     /// Returns the face group the faces of `material` go in.
@@ -467,6 +507,11 @@ struct TranslucentColumns {
     /// of its material. The mesher compares materials only where two such
     /// voxels meet.
     hidden: Vec<u64>,
+    /// Where the voxel is translucent and shows its back faces.
+    back: Vec<u64>,
+    /// Whether any bit of `back` is set, so that the chunk has rows of back
+    /// faces to fill.
+    any_back: bool,
 }
 
 /// What decides how a face looks, and whether it merges with the faces next
@@ -517,6 +562,14 @@ impl<I: PartialEq> PartialEq for FaceLook<I> {
 /// The face is hidden again where both voxels are translucent, hide their
 /// inner faces, and hold the same material. Only those pairs of voxels are
 /// compared, so a world with no such material compares none.
+///
+/// # Back faces
+///
+/// A back face is meshed as a face of the voxel in front, which is air or
+/// `Unset`, turned towards the translucent voxel. It lies in the rows of that
+/// layer and takes its ambient occlusion from the layer of the translucent
+/// voxel, so the same merging and corners serve it. Back faces fill rows of
+/// their own, which a chunk without them never allocates.
 pub(crate) fn binary_chunk_mesh<I: Copy + Eq + Hash>(
     voxels: &[WorldVoxel<I>],
     shape: &RuntimeShape<u32, 3>,
@@ -550,6 +603,8 @@ pub(crate) fn binary_chunk_mesh<I: Copy + Eq + Hash>(
                 translucent: vec![0u64; layer_size],
                 casters: vec![0u64; layer_size],
                 hidden: vec![0u64; layer_size],
+                back: vec![0u64; layer_size],
+                any_back: false,
             };
             for (z, layer) in voxels.chunks_exact(layer_size).enumerate() {
                 for (column, voxel) in layer.iter().enumerate() {
@@ -567,6 +622,10 @@ pub(crate) fn binary_chunk_mesh<I: Copy + Eq + Hash>(
                     }
                     if properties.hides_inner_faces() {
                         columns.hidden[column] |= bit;
+                    }
+                    if properties.shows_back_faces() {
+                        columns.back[column] |= bit;
+                        columns.any_back = true;
                     }
                 }
             }
@@ -614,6 +673,18 @@ pub(crate) fn binary_chunk_mesh<I: Copy + Eq + Hash>(
         vec![0; extents[FACE_DIRECTIONS[face].axes[0]] * row_counts[face]]
     });
     let mut row_masks = [[0u64; MAX_BINARY_MESH_EXTENT as usize]; 6];
+    // The back faces, in rows laid out as `face_rows` and `row_masks`. A back
+    // face lies in the layer of the voxel in front of its face, and faces the
+    // other way. The rows stay empty in a chunk without back faces.
+    let any_back = translucent.as_ref().is_some_and(|columns| columns.any_back);
+    let mut back_rows: [Vec<u64>; 6] = std::array::from_fn(|face| {
+        if any_back {
+            vec![0; face_rows[face].len()]
+        } else {
+            Vec::new()
+        }
+    });
+    let mut back_masks = [[0u64; MAX_BINARY_MESH_EXTENT as usize]; 6];
     for y in 1..size_y - 1 {
         for x in 1..size_x - 1 {
             let [neg_x, neg_y, neg_z, pos_x, pos_y, pos_z] = match &translucent {
@@ -684,6 +755,49 @@ pub(crate) fn binary_chunk_mesh<I: Copy + Eq + Hash>(
                     row_masks[face][z] |= 1 << y;
                 }
             }
+
+            let Some(translucent) = translucent.as_ref().filter(|_| any_back) else {
+                continue;
+            };
+            let back = translucent.back[x + y * size_x];
+            if back == 0 {
+                continue;
+            }
+            // Where voxel z of the column at x and y is air or `Unset`. A face
+            // shows its back only there: beside another translucent material,
+            // the face of that material covers the square from that side.
+            let open = |x: usize, y: usize| {
+                let at = x + y * size_x;
+                !(opaque[at] | translucent.translucent[at])
+            };
+            // The back face of a face towards -x faces +x, and lies in the
+            // layer before the voxel. Each pair below goes the same way along
+            // its axis.
+            for (face, bits, layer) in [
+                (3, back & neg_x & open(x - 1, y), x - 1),
+                (0, back & pos_x & open(x + 1, y), x + 1),
+            ] {
+                back_rows[face][layer * size_y + y] |= bits;
+                back_masks[face][layer] |= ((bits != 0) as u64) << y;
+            }
+            for (face, bits, layer) in [
+                (4, back & neg_y & open(x, y - 1), y - 1),
+                (1, back & pos_y & open(x, y + 1), y + 1),
+            ] {
+                back_rows[face][layer * size_x + x] |= bits;
+                back_masks[face][layer] |= ((bits != 0) as u64) << x;
+            }
+            let open_z = open(x, y);
+            for (face, bits, step) in [
+                (5, back & neg_z & open_z << 1, -1),
+                (2, back & pos_z & open_z >> 1, 1),
+            ] {
+                for z in set_bits(bits) {
+                    let layer = z.wrapping_add_signed(step);
+                    back_rows[face][layer * size_y + y] |= 1 << x;
+                    back_masks[face][layer] |= 1 << y;
+                }
+            }
         }
     }
 
@@ -697,66 +811,77 @@ pub(crate) fn binary_chunk_mesh<I: Copy + Eq + Hash>(
         alone: false,
     };
     let mut looks = vec![unset; row_length * row_length];
+    // Each quad with its direction, its look and whether it is a back face.
     let mut quads = Vec::new();
     for (face, direction) in FACE_DIRECTIONS.iter().enumerate() {
         let [normal_axis, u_axis, v_axis] = direction.axes;
-        let layers = face_rows[face].chunks_exact_mut(row_counts[face]);
-        for ((layer, rows), &row_mask) in layers.enumerate().zip(&row_masks[face]) {
-            // The padding layers have no faces, so the front layer of the
-            // first one is never read, and may wrap.
-            let front_layer = if direction.positive {
-                layer + 1
+        for back in [false, true] {
+            let (all_rows, masks) = if back {
+                (&mut back_rows[face], &back_masks[face])
             } else {
-                layer.wrapping_sub(1)
+                (&mut face_rows[face], &row_masks[face])
             };
-            for v in set_bits(row_mask) {
-                for u in set_bits(rows[v]) {
-                    let voxel_index = layer * strides[normal_axis]
-                        + u * strides[u_axis]
-                        + v * strides[v_axis];
-                    let voxel = voxels[voxel_index];
-                    let around = || casters_around(normal_axis, front_layer, u, v);
-                    looks[u + v * row_length] = match (&mut lookup, voxel) {
-                        (Some(lookup), WorldVoxel::Solid(material)) => {
-                            let properties = lookup.get(material);
-                            let group = FaceGroup::of(properties.drawn);
-                            FaceLook {
-                                casters_around: if properties.takes_ao() {
-                                    around()
-                                } else {
-                                    0
-                                },
-                                voxel,
-                                group,
-                                alone: group.is_blended(),
+            let layers = all_rows.chunks_exact_mut(row_counts[face]);
+            for ((layer, rows), &row_mask) in layers.enumerate().zip(masks) {
+                // A padding layer holds no faces of its own voxels, only back
+                // faces, whose front layer is inside. So the front layer of a
+                // padding layer is read only where it is inside, and may wrap
+                // otherwise.
+                let front_layer = if direction.positive {
+                    layer + 1
+                } else {
+                    layer.wrapping_sub(1)
+                };
+                let voxel_layer = if back { front_layer } else { layer };
+                for v in set_bits(row_mask) {
+                    for u in set_bits(rows[v]) {
+                        let voxel_index = voxel_layer * strides[normal_axis]
+                            + u * strides[u_axis]
+                            + v * strides[v_axis];
+                        let voxel = voxels[voxel_index];
+                        let around = || casters_around(normal_axis, front_layer, u, v);
+                        looks[u + v * row_length] = match (&mut lookup, voxel) {
+                            (Some(lookup), WorldVoxel::Solid(material)) => {
+                                let properties = lookup.get(material);
+                                let group = FaceGroup::of(properties.drawn);
+                                FaceLook {
+                                    casters_around: if properties.takes_ao() {
+                                        around()
+                                    } else {
+                                        0
+                                    },
+                                    voxel,
+                                    group,
+                                    alone: group.is_blended(),
+                                }
                             }
-                        }
-                        _ => FaceLook {
-                            casters_around: around(),
-                            voxel,
-                            group: FaceGroup::OPAQUE,
-                            alone: false,
-                        },
-                    };
+                            _ => FaceLook {
+                                casters_around: around(),
+                                voxel,
+                                group: FaceGroup::OPAQUE,
+                                alone: false,
+                            },
+                        };
+                    }
                 }
+                merge_faces(
+                    rows,
+                    row_mask,
+                    |u, v| looks[u + v * row_length],
+                    |u, v, width, height, look| {
+                        let mut minimum = [0; 3];
+                        minimum[normal_axis] = layer as u32;
+                        minimum[u_axis] = u as u32;
+                        minimum[v_axis] = v as u32;
+                        let quad = Quad {
+                            minimum,
+                            width,
+                            height,
+                        };
+                        quads.push((face, quad, look, back));
+                    },
+                );
             }
-            merge_faces(
-                rows,
-                row_mask,
-                |u, v| looks[u + v * row_length],
-                |u, v, width, height, look| {
-                    let mut minimum = [0; 3];
-                    minimum[normal_axis] = layer as u32;
-                    minimum[u_axis] = u as u32;
-                    minimum[v_axis] = v as u32;
-                    let quad = Quad {
-                        minimum,
-                        width,
-                        height,
-                    };
-                    quads.push((face, quad, look));
-                },
-            );
         }
     }
 
@@ -765,7 +890,7 @@ pub(crate) fn binary_chunk_mesh<I: Copy + Eq + Hash>(
     // them, so the list of groups grows with the blended materials it
     // declares.
     let mut quad_counts = vec![0; FaceGroup::MULTIPLIED.index() + 1];
-    for (_, _, look) in &quads {
+    for (_, _, look, _) in &quads {
         let at = look.group.index();
         if at >= quad_counts.len() {
             quad_counts.resize(at + 1, 0);
@@ -782,11 +907,17 @@ pub(crate) fn binary_chunk_mesh<I: Copy + Eq + Hash>(
                 .then(|| MeshBuffers::new(count, shape, texture_scale))
         })
         .collect();
-    for (face, quad, look) in quads {
-        let material_type = match look.voxel {
+    for (face, quad, look, back) in quads {
+        let mut material_type = match look.voxel {
             WorldVoxel::Solid(mt) => texture_index_mapper(mt),
             _ => [0, 0, 0],
         };
+        // A shader picks the texture layer by the normal. The back face of the
+        // top faces down, so the layers of the top and the bottom swap for it
+        // to show the top.
+        if back {
+            material_type.swap(0, 2);
+        }
         let casts = |bit: u16| look.casters_around >> bit & 1 == 1;
         // Around the voxel in front, starting at the one before it along u and
         // going round towards the one before it along v.

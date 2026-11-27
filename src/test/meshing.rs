@@ -331,7 +331,10 @@ const REFERENCE_DIRECTIONS: [ReferenceDirection; 6] = [
 
 /// Meshes the voxels of `input` the plainest way, as a reference for the
 /// built-in mesher: one quad for each face that `face_shows` shows, in the
-/// group that `face_group` names. It shares no code with the built-in mesher.
+/// group that `face_group` names. Where `back_face_shows` says so, a second
+/// quad on the same square faces back towards the voxel, as a face of the
+/// voxel in front would, with the textures of the top and bottom swapped. It
+/// shares no code with the built-in mesher.
 ///
 /// The data shape of `input` must be its mesh shape. Texture coordinates are
 /// only right up to an offset, since a texture repeats.
@@ -345,6 +348,52 @@ fn reference_faces(input: &MeshingInput<u8>) -> HashMap<FaceGroup, Vec<MeshQuad>
     let texture_scale = (1u32 << input.lod_level) as f32;
     let materials = &input.materials;
 
+    // The quad of the face of the voxel at `position` that looks along
+    // `direction`, drawn as a face of `material` with the texture layers
+    // `textures`.
+    let quad = |position: IVec3,
+                direction: &ReferenceDirection,
+                material: u8,
+                textures: [u32; 3]| {
+        let ReferenceDirection { normal, u, v, .. } = *direction;
+        let front = position + normal;
+        let base = position + normal.max(IVec3::ZERO);
+        let corner_offsets = [(0, 0), (1, 0), (0, 1), (1, 1)];
+        let corners = corner_offsets.map(|(a, b)| base + u * a + v * b);
+        let ao = corner_offsets.map(|(a, b)| {
+            if !materials.takes_ao(material) {
+                return 3;
+            }
+            let (along_u, along_v) = (u * (2 * a - 1), v * (2 * b - 1));
+            let casts = |offset: IVec3| materials.casts_ao(at(front + offset));
+            let (side_u, side_v) = (casts(along_u), casts(along_v));
+            if side_u && side_v {
+                0
+            } else {
+                3 - side_u as u32 - side_v as u32 - casts(along_u + along_v) as u32
+            }
+        });
+        let counter_clockwise = u.cross(v).dot(normal) > 0;
+        MeshQuad {
+            indices: if counter_clockwise {
+                [0, 1, 2, 1, 3, 2]
+            } else {
+                [0, 2, 1, 1, 2, 3]
+            },
+            corners,
+            normals: [normal.as_vec3().to_array().map(f32::to_bits); 4],
+            tex_coords: corners.map(|corner| {
+                let at = corner.as_vec3() * voxel_size * texture_scale;
+                Vec2::new(at.dot(direction.texture_u), at.dot(direction.texture_v))
+            }),
+            materials: [textures; 4],
+            colors: ao.map(|ao| {
+                let shade = [0.1, 0.3, 0.5, 1.0][ao as usize];
+                [shade, shade, shade, 1.0_f32].map(f32::to_bits)
+            }),
+        }
+    };
+
     let mut faces: HashMap<FaceGroup, Vec<MeshQuad>> = HashMap::new();
     for z in 1..shape.z - 1 {
         for y in 1..shape.y - 1 {
@@ -353,56 +402,22 @@ fn reference_faces(input: &MeshingInput<u8>) -> HashMap<FaceGroup, Vec<MeshQuad>
                 let WorldVoxel::Solid(material) = at(position) else {
                     continue;
                 };
+                let textures = (input.texture_index_mapper)(material);
                 for direction in &REFERENCE_DIRECTIONS {
-                    let ReferenceDirection { normal, u, v, .. } = *direction;
-                    let front = position + normal;
+                    let front = position + direction.normal;
                     if !materials.face_shows(at(position), at(front)) {
                         continue;
                     }
-                    let base = position + normal.max(IVec3::ZERO);
-                    let corner_offsets = [(0, 0), (1, 0), (0, 1), (1, 1)];
-                    let corners = corner_offsets.map(|(a, b)| base + u * a + v * b);
-                    let ao = corner_offsets.map(|(a, b)| {
-                        if !materials.takes_ao(material) {
-                            return 3;
-                        }
-                        let (along_u, along_v) = (u * (2 * a - 1), v * (2 * b - 1));
-                        let casts =
-                            |offset: IVec3| materials.casts_ao(at(front + offset));
-                        let (side_u, side_v) = (casts(along_u), casts(along_v));
-                        if side_u && side_v {
-                            0
-                        } else {
-                            3 - side_u as u32
-                                - side_v as u32
-                                - casts(along_u + along_v) as u32
-                        }
-                    });
-                    let counter_clockwise = u.cross(v).dot(normal) > 0;
-                    faces
-                        .entry(materials.face_group(material))
-                        .or_default()
-                        .push(MeshQuad {
-                            indices: if counter_clockwise {
-                                [0, 1, 2, 1, 3, 2]
-                            } else {
-                                [0, 2, 1, 1, 2, 3]
-                            },
-                            corners,
-                            normals: [normal.as_vec3().to_array().map(f32::to_bits); 4],
-                            tex_coords: corners.map(|corner| {
-                                let at = corner.as_vec3() * voxel_size * texture_scale;
-                                Vec2::new(
-                                    at.dot(direction.texture_u),
-                                    at.dot(direction.texture_v),
-                                )
-                            }),
-                            materials: [(input.texture_index_mapper)(material); 4],
-                            colors: ao.map(|ao| {
-                                let shade = [0.1, 0.3, 0.5, 1.0][ao as usize];
-                                [shade, shade, shade, 1.0_f32].map(f32::to_bits)
-                            }),
-                        });
+                    let group = faces.entry(materials.face_group(material)).or_default();
+                    group.push(quad(position, direction, material, textures));
+                    if materials.back_face_shows(at(position), at(front)) {
+                        let back = REFERENCE_DIRECTIONS
+                            .iter()
+                            .find(|back| back.normal == -direction.normal)
+                            .unwrap();
+                        let [top, side, bottom] = textures;
+                        group.push(quad(front, back, material, [bottom, side, top]));
+                    }
                 }
             }
         }
@@ -421,7 +436,7 @@ fn the_mesher_covers_the_reference_faces_with_quads_that_look_the_same() {
 
 /// The built-in mesher covers the faces of the reference mesher among voxels
 /// of several translucent materials of each kind, with both settings of inner
-/// faces and of ambient occlusion.
+/// faces, of back faces and of ambient occlusion.
 #[test]
 fn the_mesher_covers_the_reference_faces_among_translucent_voxels() {
     let rng = StdRng::seed_from_u64(0x61A55);
@@ -740,7 +755,7 @@ const VINES: u8 = 12;
 
 /// The face rules of a world with stone and two more opaque materials below
 /// 4, and translucent materials of each kind from 4 to 12, with both settings
-/// of inner faces and of ambient occlusion.
+/// of inner faces, of back faces and of ambient occlusion.
 fn translucent_materials() -> MeshingMaterials<u8> {
     MeshingMaterials::of_table(Arc::new(MaterialTable::of_translucent(vec![
         (LEAVES, Translucency::cutout()),
@@ -761,10 +776,21 @@ fn translucent_materials() -> MeshingMaterials<u8> {
             AMBER,
             Translucency::multiplied()
                 .with_inner_faces(InnerFaces::Shown)
+                .with_back_faces(BackFaces::Shown)
                 .with_casts_ao(true),
         ),
-        (ICE, Translucency::blended().with_takes_ao(false)),
-        (VINES, Translucency::cutout().with_takes_ao(false)),
+        (
+            ICE,
+            Translucency::blended()
+                .with_back_faces(BackFaces::Hidden)
+                .with_takes_ao(false),
+        ),
+        (
+            VINES,
+            Translucency::cutout()
+                .with_back_faces(BackFaces::Shown)
+                .with_takes_ao(false),
+        ),
     ])))
 }
 
@@ -794,6 +820,37 @@ fn the_face_rules_show_the_faces_a_player_should_see() {
     assert!(shows(solid(GLASS_BRICKS), solid(GLASS_BRICKS)));
     // Nothing shows a face of air.
     assert!(!shows(WorldVoxel::Air, solid(GLASS)));
+}
+
+#[test]
+fn back_faces_show_where_a_translucent_face_meets_open_space() {
+    let materials = translucent_materials();
+    let solid = WorldVoxel::Solid;
+    let back = |voxel, neighbour| materials.back_face_shows(voxel, neighbour);
+
+    // Blended glass shows its back faces, so the far sides of a lone block
+    // show through the near ones.
+    for open in [WorldVoxel::Air, WorldVoxel::Unset] {
+        assert!(back(solid(GLASS), open));
+        assert!(back(solid(VINES), open));
+        assert!(back(solid(AMBER), open));
+        // Cutout and multiplied faces hide them by default, and so does a
+        // material that says so.
+        assert!(!back(solid(LEAVES), open));
+        assert!(!back(solid(STAINED_GLASS), open));
+        assert!(!back(solid(ICE), open));
+        assert!(!back(solid(STONE), open));
+    }
+    // Where glass meets water, the face of the water already covers the
+    // square from the side of the glass.
+    assert!(!back(solid(GLASS), solid(WATER)));
+    assert!(!back(solid(GLASS), solid(STONE)));
+    assert!(!back(solid(GLASS_BRICKS), solid(GLASS_BRICKS)));
+    assert!(!back(WorldVoxel::Air, solid(GLASS)));
+    // A world without translucent materials shows no back faces.
+    assert!(
+        !MeshingMaterials::all_opaque().back_face_shows(solid(GLASS), WorldVoxel::Air)
+    );
 }
 
 /// Meshes a chunk of the padded shape 8³ that is `around` everywhere except
@@ -855,11 +912,90 @@ fn each_blended_quad_is_one_voxel_side() {
     let pane = block(IVec3::new(2, 3, 2), IVec3::new(5, 3, 5), GLASS);
     let quads = quads_of(&mesh_of(WorldVoxel::Air, &pane), GLASS);
 
-    // 16 faces on top, 16 below, and 4 along each of the four edges.
-    assert_eq!(quads.len(), 48);
+    // 16 faces on top, 16 below, and 4 along each of the four edges, each
+    // with its back face.
+    assert_eq!(quads.len(), 2 * 48);
     for quad in quads {
         assert_eq!(quad.faces().len(), 1, "{quad:?}");
     }
+}
+
+/// The normal of `quad`.
+fn normal_of(quad: &MeshQuad) -> IVec3 {
+    Vec3::from_array(quad.normals[0].map(f32::from_bits)).as_ivec3()
+}
+
+#[test]
+fn a_lone_glass_block_shows_its_far_sides_through_its_near_ones() {
+    let position = IVec3::new(3, 3, 3);
+    let quads = quads_of(&mesh_of(WorldVoxel::Air, &[(position, GLASS)]), GLASS);
+
+    // Six faces outwards, and six on the same squares facing in, so a camera
+    // on any side sees all six.
+    assert_eq!(quads.len(), 12);
+    let centre = position.as_vec3() + 0.5;
+    let inward = quads
+        .iter()
+        .filter(|quad| {
+            let middle = (quad.corners[0] + quad.corners[3]).as_vec3() / 2.0;
+            normal_of(quad).as_vec3().dot(middle - centre) < 0.0
+        })
+        .count();
+    assert_eq!(inward, 6);
+
+    let ice = quads_of(&mesh_of(WorldVoxel::Air, &[(position, ICE)]), ICE);
+    assert_eq!(ice.len(), 6, "ice hides its back faces");
+    let leaves = quads_of(&mesh_of(WorldVoxel::Air, &[(position, LEAVES)]), LEAVES);
+    assert_eq!(leaves.len(), 6, "leaves hide their back faces by default");
+}
+
+#[test]
+fn the_inside_of_the_top_of_a_glass_block_shows_the_top_texture() {
+    let shape = UVec3::splat(8);
+    let runtime_shape = RuntimeShape::<u32, 3>::new(shape.to_array());
+    let mut voxels = vec![WorldVoxel::Air; runtime_shape.size() as usize];
+    voxels[runtime_shape.linearize([3, 3, 3]) as usize] = WorldVoxel::Solid(GLASS);
+    // Top, sides and bottom from layers 1, 2 and 3.
+    let mut input =
+        meshing_input(Arc::from(voxels), shape, shape, 0, Arc::new(|_| [1, 2, 3]));
+    input.materials = translucent_materials();
+    let meshes = generate_chunk_mesh(&input);
+    let quads = quads_of(&meshes, GLASS);
+
+    // A shader picks the layer by the normal: the first for a normal up, the
+    // third for a normal down. The inside of the top faces down, at the
+    // height of the top.
+    let at_height = |y: i32| quads.iter().filter(move |quad| quad.corners[0].y == y);
+    let top_inside = at_height(4)
+        .find(|quad| normal_of(quad) == IVec3::NEG_Y)
+        .expect("the top shows from inside");
+    assert_eq!(top_inside.materials[0], [3, 2, 1]);
+    let bottom_inside = at_height(3)
+        .find(|quad| normal_of(quad) == IVec3::Y)
+        .expect("the bottom shows from inside");
+    assert_eq!(bottom_inside.materials[0], [3, 2, 1]);
+    let top = at_height(4)
+        .find(|quad| normal_of(quad) == IVec3::Y)
+        .unwrap();
+    assert_eq!(top.materials[0], [1, 2, 3]);
+}
+
+#[test]
+fn glass_beside_water_shows_no_back_face_on_the_square_they_share() {
+    let glass = IVec3::new(3, 3, 3);
+    let water = IVec3::new(4, 3, 3);
+    let meshes = mesh_of(WorldVoxel::Air, &[(glass, GLASS), (water, WATER)]);
+    let quads = quads_of(&meshes, GLASS);
+
+    // Both are blended, so they share a mesh: 5 faces of glass and 5 of
+    // water beside air, each with its back face, and one face of each on the
+    // square between them.
+    assert_eq!(quads.len(), 2 * 5 + 2 * 5 + 2);
+    let on_shared_square = quads
+        .iter()
+        .filter(|quad| quad.corners.iter().all(|corner| corner.x == 4))
+        .count();
+    assert_eq!(on_shared_square, 2);
 }
 
 #[test]
@@ -913,14 +1049,16 @@ fn faces_beside_water_take_no_darkening() {
 fn a_translucent_face_beside_unset_shows() {
     let meshes = mesh_of(WorldVoxel::Unset, &[(IVec3::splat(3), GLASS)]);
 
-    assert_eq!(quads_of(&meshes, GLASS).len(), 6);
+    // Six faces, each with its back face.
+    assert_eq!(quads_of(&meshes, GLASS).len(), 2 * 6);
 }
 
 #[test]
 fn a_translucent_face_beside_unset_shows_in_a_coarse_chunk() {
     let meshes = mesh_at_level(WorldVoxel::Unset, &[(IVec3::splat(3), GLASS)], 2);
 
-    assert_eq!(quads_of(&meshes, GLASS).len(), 6);
+    // Six faces, each with its back face.
+    assert_eq!(quads_of(&meshes, GLASS).len(), 2 * 6);
 }
 
 #[test]

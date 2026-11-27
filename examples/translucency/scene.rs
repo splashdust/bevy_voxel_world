@@ -2,7 +2,8 @@
 //!
 //! This module builds the world of the example, a Gothic cathedral after
 //! Cologne on a bank above a river, with a tree on a rock ledge over the
-//! water, and names the places to look from.
+//! water and a row of lone blocks on the square, and names the places to
+//! look from.
 //!
 //! The cathedral runs along x, with its west front at x = 0 facing the
 //! square, and its apse at the east end, about x = 120. The river runs along
@@ -80,10 +81,11 @@ pub enum Place {
     RiverAisle,
     SanctuaryLamp,
     FromAfar,
+    Blocks,
 }
 
 impl Place {
-    pub const ALL: [Place; 7] = [
+    pub const ALL: [Place; 8] = [
         Place::Nave,
         Place::Crossing,
         Place::WestFront,
@@ -91,6 +93,7 @@ impl Place {
         Place::RiverAisle,
         Place::SanctuaryLamp,
         Place::FromAfar,
+        Place::Blocks,
     ];
 
     pub fn name(self) -> &'static str {
@@ -102,6 +105,7 @@ impl Place {
             Place::RiverAisle => "River aisle",
             Place::SanctuaryLamp => "Sanctuary lamp",
             Place::FromAfar => "From afar",
+            Place::Blocks => "Blocks",
         }
     }
 
@@ -137,6 +141,8 @@ impl Place {
             Place::SanctuaryLamp => ([94.0, 6.0, 7.0], [108.0, 3.0, -1.0]),
             // Across the river and far off: the cathedral and the tree.
             Place::FromAfar => ([-70.0, 50.0, 200.0], [55.0, 35.0, 0.0]),
+            // On the square, at the row of lone blocks of each material.
+            Place::Blocks => ([-25.0, 2.3, 12.5], [-20.0, 0.4, 18.0]),
         };
         (Vec3::from_array(eye), Vec3::from_array(target))
     }
@@ -903,9 +909,12 @@ fn furnishing(p: IVec3) -> Option<u8> {
 pub const TREE: Vec3 = Vec3::new(40.0, 11.0, 52.0);
 
 /// The voxels outside the cathedral within the grid: the paving of the
-/// square, the rock ledge over the river, and the tree on it. `None` leaves
-/// the ground as it is.
+/// square and the blocks on it, the rock ledge over the river, and the tree
+/// on the ledge. `None` leaves the ground as it is.
 fn outside(p: IVec3) -> Option<Cell> {
+    if let Some(&(_, material)) = BLOCKS.iter().find(|(at, _)| *at == p) {
+        return Some(solid(material));
+    }
     let (x, y, z) = (p.x, p.y, p.z);
     // The square before the west front.
     if y == -1 && x < 0 && across(z) < 26.0 {
@@ -932,6 +941,19 @@ fn outside(p: IVec3) -> Option<Cell> {
     }
     None
 }
+
+/// The lone blocks on the square: clear glass, water, red stained glass, the
+/// amber glass of the lantern and leaves. Each stands alone on the paving, so
+/// its far sides show through its near ones only where its material shows its
+/// back faces. Clear glass and water show them by default, so they stand
+/// nearest the place.
+const BLOCKS: [(IVec3, u8); 5] = [
+    (IVec3::new(-20, 0, 14), CLEAR_GLASS),
+    (IVec3::new(-20, 0, 16), WATER),
+    (IVec3::new(-20, 0, 18), RED_GLASS),
+    (IVec3::new(-20, 0, 20), LANTERN_ROOF),
+    (IVec3::new(-20, 0, 22), LEAVES),
+];
 
 #[cfg(test)]
 mod tests {
@@ -1051,6 +1073,17 @@ mod tests {
             }
             assert!(above.y > 30, "the chain at {lamp} ends at {above}");
             assert_eq!(voxel(above), WorldVoxel::Solid(SANDSTONE));
+        }
+    }
+
+    #[test]
+    fn each_block_on_the_square_stands_alone_on_the_paving() {
+        for (at, material) in BLOCKS {
+            assert_eq!(voxel(at), WorldVoxel::Solid(material));
+            assert_eq!(voxel(at - IVec3::Y), WorldVoxel::Solid(PAVING));
+            for step in [IVec3::X, IVec3::NEG_X, IVec3::Y, IVec3::Z, IVec3::NEG_Z] {
+                assert_eq!(voxel(at + step), WorldVoxel::Air, "beside {at}");
+            }
         }
     }
 

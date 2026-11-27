@@ -540,6 +540,7 @@ fn keys(
         KeyCode::Digit5,
         KeyCode::Digit6,
         KeyCode::Digit7,
+        KeyCode::Digit8,
     ];
     for (place, key) in Place::ALL.into_iter().zip(DIGITS) {
         if keys.just_pressed(key) {

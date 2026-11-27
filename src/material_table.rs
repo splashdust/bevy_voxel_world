@@ -16,7 +16,7 @@
 //!   that lets light and sight through, with a light filter. Streaming, light
 //!   and the face rules of the mesher read this part.
 //! - [`Drawn`] is how the faces of the voxel itself draw: its kind, its inner
-//!   faces and its ambient occlusion. Only meshing reads this part.
+//!   and back faces, and its ambient occlusion. Only meshing reads this part.
 //!
 //! A voxel that fills only part of its cell would be seen through in places
 //! and still draw opaque faces, so the two parts never fold into one.
@@ -43,7 +43,8 @@ use crate::configuration::VoxelWorldConfig;
 use crate::light::config::Emission;
 use crate::meshing::FaceGroup;
 use crate::translucency::{
-    BlendedOrder, InnerFaces, LightFilter, Translucency, TranslucentKind, TranslucentLook,
+    BackFaces, BlendedOrder, InnerFaces, LightFilter, Translucency, TranslucentKind,
+    TranslucentLook,
 };
 
 /// What the neighbours of a voxel see of it.
@@ -60,6 +61,7 @@ pub(crate) enum Seen {
 pub(crate) struct Drawn {
     pub kind: TranslucentKind,
     pub inner_faces: InnerFaces,
+    pub back_faces: BackFaces,
     pub casts_ao: bool,
     pub takes_ao: bool,
     /// The face group its faces go in. Under `BlendedOrder::Fixed` each
@@ -107,12 +109,20 @@ impl MaterialProperties {
             .is_some_and(|drawn| drawn.inner_faces == InnerFaces::Hidden)
     }
 
+    /// Returns whether the material is translucent and shows the back of each
+    /// face beside air or `Unset`.
+    pub fn shows_back_faces(&self) -> bool {
+        self.drawn
+            .is_some_and(|drawn| drawn.back_faces == BackFaces::Shown)
+    }
+
     fn translucent(translucency: Translucency, group: FaceGroup) -> Self {
         Self {
             seen: Seen::Through(translucency.light_filter),
             drawn: Some(Drawn {
                 kind: translucency.kind,
                 inner_faces: translucency.inner_faces,
+                back_faces: translucency.back_faces,
                 casts_ao: translucency.casts_ao,
                 takes_ao: translucency.takes_ao,
                 group,
