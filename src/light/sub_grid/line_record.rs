@@ -221,6 +221,24 @@ impl ChunkLines {
         )
     }
 
+    /// The lines of a chunk whose only voxels that stop light are the opaque
+    /// voxels at the chunk-local positions `opaque`. Its cost grows with the
+    /// opaque voxels.
+    ///
+    /// It gives what [`Self::of_voxels`] gives for those voxels. It is the
+    /// one to call where the world declares no translucent material, since it
+    /// sets the masks without the per-voxel match and the map of drops that
+    /// light filters need.
+    pub fn of_opaque(opaque: impl IntoIterator<Item = UVec3>) -> Self {
+        let mut lines = Self::default();
+        for voxel in opaque {
+            for axis in Axis::ALL {
+                lines.set_opaque(axis, axis.split(voxel.as_ivec3()).1.as_uvec2(), true);
+            }
+        }
+        lines
+    }
+
     /// The lines of a chunk whose opaque and translucent voxels are `voxels`,
     /// each at its chunk-local position. Its cost grows with the voxels.
     pub fn of_voxels(voxels: impl IntoIterator<Item = (UVec3, LineVoxel)>) -> Self {
@@ -1295,6 +1313,21 @@ mod tests {
             lines_held(&lines, Axis::Z),
             HashSet::from([uv(1, 2), uv(31, 0)])
         );
+    }
+
+    #[test]
+    fn lines_of_opaque_voxels_alone_are_the_lines_of_those_voxels_as_opaque() {
+        let opaque = [
+            UVec3::new(1, 2, 3),
+            UVec3::new(1, 2, 7),
+            UVec3::new(31, 0, 0),
+            UVec3::new(0, 31, 31),
+        ];
+        assert_eq!(
+            ChunkLines::of_opaque(opaque),
+            ChunkLines::of_voxels(opaque.map(|voxel| (voxel, LineVoxel::Opaque))),
+        );
+        assert_eq!(ChunkLines::of_opaque([]), ChunkLines::default());
     }
 
     #[test]

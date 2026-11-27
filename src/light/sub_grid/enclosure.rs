@@ -679,6 +679,16 @@ fn chunk_lines<I: Copy + PartialEq>(
         return ChunkLines::default();
     };
     let min = key.position() * CHUNK_SIZE_I;
+    // Every edit is read again on each commit to the chunk, so a world with
+    // no translucent material keeps to the cheaper build of opaque lines.
+    if filters.is_empty() {
+        return ChunkLines::of_opaque(
+            bucket
+                .iter()
+                .filter(|(_, voxel)| voxel.is_solid())
+                .map(|(p, _)| (p - min).as_uvec3()),
+        );
+    }
     ChunkLines::of_voxels(
         bucket
             .iter()

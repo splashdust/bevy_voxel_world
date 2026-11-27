@@ -485,7 +485,10 @@ fn inputs_updated<I: Copy + PartialEq>(
     filters: &FilterTable<I>,
 ) -> LightInputs {
     let mut occupancy = old.occupancy.clone();
-    let mut planes = FilterPlanes::of(old.filters.as_deref());
+    // A chunk with no light filter, in a world declaring no translucent
+    // material, gets none from the commit, so its planes aren't built.
+    let mut planes = (!filters.is_empty() || old.filters.is_some())
+        .then(|| FilterPlanes::of(old.filters.as_deref()));
     let min = position * CHUNK_SIZE_I;
     // The last new voxel of each changed position, by its place in the
     // chunk.
@@ -499,7 +502,9 @@ fn inputs_updated<I: Copy + PartialEq>(
         let (x, y, z) = (local.x as usize, local.y as usize, local.z as usize);
         let filter = voxel.as_ref().and_then(|voxel| filters.filter_of(voxel));
         occupancy.set(x, y, z, material.is_some() && filter.is_none());
-        planes.set(x, y, z, filter);
+        if let Some(planes) = planes.as_mut() {
+            planes.set(x, y, z, filter);
+        }
         placed.insert((x as u8, y as u8, z as u8), material);
     }
     occupancy.normalize();
@@ -515,7 +520,9 @@ fn inputs_updated<I: Copy + PartialEq>(
         }
     }
     LightInputs {
-        filters: planes.finish(&occupancy).map(Arc::new),
+        filters: planes
+            .and_then(|planes| planes.finish(&occupancy))
+            .map(Arc::new),
         occupancy,
         emissive: emissive.into(),
         columns: ColumnAnswer::none(),
