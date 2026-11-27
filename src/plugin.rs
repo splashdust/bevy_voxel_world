@@ -348,7 +348,13 @@ pub(crate) fn add_material_path<C: VoxelWorldConfig, M: Material>(
         Internals::<C>::follow_blended_shadows
             .run_if(resource_changed::<WorldMaterials<C>>),
     );
-    app.add_systems(Last, Internals::<C>::mirror_mesh_tags);
+    // Only a chunk with translucent faces has group children to copy its
+    // tag to. The system finds the tags changed since it last ran, so the
+    // frames it skips lose nothing.
+    app.add_systems(
+        Last,
+        Internals::<C>::mirror_mesh_tags.run_if(any_with_component::<GroupChildren>),
+    );
 }
 
 /// Warns once when cutout faces of world `C` should draw with alpha to
@@ -845,6 +851,7 @@ where
                     .run_if(|sub_grids: Res<crate::sub_grid::SubGrids<C>>| {
                         sub_grids.in_use()
                     })
+                    .run_if(any_with_component::<GroupChildren>)
                     .after(TransformSystems::Propagate),
             );
             load_internal_asset!(

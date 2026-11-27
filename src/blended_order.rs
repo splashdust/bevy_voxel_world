@@ -568,6 +568,10 @@ pub(crate) fn blended_order_may_warn<C: VoxelWorldConfig>(
 /// It runs after transforms propagate, so a sub-grid inside a moving
 /// sub-grid counts as moving too. Its cost grows with the chunks of the
 /// sub-grids that moved.
+///
+/// It runs only while some chunk has `GroupChildren`, since a chunk without
+/// translucent faces has no blended child to mark. A sub-grid that moved
+/// while the system waited still reads as changed on its next run.
 #[cfg(feature = "sub_grids")]
 #[allow(clippy::type_complexity)]
 pub(crate) fn requeue_moved_blended_faces<C: VoxelWorldConfig>(
