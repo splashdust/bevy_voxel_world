@@ -12,8 +12,10 @@
 //!
 //! Every voxel is a pure function of its position, as light needs. The
 //! cathedral, the ledge and the tree are worked out once into a grid of
-//! voxels around them, and the ground and the river come from a function of
-//! position everywhere else.
+//! voxels around them. The ground, the river and the hills come from a
+//! function of position everywhere else. The ground stays flat round the
+//! cathedral and along the river, so that no hill hides a place, and hills
+//! with trees on them rise beyond.
 
 use std::sync::LazyLock;
 
@@ -148,7 +150,7 @@ impl Place {
     }
 }
 
-// --- The ground and the river -------------------------------------------------
+// --- The ground, the river and the hills -------------------------------------
 
 /// The near bank of the river, at the south side of the cathedral.
 const RIVER_NEAR: i32 = 46;
@@ -160,6 +162,25 @@ const WATER_TOP: i32 = -6;
 const RIVER_BED: i32 = -14;
 /// Below this, everything is rock.
 pub const BEDROCK: i32 = -24;
+
+/// The corners of the flat ground round the cathedral, the square and the
+/// view of the west front, as the least and most x and z. Hills rise outside
+/// it, so that none hides a place.
+const FLAT_MIN: IVec2 = IVec2::new(-190, -70);
+const FLAT_MAX: IVec2 = IVec2::new(170, RIVER_NEAR);
+/// How far the flat ground reaches from the river on each side.
+const FLAT_NEAR_RIVER: i32 = RIVER_NEAR - 10;
+const FLAT_FAR_RIVER: i32 = RIVER_FAR + 30;
+/// How far from the flat ground the hills take to rise to their full height.
+const HILL_RAMP: f32 = 60.0;
+/// The most a hill rises above the flat ground.
+const HILL_HEIGHT: f32 = 36.0;
+/// How many voxels the far bank takes to shelve up from the water to the
+/// ground, one voxel a step, so that a swimmer can climb out there.
+const BEACH: i32 = 5;
+/// The trees on the hills stand one to a square cell this many voxels wide,
+/// in some cells.
+const TREE_CELL: i32 = 20;
 
 /// The voxel of the ground and the river at `p`, away from the cathedral.
 fn terrain(p: IVec3) -> WorldVoxel {
@@ -174,15 +195,112 @@ fn terrain(p: IVec3) -> WorldVoxel {
             _ => WorldVoxel::Air,
         };
     }
-    // The banks are rock where they drop to the river.
-    let cliff = (RIVER_NEAR - 3..RIVER_NEAR).contains(&p.z)
-        || (RIVER_FAR..RIVER_FAR + 3).contains(&p.z);
-    match p.y {
-        -1 => WorldVoxel::Solid(GRASS),
-        y if y >= 0 => WorldVoxel::Air,
-        y if y >= -4 && !cliff => WorldVoxel::Solid(DIRT),
-        _ => WorldVoxel::Solid(ROCK),
+    let beach = p.z - RIVER_FAR;
+    if (0..BEACH).contains(&beach) {
+        return match p.y - (WATER_TOP + beach) {
+            above if above > 0 => WorldVoxel::Air,
+            sand if sand > -3 => WorldVoxel::Solid(SAND),
+            _ => WorldVoxel::Solid(ROCK),
+        };
     }
+    let top = ground_top(p.x, p.z);
+    if p.y > top {
+        return tree(p).map_or(WorldVoxel::Air, WorldVoxel::Solid);
+    }
+    // The near bank is rock under its grass where it drops to the river. The
+    // rocky patches of the hills are rock to the top.
+    let cliff = (RIVER_NEAR - 3..RIVER_NEAR).contains(&p.z);
+    let rocky = rocky(p.x, p.z, top);
+    WorldVoxel::Solid(match top - p.y {
+        0 if !rocky => GRASS,
+        1..=3 if !rocky && !cliff => DIRT,
+        _ => ROCK,
+    })
+}
+
+/// The top solid voxel of the ground at x and z, away from the river: -1 on
+/// the flat ground, and up to [`HILL_HEIGHT`] higher on the hills.
+fn ground_top(x: i32, z: i32) -> i32 {
+    let rise = hill_rise(x, z);
+    if rise <= 0.0 {
+        return -1;
+    }
+    let height = smoothstep(0.3, 0.9, hill_noise(x, z)) * HILL_HEIGHT;
+    -1 + (rise * height).round() as i32
+}
+
+/// How far the hills at x and z have risen, from 0 on the flat ground to 1
+/// at [`HILL_RAMP`] from it.
+fn hill_rise(x: i32, z: i32) -> f32 {
+    let outside = (FLAT_MIN - IVec2::new(x, z))
+        .max(IVec2::new(x, z) - FLAT_MAX)
+        .max(IVec2::ZERO)
+        .as_vec2()
+        .length();
+    let from_river = (FLAT_NEAR_RIVER - z).max(z - FLAT_FAR_RIVER).max(0);
+    smoothstep(0.0, HILL_RAMP, outside.min(from_river as f32))
+}
+
+/// Noise from 0 to 1 that changes over about 150 voxels, with smaller
+/// bumps on it, from which the hills rise.
+fn hill_noise(x: i32, z: i32) -> f32 {
+    let (x, z) = (x as f32, z as f32);
+    0.6 * value_noise(x / 150.0, z / 150.0, 1)
+        + 0.3 * value_noise(x / 50.0, z / 50.0, 2)
+        + 0.1 * value_noise(x / 17.0, z / 17.0, 3)
+}
+
+/// Whether the ground at x and z, with its top at `top`, is bare rock: the
+/// tops of the highest hills, and patches on their sides.
+fn rocky(x: i32, z: i32, top: i32) -> bool {
+    let rise = top + 1;
+    rise > 24 || (rise > 6 && value_noise(x as f32 / 12.0, z as f32 / 12.0, 4) > 0.62)
+}
+
+/// The material of the tree at `p` above the ground, if a tree on the hills
+/// stands there. Each cell of [`TREE_CELL`] voxels holds at most one tree,
+/// kept far enough inside the cell that its canopy never leaves it, so a
+/// voxel needs to ask only the tree of its own cell.
+fn tree(p: IVec3) -> Option<u8> {
+    let cell = IVec2::new(p.x, p.z).div_euclid(IVec2::splat(TREE_CELL));
+    let seed = |n| hash(IVec3::new(cell.x, n, cell.y));
+    if seed(10) > 0.4 {
+        return None;
+    }
+    let inner = (TREE_CELL - 10) as f32;
+    let at = cell * TREE_CELL
+        + IVec2::new(5 + (seed(11) * inner) as i32, 5 + (seed(12) * inner) as i32);
+    let ground = ground_top(at.x, at.y);
+    if hill_rise(at.x, at.y) < 0.5 || rocky(at.x, at.y, ground) {
+        return None;
+    }
+    let trunk = 4 + (seed(13) * 3.0) as i32;
+    let from_base = p - IVec3::new(at.x, ground + 1, at.y);
+    if from_base.x == 0 && from_base.z == 0 && (0..trunk).contains(&from_base.y) {
+        return Some(BARK);
+    }
+    let canopy = (from_base.as_vec3() - Vec3::new(0.0, trunk as f32 + 0.5, 0.0))
+        / Vec3::new(3.5, 3.0, 3.5);
+    (canopy.length_squared() < 1.0 + 0.25 * (hash(p) - 0.5)).then_some(LEAVES)
+}
+
+/// Smooth noise from 0 to 1 over a grid of cells one unit wide, a different
+/// pattern for each `seed`.
+fn value_noise(x: f32, z: f32, seed: i32) -> f32 {
+    let (cell_x, cell_z) = (x.floor(), z.floor());
+    let ease = |t: f32| t * t * (3.0 - 2.0 * t);
+    let (along_x, along_z) = (ease(x - cell_x), ease(z - cell_z));
+    let corner =
+        |dx: i32, dz: i32| hash(IVec3::new(cell_x as i32 + dx, seed, cell_z as i32 + dz));
+    let near = corner(0, 0) + (corner(1, 0) - corner(0, 0)) * along_x;
+    let far = corner(0, 1) + (corner(1, 1) - corner(0, 1)) * along_x;
+    near + (far - near) * along_z
+}
+
+/// 0 below `low`, 1 above `high`, and an S-curve between.
+fn smoothstep(low: f32, high: f32, x: f32) -> f32 {
+    let t = ((x - low) / (high - low)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
 }
 
 // --- The grid around the cathedral --------------------------------------------
@@ -1085,6 +1203,91 @@ mod tests {
                 assert_eq!(voxel(at + step), WorldVoxel::Air, "beside {at}");
             }
         }
+    }
+
+    #[test]
+    fn the_ground_is_flat_round_the_cathedral_and_hilly_beyond() {
+        for x in (FLAT_MIN.x..=FLAT_MAX.x).step_by(7) {
+            for z in (FLAT_MIN.y..RIVER_NEAR).step_by(7) {
+                assert_eq!(ground_top(x, z), -1, "at {x}, {z}");
+            }
+        }
+        let mut highest = -1;
+        for x in (-2000..2000).step_by(13) {
+            for z in (-2000..2000).step_by(13) {
+                highest = highest.max(ground_top(x, z));
+            }
+        }
+        assert!(highest > 15, "the hills reach only {highest}");
+        // The fill hints of the world take every chunk from y = 160 up as air,
+        // so the hills and their trees stay well below.
+        assert!(highest + 12 < 160, "the hills reach {highest}");
+    }
+
+    #[test]
+    fn the_far_bank_shelves_up_from_the_water_one_voxel_a_step() {
+        let top = |z: i32| {
+            (WATER_TOP..=0)
+                .rev()
+                .find(|&y| voxel(IVec3::new(-20, y, z)).is_solid())
+        };
+        assert_eq!(
+            voxel(IVec3::new(-20, WATER_TOP, RIVER_FAR - 1)),
+            WorldVoxel::Solid(WATER)
+        );
+        let mut last = WATER_TOP;
+        for z in RIVER_FAR..=RIVER_FAR + BEACH {
+            let here = top(z).unwrap();
+            assert!(here - last <= 1, "a step of {} at z = {z}", here - last);
+            last = here;
+        }
+        assert_eq!(last, -1);
+    }
+
+    #[test]
+    fn no_hill_stands_between_a_place_and_what_it_looks_at() {
+        for place in Place::ALL {
+            let (eye, target) = place.view();
+            let steps = (eye.distance(target) * 4.0) as i32;
+            for step in 0..=steps {
+                let at = eye
+                    .lerp(target, step as f32 / steps as f32)
+                    .floor()
+                    .as_ivec3();
+                assert!(
+                    hill_rise(at.x, at.z) == 0.0 || at.y > ground_top(at.x, at.z),
+                    "{} looks through a hill at {at}",
+                    place.name()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn trees_stand_on_the_hills() {
+        let mut trees = 0;
+        for cell_x in -40..40 {
+            for cell_z in -40..40 {
+                let centre = IVec2::new(cell_x, cell_z) * TREE_CELL;
+                let base = (0..TREE_CELL)
+                    .flat_map(|dx| {
+                        (0..TREE_CELL).map(move |dz| centre + IVec2::new(dx, dz))
+                    })
+                    .find(|at| {
+                        tree(IVec3::new(at.x, ground_top(at.x, at.y) + 1, at.y))
+                            == Some(BARK)
+                    });
+                if let Some(at) = base {
+                    trees += 1;
+                    assert!(hill_rise(at.x, at.y) >= 0.5);
+                    assert_eq!(
+                        voxel(IVec3::new(at.x, ground_top(at.x, at.y), at.y)),
+                        WorldVoxel::Solid(GRASS)
+                    );
+                }
+            }
+        }
+        assert!(trees > 50, "only {trees} trees");
     }
 
     #[test]

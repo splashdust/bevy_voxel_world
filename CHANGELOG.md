@@ -48,7 +48,7 @@ The cost of translucency grows with these factors:
 - The number of light filters within light reach of each chunk, and whether they have a colour (solving)
 - The number of loaded chunks, when the declaration changes (remeshing or relighting)
 
-The `translucency` example shows every setting in a cathedral by a river. In `light_mountain_house`, the house gains windows of glass, and its leaves and glowing crystals become translucent.
+The `translucency` example shows every setting in a cathedral by a river, among hills, which the camera walks, swims or flies through. In `light_mountain_house`, the house gains windows of glass, and its leaves and glowing crystals become translucent.
 
 ### One built-in mesher
 

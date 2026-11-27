@@ -25,13 +25,13 @@ use bevy::{
     prelude::*,
     ui::Selected,
     ui_widgets::{Activate, SetSelected, ValueChange},
+    window::{CursorOptions, PrimaryWindow},
 };
-use bevy_panorbit_camera::PanOrbitCamera;
 
 use crate::{
-    move_camera, place_in_view,
     scene::Place,
     settings::{Glass, Settings, Tab, SETTINGS},
+    walker::{mouse, move_camera, Walker},
     TranslucencyWorld,
 };
 
@@ -55,7 +55,7 @@ impl Plugin for PanelPlugin {
                     show_tab,
                     show_places,
                     show_texts,
-                    block_camera,
+                    capture_mouse,
                 )
                     .chain(),
             )
@@ -88,8 +88,8 @@ impl Panel {
 
 // --- Marker components ----------------------------------------------------------
 
-/// The panel or the places bar: H hides them, and the camera doesn't follow
-/// the mouse over them.
+/// The panel or the places bar: H hides them, and a click on them doesn't
+/// capture the mouse.
 #[derive(Component, Default, Clone)]
 struct Overlay;
 
@@ -420,7 +420,7 @@ fn places_bar() -> impl Scene {
         Overlay
         Hovered
         Children [
-            @label_dim("Places to look from. Right-drag orbits, middle-drag pans, scroll zooms.")
+            @label_dim("Places to fly to. Click the world to look around, Esc frees the mouse. WASD walks, Space jumps, F flies.")
             --
             Node { flex_direction: FlexDirection::Row, column_gap: px(4) }
             Children [ {buttons} ]
@@ -515,7 +515,7 @@ fn tab_pressed(
 fn place_pressed(
     activate: On<Activate>,
     places: Query<&PlaceButton>,
-    mut cameras: Query<(&mut Transform, &mut PanOrbitCamera)>,
+    mut cameras: Query<(&mut Transform, &mut Walker)>,
 ) {
     if let Ok(&PlaceButton(index)) = places.get(activate.event_target()) {
         move_camera(Place::ALL[index], &mut cameras);
@@ -526,7 +526,7 @@ fn place_pressed(
 fn keys(
     keys: Res<ButtonInput<KeyCode>>,
     mut panel: ResMut<Panel>,
-    mut cameras: Query<(&mut Transform, &mut PanOrbitCamera)>,
+    mut cameras: Query<(&mut Transform, &mut Walker)>,
 ) {
     if keys.just_pressed(KeyCode::KeyH) {
         panel.hidden = !panel.hidden;
@@ -664,11 +664,11 @@ fn show_tab(
 /// the one the explained setting is best seen from.
 fn show_places(
     panel: Res<Panel>,
-    cameras: Query<&PanOrbitCamera>,
+    cameras: Query<&Walker>,
     mut buttons: Query<(&PlaceButton, &mut ButtonVariant)>,
     mut hints: Query<(&HintOf, &mut Visibility)>,
 ) {
-    let in_view = cameras.iter().find_map(place_in_view);
+    let in_view = cameras.iter().find_map(Walker::place);
     for (&PlaceButton(index), mut variant) in &mut buttons {
         variant.set_if_neq(ButtonVariant::selected(in_view == Some(Place::ALL[index])));
     }
@@ -731,16 +731,20 @@ fn show_texts(
     }
 }
 
-/// Stops the camera following the mouse while the pointer is over the panel
-/// or the places bar.
-fn block_camera(
-    blockers: Query<&Hovered, With<Overlay>>,
-    mut cameras: Query<&mut PanOrbitCamera>,
+/// Captures the mouse for looking around on a left click on the world, and
+/// frees it on Esc. A click on the panel or the places bar leaves the mouse
+/// free for them.
+fn capture_mouse(
+    keys: Res<ButtonInput<KeyCode>>,
+    buttons: Res<ButtonInput<MouseButton>>,
+    overlays: Query<&Hovered, With<Overlay>>,
+    mut cursor: Single<&mut CursorOptions, With<PrimaryWindow>>,
 ) {
-    let over_ui = blockers.iter().any(|hovered| hovered.get());
-    for mut camera in &mut cameras {
-        if camera.enabled == over_ui {
-            camera.enabled = !over_ui;
-        }
+    if keys.just_pressed(KeyCode::Escape) {
+        **cursor = mouse(false);
+    } else if buttons.just_pressed(MouseButton::Left)
+        && !overlays.iter().any(|hovered| hovered.get())
+    {
+        **cursor = mouse(true);
     }
 }

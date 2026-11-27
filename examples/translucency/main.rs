@@ -27,7 +27,12 @@
 //! where it shows best. A dot marks each setting changed from its default,
 //! and the cross beside it resets it.
 //!
-//! The bar at the bottom moves the camera to the places where the settings
+//! Click the world to look around with the mouse, and press Esc to free the
+//! mouse for the panel. WASD walks, Shift runs, and Space jumps, or swims up
+//! in the river. F flies instead: WASD flies where the camera looks, Space
+//! rises and C sinks.
+//!
+//! The bar at the bottom flies the camera to the places where the settings
 //! show best, as do the keys 1 to 8:
 //!
 //! 1. The nave, from its west end, looking across the arcade at the floor
@@ -47,8 +52,7 @@
 //! 8. A row of lone blocks of each material on the square, for back faces.
 //!
 //! The bar lights up the place the camera is at, and underlines the place
-//! the hovered setting shows best from. The right mouse button orbits the
-//! camera, the middle button pans it, and the wheel zooms. H hides the panel.
+//! the hovered setting shows best from. H hides the panel.
 //!
 //! Run with `cargo run --release --example translucency`, and add
 //! `--features light_propagation` for filtered light. On WASM the world
@@ -67,10 +71,13 @@
 use std::sync::Arc;
 
 use bevy::{
-    camera::Exposure, core_pipeline::oit::OrderIndependentTransparencySettings,
-    light::CascadeShadowConfigBuilder, prelude::*,
+    camera::Exposure,
+    core_pipeline::oit::OrderIndependentTransparencySettings,
+    light::CascadeShadowConfigBuilder,
+    pbr::{DistanceFog, FogFalloff},
+    prelude::*,
 };
-use bevy_panorbit_camera::{PanOrbitCamera, PanOrbitCameraPlugin};
+use bevy_voxel_world::custom_meshing::CHUNK_SIZE_F;
 use bevy_voxel_world::prelude::*;
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -78,12 +85,14 @@ mod offscreen;
 mod panel;
 mod scene;
 mod settings;
+mod walker;
 
 use panel::PanelPlugin;
 use scene::{texture_indices, Place, ROCK, TEXTURE, TILE_COUNT};
 #[cfg(feature = "light_propagation")]
 use scene::{HANGING_LAMP, SANCTUARY_LAMP};
 use settings::Settings;
+use walker::{Walker, WalkerPlugin};
 
 /// The world, whose face settings are the values being tuned.
 #[derive(Resource, Clone, Default)]
@@ -108,6 +117,31 @@ impl VoxelWorldConfig for TranslucencyWorld {
 
     fn chunk_despawn_strategy(&self) -> ChunkDespawnStrategy {
         ChunkDespawnStrategy::FarAway
+    }
+
+    fn spawning_distance(&self) -> u32 {
+        SPAWNING_DISTANCE
+    }
+
+    // Chunks are at level 0 near the camera, and coarser in bands farther
+    // out, where the hills are. The farthest place is about 9 chunks from
+    // the far end of the cathedral, so every place sees the cathedral whole
+    // at level 0.
+    fn chunk_lod(
+        &self,
+        chunk_position: IVec3,
+        _previous_lod: Option<LodLevel>,
+        camera_position: Vec3,
+    ) -> LodLevel {
+        let camera_chunk = (camera_position / CHUNK_SIZE_F).floor();
+        let distance = chunk_position.as_vec3().distance(camera_chunk);
+        if distance < 12.0 {
+            0
+        } else if distance < 24.0 {
+            1
+        } else {
+            2
+        }
     }
 
     // Everything lies between y = -24 and y = 160, with rock below and air
@@ -138,13 +172,17 @@ impl VoxelWorldConfig for TranslucencyWorld {
         self.settings.translucent_look()
     }
 
-    // The light defaults, with the sky reach of 16 a WASM application should
-    // choose.
+    // The light defaults, with room in the light texture for the chunks of
+    // the hills out to the spawning distance. On WASM, the sky reach of 16 a
+    // WASM application should choose, and the default room, since the world
+    // spawns less far there.
     #[cfg(feature = "light_propagation")]
     fn light_propagation(&self) -> Option<LightPropagation> {
         Some(LightPropagation {
             #[cfg(target_arch = "wasm32")]
             sky_reach: 16,
+            #[cfg(not(target_arch = "wasm32"))]
+            slot_capacity: 2048,
             look: LightLook {
                 tinted_reflections: self.settings.light.tinted_reflections,
                 ..default()
@@ -170,6 +208,14 @@ impl VoxelWorldConfig for TranslucencyWorld {
 /// The warm light of the lamps.
 #[cfg(feature = "light_propagation")]
 const LAMP_LIGHT: Color = Color::srgb(1.0, 0.85, 0.6);
+
+/// How far the world spawns round the camera, in chunks, far enough to see
+/// the hills. A WASM application should spawn less.
+const SPAWNING_DISTANCE: u32 = if cfg!(target_arch = "wasm32") { 16 } else { 40 };
+
+/// How far the world reaches from the camera, in voxels. Fog thickens over
+/// its far half, so that the edge of the world fades into the sky.
+const REACH: f32 = SPAWNING_DISTANCE as f32 * CHUNK_SIZE_F;
 
 /// The sky and the lights of Bevy by day or at night.
 struct Sky {
@@ -245,7 +291,7 @@ fn main() {
     #[cfg(not(target_arch = "wasm32"))]
     let plugins = DefaultPlugins;
     let mut app = App::new();
-    app.add_plugins((plugins, PanOrbitCameraPlugin));
+    app.add_plugins((plugins, WalkerPlugin));
     add_world(&mut app);
     app.add_plugins(PanelPlugin)
         .add_systems(Startup, setup)
@@ -300,8 +346,8 @@ fn add_lights(mut commands: Commands, mut images: ResMut<Assets<Image>>) {
     )));
 }
 
-/// Gives each new camera of the world the environment map, and the
-/// exposure of the time of day.
+/// Gives each new camera of the world the environment map, the exposure and
+/// the fog of the time of day, and a far plane past the reach of the world.
 fn give_sky_map(
     world: Res<TranslucencyWorld>,
     sky_map: Res<SkyMap>,
@@ -319,23 +365,36 @@ fn give_sky_map(
         commands.entity(camera).insert((
             sky_map.0.clone().with_intensity(sky.reflections),
             sky.exposure,
+            DistanceFog {
+                color: sky.color,
+                falloff: FogFalloff::Linear {
+                    start: REACH * 0.5,
+                    end: REACH,
+                },
+                ..default()
+            },
+            Projection::Perspective(PerspectiveProjection {
+                far: REACH * 1.1,
+                ..default()
+            }),
         ));
     }
 }
 
-/// Keeps the sky, the lights of Bevy and the exposure of the cameras in step
-/// with night.
+/// Keeps the sky, the lights of Bevy, and the exposure and fog of the
+/// cameras in step with night.
 fn follow_night(
     world: Res<TranslucencyWorld>,
-    mut cameras: Query<(&mut EnvironmentMapLight, &mut Exposure)>,
+    mut cameras: Query<(&mut EnvironmentMapLight, &mut Exposure, &mut DistanceFog)>,
     mut suns: Query<&mut DirectionalLight>,
     mut ambient: ResMut<GlobalAmbientLight>,
     mut clear: ResMut<ClearColor>,
 ) {
     let sky = Sky::of(&world);
-    for (mut map, mut exposure) in &mut cameras {
+    for (mut map, mut exposure, mut fog) in &mut cameras {
         map.intensity = sky.reflections;
         *exposure = sky.exposure;
+        fog.color = sky.color;
     }
     for mut sun in &mut suns {
         sun.illuminance = sky.sun;
@@ -380,94 +439,27 @@ fn follow_blended_order(
     }
 }
 
+/// The transform of a camera that looks from `place`.
 fn camera_transform(place: Place) -> Transform {
     let (eye, target) = place.view();
     Transform::from_translation(eye).looking_at(target, Vec3::Y)
 }
 
-/// The focus, radius, yaw and pitch a `PanOrbitCamera` needs to look at
-/// `place`.
-fn orbit_of(place: Place) -> (Vec3, f32, f32, f32) {
-    let (eye, target) = place.view();
-    let offset = eye - target;
-    let radius = offset.length();
-    let yaw = offset.x.atan2(offset.z);
-    let pitch = (offset.y / radius).asin();
-    (target, radius, yaw, pitch)
-}
-
-/// Points `orbit` at `place`, both where it is and where it is heading, so
-/// the camera cuts straight there instead of swinging around.
-fn orbit_at(orbit: &mut PanOrbitCamera, place: Place) {
-    let (target, radius, yaw, pitch) = orbit_of(place);
-    orbit.focus = target;
-    orbit.target_focus = target;
-    orbit.radius = Some(radius);
-    orbit.target_radius = radius;
-    orbit.yaw = Some(yaw);
-    orbit.target_yaw = yaw;
-    orbit.pitch = Some(pitch);
-    orbit.target_pitch = pitch;
-    orbit.force_update = true;
-}
-
-/// The place `orbit` is at or heading to, or `None` once it has been
-/// orbited, panned or zoomed away.
-///
-/// `PanOrbitCamera` changes its targets only on input, so they keep the
-/// values [`orbit_at`] gave them until the camera is moved by hand.
-pub fn place_in_view(orbit: &PanOrbitCamera) -> Option<Place> {
-    Place::ALL.into_iter().find(|&place| {
-        let (focus, radius, yaw, pitch) = orbit_of(place);
-        orbit.target_focus == focus
-            && orbit.target_radius == radius
-            && orbit.target_yaw == yaw
-            && orbit.target_pitch == pitch
-    })
-}
-
-/// Moves the camera straight to `place`.
-pub fn move_camera(
-    place: Place,
-    cameras: &mut Query<(&mut Transform, &mut PanOrbitCamera)>,
-) {
-    for (mut transform, mut orbit) in cameras {
-        *transform = camera_transform(place);
-        orbit_at(&mut orbit, place);
-    }
-}
-
+/// Spawns the camera in the nave, walking, so that it drops to the floor.
 fn setup(mut commands: Commands) {
-    let mut orbit = PanOrbitCamera {
-        button_orbit: MouseButton::Right,
-        button_pan: MouseButton::Middle,
-        ..default()
-    };
-    orbit_at(&mut orbit, Place::Nave);
+    let walker = Walker::walking_from(Place::Nave);
     commands.spawn((
         Camera3d::default(),
-        camera_transform(Place::Nave),
-        orbit,
+        walker.transform(),
+        walker,
         VoxelWorldCamera::<TranslucencyWorld>::default(),
     ));
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "light_propagation"))]
 mod tests {
     use super::*;
 
-    #[test]
-    fn a_camera_sent_to_a_place_is_there_until_moved_by_hand() {
-        for place in Place::ALL {
-            let mut orbit = PanOrbitCamera::default();
-            orbit_at(&mut orbit, place);
-            assert_eq!(place_in_view(&orbit), Some(place));
-            orbit.target_yaw += 0.01;
-            assert_eq!(place_in_view(&orbit), None);
-        }
-    }
-
-    #[cfg(feature = "light_propagation")]
     #[test]
     fn the_hanging_lamps_give_off_light_only_at_night() {
         let mut world = TranslucencyWorld::default();
