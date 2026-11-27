@@ -308,13 +308,9 @@ fn a_sub_grid_chunk_task_running_through_a_filter_change_lands_with_the_new_filt
     let hold = Hold::new(IVec3::ZERO);
     app.world_mut().resource_mut::<LampWorld>().mesh_hold = Some(hold.clone());
     let entity = spawn_voxels(&mut app, at, lamp_behind_dimming_glass());
-    for _ in 0..5 {
-        app.update();
-    }
-    assert!(
-        hold.waited.load(std::sync::atomic::Ordering::Acquire) > 0,
-        "the chunk task of the sub-grid waits"
-    );
+    crate::test::update_until(&mut app, "the chunk task of the sub-grid to wait", |_| {
+        hold.waited.load(std::sync::atomic::Ordering::Acquire) > 0
+    });
     set_filter(&mut app, DIM_GLASS, LightFilter::dim(5.0));
     app.update();
     hold.release();
