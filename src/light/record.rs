@@ -1,24 +1,53 @@
-//! The sky record: which columns of each level-0 chunk position hold a solid
-//! voxel, for the chunk positions a world has seen.
+//! The sky record
 //!
-//! A chunk's column answer is the AND of the masks of the positions in its
-//! sky rule's window: a column is clear only where no position above holds a
-//! solid in it. So a chunk respawning under positions the record still holds
-//! gets its exact direct sky on its first publish, however long ago the
-//! chunks above it retired.
+//! This module keeps, for the level-0 chunk positions a world has seen, what
+//! direct sky reads of each: which columns hold an opaque voxel, and the
+//! light filters in the others. The column answer of a chunk takes in the
+//! positions in the window of its sky rule: a column is clear only where no
+//! position above holds an opaque voxel in it, and its drop is the sum of the
+//! drops of the filters in it. So a chunk respawning under positions the
+//! record still holds gets its exact direct sky on its first publish, however
+//! long ago the chunks above it retired.
 //!
-//! Every generated level-0 chunk and every sky probe adds its position's mask.
-//! The record is a cache capped in bytes, forgetting the least recently used
+//! Every generated level-0 chunk and every sky probe adds its position. The
+//! record is a cache capped in bytes, forgetting the least recently used
 //! positions first. Forgetting costs only time: a forgotten position is
-//! probed again when a chunk below it needs it, and gives the same mask.
+//! probed again when a chunk below it needs it, and gives the same answer.
 //!
-//! With sky fill on, each entry also holds the position's cells for sky fill:
-//! which of its 8-voxel cells are open and which have direct sky. A
-//! world's sky fill field is counted against the record's cap too.
+//! # Light filters
 //!
-//! Each mask notes the edit stamp of its position when its voxels were read.
-//! A mask whose position has been edited since reads as missing, so a voxel
-//! edit never leaves a stale mask behind.
+//! Each entry also keeps a mask of the columns holding a light filter, even
+//! one that drops nothing, since sky fill doesn't count such a column as
+//! clear. For those columns it keeps what their drops sum to, in one of
+//! three forms, by what the position holds:
+//!
+//! - **Uniform:** a position all of one translucent material, such as
+//!   water, keeps only the filter. Each column holds 32 voxels of it.
+//! - **Counted:** a position whose filter voxels all hold one filter keeps
+//!   the filter and a count of its voxels in each column. The drop of a
+//!   column is the count times the drop of the filter. For example, 3 voxels
+//!   of leaves at `dim(1.0)` drop 3 levels.
+//! - **Summed:** a position mixing filters keeps the summed drop of each
+//!   colour component in each column, in sixteenths of a level, a byte each,
+//!   with 255 for a component the filters block.
+//!
+//! Counts are exact, where sums round to sixteenths of a level, and most
+//! positions with filters hold one filter, such as the leaves of a forest.
+//! Both forms keep bytes for the filter columns only, one a column for
+//! counts and three for sums, so a canopy with gaps costs less than a full
+//! position. All of it counts against the cap, and
+//! grows with the filter columns of the positions seen. The record keeps
+//! levels, not rounds, so a change of sky reach leaves it as it is.
+//!
+//! # Cells and edit stamps
+//!
+//! With sky fill on, each entry also holds the cells of its position for sky
+//! fill: which of its 8-voxel cells are open and which have direct sky. The
+//! sky fill field of a world counts against the cap of the record too.
+//!
+//! Each entry notes the edit stamp of its position when its voxels were
+//! read. An entry whose position has been edited since reads as missing, so
+//! a voxel edit never leaves a stale entry behind.
 
 use std::collections::VecDeque;
 
@@ -26,7 +55,8 @@ use bevy::platform::collections::HashMap;
 use bevy::prelude::*;
 
 use super::fill::PositionCells;
-use super::sky::Columns;
+use super::sky::{Columns, Filtered, PerColumn};
+use crate::translucency::LightFilter;
 
 const CHUNK: usize = crate::chunk::CHUNK_SIZE_U as usize;
 
@@ -44,12 +74,12 @@ const CELL_BYTES: usize = std::mem::size_of::<PositionCells>();
 /// worth of mixed positions.
 pub(crate) const MIN_CAP: usize = 16 * (ENTRY_BYTES + MASK_BYTES);
 
-/// Which columns of a chunk position hold a solid voxel.
+/// Which columns of a chunk position hold an opaque voxel.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Mask {
-    /// No column holds a solid.
+    /// No column holds an opaque voxel.
     Clear,
-    /// Every column holds a solid.
+    /// Every column holds an opaque voxel.
     Blocked,
     Mixed(Box<Columns>),
 }
@@ -81,8 +111,256 @@ impl Mask {
     }
 }
 
+/// The light filters in the columns of a chunk position, as the sky record
+/// keeps them, in one of four forms by what the position holds.
+///
+/// Only the columns holding no opaque voxel count, since an opaque voxel
+/// keeps direct sky out of its column whatever the filters drop. Counting
+/// voxels keeps a position of one filter small and exact, which matters for
+/// a forest, whose leaves fill many positions.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) enum ColumnFilters {
+    /// No column holds a light filter.
+    #[default]
+    None,
+    /// Every voxel holds this filter, 32 in each column, as in a position
+    /// all of water.
+    Uniform(LightFilter),
+    /// Every filter voxel holds `filter`. `counts` holds how many voxels of
+    /// it each of the `columns` holds, in the order of their bits.
+    Counted {
+        columns: Columns,
+        filter: LightFilter,
+        counts: Box<[u8]>,
+    },
+    /// The voxels hold more than one filter. `sums` holds the summed drop of
+    /// red, green and blue in each of the `columns`, in the order of their
+    /// bits, in sixteenths of a level. A sum of 255 blocks the component,
+    /// since it drops 15.9 levels, more than any light holds.
+    Summed {
+        columns: Columns,
+        sums: Box<[[u8; 3]]>,
+    },
+}
+
+impl ColumnFilters {
+    /// Returns the columns holding a light filter.
+    pub fn columns(&self) -> Columns {
+        match self {
+            ColumnFilters::None => [0; CHUNK],
+            ColumnFilters::Uniform(_) => [!0; CHUNK],
+            ColumnFilters::Counted { columns, .. }
+            | ColumnFilters::Summed { columns, .. } => *columns,
+        }
+    }
+
+    /// Adds the filters of the position to `filtered`, the filters a column
+    /// answer has summed so far: its columns, and the drop of each.
+    ///
+    /// For example, a column holding 3 voxels of leaves at `dim(1.0)` adds 3
+    /// levels to the drop of each colour component of that column.
+    pub fn add_to(&self, filtered: &mut Option<Box<Filtered>>) {
+        match self {
+            ColumnFilters::None => {}
+            ColumnFilters::Uniform(filter) => {
+                let filtered = filtered.get_or_insert_with(Default::default);
+                let drops = filter.drops().map(|drop| CHUNK as f32 * drop);
+                filtered.columns = [!0; CHUNK];
+                for sums in filtered.drops.iter_mut() {
+                    for (sum, drop) in sums.iter_mut().zip(drops) {
+                        *sum += drop;
+                    }
+                }
+            }
+            ColumnFilters::Counted {
+                columns,
+                filter,
+                counts,
+            } => {
+                let drops = filter.drops();
+                add_each(columns, filtered, |index| {
+                    drops.map(|drop| counts[index] as f32 * drop)
+                });
+            }
+            ColumnFilters::Summed { columns, sums } => {
+                add_each(columns, filtered, |index| sums[index].map(levels_of_sum));
+            }
+        }
+    }
+
+    fn bytes(&self) -> usize {
+        match self {
+            ColumnFilters::None | ColumnFilters::Uniform(_) => 0,
+            ColumnFilters::Counted { counts, .. } => MASK_BYTES + counts.len(),
+            ColumnFilters::Summed { sums, .. } => MASK_BYTES + 3 * sums.len(),
+        }
+    }
+}
+
+/// The byte of a sum that blocks its colour component.
+const BLOCKED: u8 = 255;
+
+/// Returns a drop of `levels` in sixteenths of a level, as
+/// [`ColumnFilters::Summed`] keeps it, or [`BLOCKED`] past what a byte holds.
+pub(crate) fn sum_of_levels(levels: f32) -> u8 {
+    let sixteenths = (levels * 16.0).round();
+    if sixteenths >= BLOCKED as f32 {
+        BLOCKED
+    } else {
+        sixteenths as u8
+    }
+}
+
+/// Returns the levels a sum of `sixteenths` drops, infinite for
+/// [`BLOCKED`].
+pub(crate) fn levels_of_sum(sixteenths: u8) -> f32 {
+    if sixteenths == BLOCKED {
+        f32::INFINITY
+    } else {
+        sixteenths as f32 / 16.0
+    }
+}
+
+/// Adds to `filtered` the `columns`, and to the drop of each the levels of
+/// each colour component that `drop` gives for its place in the order of
+/// their bits.
+fn add_each(
+    columns: &Columns,
+    filtered: &mut Option<Box<Filtered>>,
+    drop: impl Fn(usize) -> [f32; 3],
+) {
+    let filtered = filtered.get_or_insert_with(Default::default);
+    let mut index = 0;
+    for (x, column) in columns.iter().enumerate() {
+        filtered.columns[x] |= column;
+        let mut left = *column;
+        while left != 0 {
+            let z = left.trailing_zeros() as usize;
+            left &= left - 1;
+            let sums = &mut filtered.drops[x * CHUNK + z];
+            for (sum, drop) in sums.iter_mut().zip(drop(index)) {
+                *sum += drop;
+            }
+            index += 1;
+        }
+    }
+}
+
+/// Counts the voxels of each light filter in each column of a chunk
+/// position, for [`ColumnFilters`].
+///
+/// A chunk, a sky probe and an edit all count a position this way, so each
+/// gives the record the same form for the same voxels.
+#[derive(Default)]
+pub(crate) struct FilterCounts {
+    counts: Vec<(LightFilter, Box<PerColumn<u8>>)>,
+    /// The index in `counts` of the filter counted last, since voxels of one
+    /// material come in runs.
+    last: usize,
+}
+
+impl FilterCounts {
+    /// Counts `count` more voxels of `filter` in the column at `x`, `z`.
+    pub fn add(&mut self, x: usize, z: usize, filter: LightFilter, count: u8) {
+        if self.counts.get(self.last).map(|(held, _)| *held) != Some(filter) {
+            self.last = match self.counts.iter().position(|(held, _)| *held == filter) {
+                Some(index) => index,
+                None => {
+                    self.counts.push((filter, Box::new([0; CHUNK * CHUNK])));
+                    self.counts.len() - 1
+                }
+            };
+        }
+        self.counts[self.last].1[x * CHUNK + z] += count;
+    }
+
+    /// Returns the counts as the record keeps them, leaving out the columns
+    /// set in `opaque`.
+    pub fn finish(self, opaque: &Columns) -> ColumnFilters {
+        let mut columns = [0u32; CHUNK];
+        for (_, counts) in &self.counts {
+            for (x, column) in columns.iter_mut().enumerate() {
+                for z in 0..CHUNK {
+                    if counts[x * CHUNK + z] > 0 {
+                        *column |= 1 << z;
+                    }
+                }
+            }
+        }
+        for (column, opaque) in columns.iter_mut().zip(opaque) {
+            *column &= !opaque;
+        }
+        if columns.iter().all(|column| *column == 0) {
+            return ColumnFilters::None;
+        }
+        let in_order = |value: &dyn Fn(usize) -> u8| -> Box<[u8]> {
+            let mut values = Vec::new();
+            for (x, column) in columns.iter().enumerate() {
+                let mut left = *column;
+                while left != 0 {
+                    let z = left.trailing_zeros() as usize;
+                    left &= left - 1;
+                    values.push(value(x * CHUNK + z));
+                }
+            }
+            values.into_boxed_slice()
+        };
+        if let [(filter, counts)] = &self.counts[..] {
+            if counts.iter().all(|count| *count as usize == CHUNK) {
+                return ColumnFilters::Uniform(*filter);
+            }
+            return ColumnFilters::Counted {
+                columns,
+                filter: *filter,
+                counts: in_order(&|index| counts[index]),
+            };
+        }
+        let mut sums = Vec::new();
+        for (x, column) in columns.iter().enumerate() {
+            let mut left = *column;
+            while left != 0 {
+                let z = left.trailing_zeros() as usize;
+                left &= left - 1;
+                let mut levels = [0.0f32; 3];
+                for (filter, counts) in &self.counts {
+                    let count = counts[x * CHUNK + z];
+                    if count == 0 {
+                        continue;
+                    }
+                    for (sum, drop) in levels.iter_mut().zip(filter.drops()) {
+                        *sum += count as f32 * drop;
+                    }
+                }
+                sums.push(levels.map(sum_of_levels));
+            }
+        }
+        ColumnFilters::Summed {
+            columns,
+            sums: sums.into_boxed_slice(),
+        }
+    }
+}
+
+/// What the record holds for a position: the columns holding an opaque voxel,
+/// and the light filters in the others.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Recorded {
+    pub opaque: Columns,
+    pub filters: ColumnFilters,
+}
+
+impl Recorded {
+    /// Returns the columns holding an opaque voxel or a light filter, which
+    /// sky fill doesn't count as clear.
+    pub fn closed_for_fill(&self) -> Columns {
+        let filters = self.filters.columns();
+        std::array::from_fn(|x| self.opaque[x] | filters[x])
+    }
+}
+
 struct Entry {
     mask: Mask,
+    filters: ColumnFilters,
     /// With sky fill on, the position's cells.
     cells: Option<PositionCells>,
     /// The position's edit stamp when its voxels were read.
@@ -207,10 +485,11 @@ impl SkyRecord {
         self.generation
     }
 
-    /// The columns holding a solid at `position`, or `None` if the record
-    /// doesn't hold the position, or holds a mask made before the edit stamp
-    /// moved from `edits`.
-    pub fn get(&mut self, position: IVec3, edits: u64) -> Option<Columns> {
+    /// Returns what the record holds for `position`: the columns holding an
+    /// opaque voxel, and the light filters in the others. Returns `None` if
+    /// the record doesn't hold the position, or holds an entry made before
+    /// the edit stamp moved from `edits`.
+    pub fn get(&mut self, position: IVec3, edits: u64) -> Option<Recorded> {
         let entry = self.entries.get_mut(&position)?;
         if entry.edits != edits {
             self.remove(position);
@@ -219,14 +498,18 @@ impl SkyRecord {
         self.clock += 1;
         entry.used = self.clock;
         self.order.push_back((position, self.clock));
-        let columns = entry.mask.columns();
+        let recorded = Recorded {
+            opaque: entry.mask.columns(),
+            filters: entry.filters.clone(),
+        };
         self.compact();
-        Some(columns)
+        Some(recorded)
     }
 
-    /// Records the columns holding a solid at `position`, read at edit stamp
-    /// `edits`, forgetting the least recently used positions if the record
-    /// grows past its cap.
+    /// Records the columns holding an opaque voxel at `position`, and the
+    /// light filters `filters` in the others, read at edit stamp `edits`. It
+    /// forgets the least recently used positions if the record grows past
+    /// its cap.
     ///
     /// With sky fill on, `open` holds the position's open cells, if known.
     /// Their direct sky is recorded later, with
@@ -235,13 +518,14 @@ impl SkyRecord {
         &mut self,
         position: IVec3,
         columns: &Columns,
+        filters: ColumnFilters,
         open: Option<u64>,
         edits: u64,
     ) {
         self.remove(position);
         let mask = Mask::of(columns);
         self.clock += 1;
-        self.bytes += mask.bytes();
+        self.bytes += mask.bytes() + filters.bytes();
         let cells = open
             .filter(|_| self.keeps_cells)
             .map(|open| PositionCells { open, direct: 0 });
@@ -253,6 +537,7 @@ impl SkyRecord {
             position,
             Entry {
                 mask,
+                filters,
                 cells,
                 edits,
                 used: self.clock,
@@ -297,6 +582,27 @@ impl SkyRecord {
         self.bytes = 0;
     }
 
+    /// Forgets every position that holds a light filter, and makes the masks
+    /// of work that read the record before stale, as after a change of the
+    /// light filters of the world.
+    ///
+    /// The positions holding no filter stay, since such a change leaves
+    /// their entries as they are. Its cost grows with the positions of the
+    /// record.
+    pub fn forget_filtered(&mut self) {
+        let filtered: Vec<IVec3> = self
+            .entries
+            .iter()
+            .filter(|(_, entry)| !matches!(entry.filters, ColumnFilters::None))
+            .map(|(position, _)| *position)
+            .collect();
+        for position in filtered {
+            self.remove(position);
+        }
+        self.compact();
+        self.generation += 1;
+    }
+
     /// Forgets every position, and makes the masks of work that read the
     /// record before stale, as after the world's lookups change.
     pub fn clear(&mut self) {
@@ -304,6 +610,16 @@ impl SkyRecord {
         self.order.clear();
         self.bytes = 0;
         self.generation += 1;
+    }
+
+    /// The positions whose entries hold a light filter.
+    #[cfg(test)]
+    pub fn positions_with_filters(&self) -> Vec<IVec3> {
+        self.entries
+            .iter()
+            .filter(|(_, entry)| !matches!(entry.filters, ColumnFilters::None))
+            .map(|(position, _)| *position)
+            .collect()
     }
 
     pub fn len(&self) -> usize {
@@ -321,7 +637,7 @@ impl SkyRecord {
 
     fn remove(&mut self, position: IVec3) {
         if let Some(entry) = self.entries.remove(&position) {
-            self.bytes -= entry.mask.bytes();
+            self.bytes -= entry.mask.bytes() + entry.filters.bytes();
             if entry.cells.is_some() {
                 self.bytes -= CELL_BYTES;
                 self.forgotten.push(position);
@@ -339,5 +655,108 @@ impl SkyRecord {
         self.order.retain(|(position, used)| {
             entries.get(position).is_some_and(|e| e.used == *used)
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A tree of a forest: the voxel at the base of its trunk, the height of
+    /// its trunk and the radius of its crown, one in each cell of 9 voxels.
+    fn tree_in(cell: IVec2) -> (IVec3, i32, i32) {
+        let hash = (cell.x as u32)
+            .wrapping_mul(0x9e37_79b9)
+            .wrapping_add((cell.y as u32).wrapping_mul(0x85eb_ca6b))
+            .rotate_left(13)
+            .wrapping_mul(0xc2b2_ae35);
+        let base = IVec3::new(
+            cell.x * 9 + (hash >> 8) as i32 % 4,
+            28,
+            cell.y * 9 + (hash >> 16) as i32 % 4,
+        );
+        (
+            base,
+            5 + (hash >> 4) as i32 % 4,
+            3 + (hash >> 24) as i32 % 2,
+        )
+    }
+
+    #[test]
+    fn a_forest_of_leaves_at_spawning_distance_50_keeps_its_sky_record_under_the_default_cap(
+    ) {
+        let leaves = LightFilter::dim(1.0);
+        let cap = 16 * 1024 * 1024;
+        let mut record = SkyRecord::new(cap);
+        let distance = 50;
+        let mut with_leaves = 0;
+        for cz in -distance..=distance {
+            for cx in -distance..=distance {
+                if cx * cx + cz * cz > distance * distance {
+                    continue;
+                }
+                // The ground below y = 28 blocks every column of the
+                // positions holding it, and the air above the trees blocks
+                // none.
+                record.insert(
+                    IVec3::new(cx, -1, cz),
+                    &[!0; CHUNK],
+                    ColumnFilters::None,
+                    None,
+                    0,
+                );
+                record.insert(
+                    IVec3::new(cx, 0, cz),
+                    &[!0; CHUNK],
+                    ColumnFilters::None,
+                    None,
+                    0,
+                );
+                for y in 2..=3 {
+                    record.insert(
+                        IVec3::new(cx, y, cz),
+                        &[0; CHUNK],
+                        ColumnFilters::None,
+                        None,
+                        0,
+                    );
+                }
+                // The crowns of the trees, from y = 32 up, and their trunks.
+                let mut opaque = [0u32; CHUNK];
+                let mut counts = FilterCounts::default();
+                for z in 0..CHUNK as i32 {
+                    for x in 0..CHUNK as i32 {
+                        let at = IVec2::new(cx * 32 + x, cz * 32 + z);
+                        let cell = IVec2::new(at.x.div_euclid(9), at.y.div_euclid(9));
+                        let mut count = 0;
+                        for y in 32..64 {
+                            let p = IVec3::new(at.x, y, at.y);
+                            let mut leaf = false;
+                            for dz in -1..=1 {
+                                for dx in -1..=1 {
+                                    let (base, height, radius) =
+                                        tree_in(cell + IVec2::new(dx, dz));
+                                    let top = base + IVec3::Y * height;
+                                    if p.xz() == base.xz() && p.y < top.y {
+                                        opaque[x as usize] |= 1 << z;
+                                    }
+                                    leaf |= (p - top).length_squared() <= radius * radius;
+                                }
+                            }
+                            count += leaf as u8;
+                        }
+                        if count > 0 {
+                            counts.add(x as usize, z as usize, leaves, count);
+                        }
+                    }
+                }
+                let filters = counts.finish(&opaque);
+                with_leaves += (filters != ColumnFilters::None) as u32;
+                record.insert(IVec3::new(cx, 1, cz), &opaque, filters, None, 0);
+            }
+        }
+        assert!(with_leaves > 7000, "{with_leaves} positions hold leaves");
+        assert_eq!(record.evictions, 0, "{} bytes", record.bytes());
+        assert!(record.bytes() <= cap);
     }
 }

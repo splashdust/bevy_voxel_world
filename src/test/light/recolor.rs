@@ -288,6 +288,7 @@ fn the_fresh_solve_check_finds_a_chunk_holding_another_light_colour() {
             sky: light.sky.clone(),
             voxel: light.voxel.clone(),
             color: ChunkColor::One(pack(color)),
+            sky_color: ChunkColor::White,
             borders: light.borders.clone(),
             precision: light.precision,
         });

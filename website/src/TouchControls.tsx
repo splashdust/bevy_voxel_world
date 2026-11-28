@@ -25,8 +25,10 @@ const MATERIALS = [
   { name: 'timber', tile: 8 },
   { name: 'lantern', tile: 13 },
   { name: 'crystal', tile: 14 },
+  { name: 'glass', tile: 18 },
+  { name: 'stained_glass', tile: 19 },
 ] as const;
-const TILE_COUNT = 18;
+const TILE_COUNT = 20;
 const TEXTURE = `${import.meta.env.BASE_URL}voxel_demo/mountain_house_texture.png`;
 
 /**
@@ -130,7 +132,7 @@ export function TouchControls({
             key={name}
             demo={demo}
             name={name}
-            label={`Place ${name}`}
+            label={`Place ${name.replace("_", " ")}`}
             className="touch-swatch"
             pressed={choices.placing === name}
             onPress={() => onChoose({ ...choices, placing: name })}

@@ -19,6 +19,10 @@
 //! Every chunk then reads its 27 positions onto a grid of cells, blurs it,
 //! seeds the lit cells' voxels, runs the seeds 7 voxels through open voxels
 //! and floods the box around the chunk from them and from direct sky.
+//!
+//! Sky fill sees no light filter: a cell holding a translucent voxel is
+//! closed, and the seeds run only through voxels that hold no material. The
+//! flood from the seeds passes light filters as the reference flood does.
 
 use bevy::platform::collections::{HashMap, HashSet};
 use bevy::prelude::*;
@@ -366,7 +370,36 @@ pub(in crate::test::light) fn fill_reference_in_steps<I: Copy + PartialEq>(
     voxel_at: impl Fn(IVec3) -> WorldVoxel<I>,
 ) -> HashMap<IVec3, u8> {
     reference_of(
-        steps, chunks, known, reach, shape, sky, fill, voxel_at, false,
+        steps,
+        chunks,
+        known,
+        reach,
+        shape,
+        sky,
+        fill,
+        voxel_at,
+        |_| None,
+        false,
+    )
+}
+
+/// [`fill_reference_in_steps`] through light filters. `filter` gives the
+/// levels a translucent material drops light by, for each voxel of it
+/// crossed.
+#[allow(clippy::too_many_arguments)]
+pub(in crate::test::light) fn fill_reference_through<I: Copy + PartialEq>(
+    steps: u32,
+    chunks: &[IVec3],
+    known: &[IVec3],
+    reach: u32,
+    shape: LightShape,
+    sky: &Sky,
+    fill: &SkyFill,
+    voxel_at: impl Fn(IVec3) -> WorldVoxel<I>,
+    filter: impl Fn(I) -> Option<f32>,
+) -> HashMap<IVec3, u8> {
+    reference_of(
+        steps, chunks, known, reach, shape, sky, fill, voxel_at, filter, false,
     )
 }
 
@@ -382,7 +415,18 @@ pub(in crate::test::light) fn fill_reference_everywhere<I: Copy + PartialEq>(
     fill: &SkyFill,
     voxel_at: impl Fn(IVec3) -> WorldVoxel<I>,
 ) -> HashMap<IVec3, u8> {
-    reference_of(15, chunks, known, reach, shape, sky, fill, voxel_at, true)
+    reference_of(
+        15,
+        chunks,
+        known,
+        reach,
+        shape,
+        sky,
+        fill,
+        voxel_at,
+        |_| None,
+        true,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -395,6 +439,7 @@ fn reference_of<I: Copy + PartialEq>(
     sky: &Sky,
     fill: &SkyFill,
     voxel_at: impl Fn(IVec3) -> WorldVoxel<I>,
+    filter: impl Fn(I) -> Option<f32>,
     every_chunk_takes_fill: bool,
 ) -> HashMap<IVec3, u8> {
     let known: HashSet<IVec3> = known.iter().copied().collect();
@@ -411,16 +456,18 @@ fn reference_of<I: Copy + PartialEq>(
     for chunk in chunks {
         let min = *chunk * 32 - IVec3::splat(reach as i32);
         let max = *chunk * 32 + IVec3::splat(32 + reach as i32);
-        let mut box_light =
-            Reference::sky_light_in_steps(steps, min, max, reach, shape, sky, &voxel_at);
+        let mut box_light = Reference::sky_light_through(
+            steps, min, max, reach, shape, sky, &voxel_at, &filter,
+        );
         let mut direct: Vec<bool> = box_light
-            .sky
+            .direct
             .iter()
-            .map(|level| *level as u32 == steps)
+            .map(|rounds| *rounds == Some(0))
             .collect();
 
-        // Which chunks take fill: an open voxel touching a solid, counting
-        // the padding, and not every open voxel with direct sky.
+        // Which chunks take fill: a voxel holding no material touching a
+        // solid, counting the padding, and not every voxel holding light
+        // with direct sky.
         let own = |p: IVec3| {
             (p - *chunk * 32).cmpge(IVec3::ZERO).all()
                 && (p - *chunk * 32).cmplt(IVec3::splat(32)).all()
@@ -435,16 +482,24 @@ fn reference_of<I: Copy + PartialEq>(
         let mut all_direct = true;
         for p in padded {
             let i = box_light.index(p).unwrap();
-            if !box_light.open[i] {
+            if box_light.solid[i] {
                 any_solid = true;
             } else if own(p) {
                 any_open = true;
+            }
+            if own(p) && box_light.open[i] {
                 all_direct &= direct[i];
             }
         }
         let takes = any_open && (any_solid || every_chunk_takes_fill) && !all_direct;
 
-        let mut seeds: Vec<Option<u32>> = vec![None; box_light.open.len()];
+        // Direct sky that filters delay starts as a seed does, at the round
+        // of its delay.
+        let mut seeds: Vec<Option<u32>> = box_light
+            .direct
+            .iter()
+            .map(|rounds| rounds.filter(|rounds| *rounds > 0))
+            .collect();
         if takes {
             seed(&mut seeds, &box_light, *chunk, &cells);
             add_sunlit(&mut direct, &box_light, *chunk, &cells);
@@ -595,7 +650,7 @@ fn seed(seeds: &mut [Option<u32>], box_light: &Reference, chunk: IVec3, cells: &
                         .flat_map(move |y| (0..8).map(move |x| min + IVec3::new(x, y, z)))
                 }) {
                     if let Some(i) = box_light.index(p) {
-                        if box_light.open[i] {
+                        if !box_light.solid[i] {
                             by_level[level].push(i);
                         }
                     }
@@ -632,7 +687,7 @@ fn seed(seeds: &mut [Option<u32>], box_light: &Reference, chunk: IVec3, cells: &
             let mut next = Vec::new();
             for i in frontier {
                 for n in box_light.neighbours(i, 3) {
-                    if box_light.open[n] && reached[n] != level {
+                    if !box_light.solid[n] && reached[n] != level {
                         reached[n] = level;
                         next.push(n);
                     }

@@ -16,7 +16,15 @@ mod color;
 #[cfg(feature = "light_propagation")]
 mod color_relights;
 #[cfg(feature = "light_propagation")]
+mod colored_filters;
+#[cfg(feature = "light_propagation")]
 mod edits;
+#[cfg(feature = "light_propagation")]
+mod filter_edits;
+#[cfg(feature = "light_propagation")]
+mod filters;
+#[cfg(feature = "light_propagation")]
+mod glowing;
 #[cfg(feature = "light_propagation")]
 mod hinted_air;
 #[cfg(feature = "light_propagation")]
@@ -37,6 +45,8 @@ mod relights;
 mod route;
 #[cfg(feature = "light_propagation")]
 mod settings;
+#[cfg(feature = "light_propagation")]
+mod sky_colors;
 #[cfg(feature = "light_propagation")]
 mod sky_fill;
 #[cfg(feature = "light_propagation")]

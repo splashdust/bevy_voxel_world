@@ -620,12 +620,12 @@ impl VoxelWorldConfig for RecordingMesherWorld {
         &self,
     ) -> ChunkMeshingDelegate<Self::MaterialIndex, Self::ChunkUserBundle> {
         Some(Box::new(|position, _, _, _, _| {
-            Box::new(move |voxels, data_shape, mesh_shape, mapper| {
-                MESHED.lock().unwrap().push((position, Arc::clone(&voxels)));
-                let mesh = crate::meshing::generate_chunk_mesh_for_shape(
-                    voxels, position, data_shape, mesh_shape, mapper,
-                );
-                (mesh, None)
+            Box::new(move |input| {
+                MESHED
+                    .lock()
+                    .unwrap()
+                    .push((position, Arc::clone(&input.voxels)));
+                (crate::meshing::generate_chunk_mesh(&input), None)
             })
         }))
     }
@@ -707,7 +707,7 @@ fn origin_mesh(app: &mut App, parent: Option<Entity>) -> Option<Handle<Mesh>> {
             chunk.key() == level_0([0, 0, 0])
                 && (of == parent || (parent.is_none() && of == root))
         })
-        .map(|(_, mesh, _)| (*mesh.0).clone())
+        .and_then(|(_, mesh, _)| mesh.0.get(crate::meshing::FaceGroup::OPAQUE).cloned())
 }
 
 #[test]

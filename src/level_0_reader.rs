@@ -70,7 +70,11 @@ pub(crate) fn hint_step<I>(hint: FillHint<I>) -> Option<WorldVoxel<I>> {
 pub(crate) enum Hinted {
     Unknown,
     Air,
-    Solid,
+    /// Every voxel of the chunk is solid. Sky fill and the readers that
+    /// don't read light filters take that as blocking light. Direct sky reads
+    /// a hint of a translucent material as light passing its filter instead,
+    /// through `HintedColumns` of the light module.
+    Opaque,
 }
 
 #[cfg_attr(not(feature = "light_propagation"), allow(dead_code))]
@@ -80,7 +84,7 @@ impl Hinted {
         match hint {
             _ if edited => Hinted::Unknown,
             FillHint::Unknown => Hinted::Unknown,
-            FillHint::Uniform(voxel) if voxel.is_solid() => Hinted::Solid,
+            FillHint::Uniform(voxel) if voxel.is_solid() => Hinted::Opaque,
             FillHint::Uniform(_) => Hinted::Air,
         }
     }
@@ -120,17 +124,6 @@ impl<I: Copy + PartialEq> ChunkLookups<I> {
             .hints
             .entry(chunk)
             .or_insert_with(|| world.chunk_fill_hint(ChunkKey::new(chunk, 0)))
-    }
-
-    /// What the fill hint of the level-0 chunk at `chunk` in `world` says,
-    /// for a voxel whose edit was read first.
-    #[cfg_attr(not(feature = "light_propagation"), allow(dead_code))]
-    pub fn hinted<C: VoxelWorldConfig<MaterialIndex = I>>(
-        &mut self,
-        world: &C,
-        chunk: IVec3,
-    ) -> Hinted {
-        Hinted::of(self.hint(world, chunk), false)
     }
 
     /// The voxel the world generates at `position`, from the lookup of the

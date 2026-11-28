@@ -49,6 +49,27 @@
 //!
 //! A cell's level changing relights the chunks around it that take fill, at
 //! most every 500 ms: see [`driver`].
+//!
+//! # Light filters
+//!
+//! Sky fill sees no light filter. A cell holding a translucent voxel is
+//! closed, as a cell holding an opaque one is. A column holding a translucent
+//! voxel isn't clear, so a cell under glass isn't a direct-sky cell, and
+//! openness rays stop at cells holding translucent voxels. Seeds run their 7
+//! voxels only through voxels that hold no material.
+//!
+//! Fill can't pass a filter by itself:
+//!
+//! - If fill read translucent voxels as open, cells of glass would open, and
+//!   fill would pass the glass with no drop.
+//! - Paths keeps one level per region, so a filter inside a region couldn't
+//!   drop anything.
+//! - A window in a wall one voxel thick shares its cells with the wall
+//!   anyway.
+//!
+//! So sky light passes light filters only in the kernel, by spreading within
+//! sky reach of where it enters. Further behind glass than that, light is
+//! darker than the truth, never brighter.
 
 pub(crate) mod driver;
 pub(crate) mod open;
@@ -120,11 +141,12 @@ pub(crate) fn cell_level(fill: &CellFill, local: UVec3) -> u8 {
     ((sixteenths + 8) / 16).min(15) as u8
 }
 
-/// The cells of a chunk with `occupancy` that hold no solid voxel.
-pub(crate) fn open_cells(occupancy: &Occupancy) -> u64 {
-    let columns = match occupancy {
+/// The cells of a chunk whose solid voxels are `solid` that hold no solid
+/// voxel.
+pub(crate) fn open_cells(solid: &Occupancy) -> u64 {
+    let columns = match solid {
         Occupancy::Open => return !0,
-        Occupancy::Solid => return 0,
+        Occupancy::Full => return 0,
         Occupancy::Mixed(columns) => columns,
     };
     let mut open = 0;

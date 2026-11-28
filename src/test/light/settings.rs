@@ -2,13 +2,9 @@
 //! `ResMut` of its config: the world relights and settles on the reference for
 //! the new settings, with no restart. Sky fill is off in all of them.
 
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::Arc;
 
 use bevy::ecs::system::RunSystemOnce;
-use bevy::log::tracing::field::{Field, Visit};
-use bevy::log::tracing::{Event, Level, Subscriber};
-use bevy::log::tracing_subscriber::layer::{Context, SubscriberExt};
-use bevy::log::tracing_subscriber::{registry, Layer};
 use bevy::prelude::*;
 
 use super::edits::{assert_matches, cavern, relights_started, settle};
@@ -18,6 +14,7 @@ use super::voxel_light::{app, lit, LampWorld, DIM_LAMP, LAMP, STONE};
 use crate::light::LightSettings;
 use crate::light_bench::light_stats;
 use crate::prelude::*;
+pub(super) use crate::test::warnings::{warned, warnings};
 
 /// A lamp set into the top of the stone of [`cavern`], lighting the air above
 /// it, where every open voxel has direct sky.
@@ -357,50 +354,6 @@ fn sky_reach_with_sky_light_off_starts_no_relight() {
         assert!(light_is_settled(&mut app));
     }
     assert_eq!(relights_started(&app), relights);
-}
-
-/// The warnings logged anywhere in the test process since it started.
-pub(super) fn warnings() -> &'static Mutex<Vec<String>> {
-    static WARNINGS: OnceLock<Mutex<Vec<String>>> = OnceLock::new();
-    WARNINGS.get_or_init(|| {
-        struct Warnings;
-        impl<S: Subscriber> Layer<S> for Warnings {
-            fn on_event(&self, event: &Event<'_>, _: Context<'_, S>) {
-                if *event.metadata().level() != Level::WARN {
-                    return;
-                }
-                struct Message(String);
-                impl Visit for Message {
-                    fn record_debug(
-                        &mut self,
-                        field: &Field,
-                        value: &dyn std::fmt::Debug,
-                    ) {
-                        if field.name() == "message" {
-                            self.0 = format!("{value:?}");
-                        }
-                    }
-                }
-                let mut message = Message(String::new());
-                event.record(&mut message);
-                warnings().lock().unwrap().push(message.0);
-            }
-        }
-        // No other code in the tests sets the global subscriber, so this call
-        // can't fail.
-        bevy::log::tracing::subscriber::set_global_default(registry().with(Warnings))
-            .expect("no other global subscriber");
-        Mutex::new(Vec::new())
-    })
-}
-
-pub(super) fn warned(about: &str) -> usize {
-    warnings()
-        .lock()
-        .unwrap()
-        .iter()
-        .filter(|message| message.contains(about))
-        .count()
 }
 
 #[test]

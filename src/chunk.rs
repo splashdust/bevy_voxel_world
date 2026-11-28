@@ -1,4 +1,8 @@
-use bevy::{mesh::VertexAttributeValues, platform::hash::FixedHasher, prelude::*};
+use bevy::{
+    mesh::{Indices, VertexAttributeValues},
+    platform::hash::FixedHasher,
+    prelude::*,
+};
 use ndshape::{ConstShape3u32, RuntimeShape, Shape};
 use std::{
     fmt,
@@ -8,8 +12,11 @@ use std::{
 };
 
 use crate::{
+    blended_order::{self, BlendedTriangles, FirstSort},
     grid::{GridId, GridKey},
+    material_table::{MaterialLookup, MaterialTable, Seen},
     mesh_cache::WeakMeshMap,
+    meshing::{FaceGroup, MeshingInput, MeshingMaterials},
     prelude::{
         ChunkMeshingFn, FillHint, LodLevel, TextureIndexMapperFn, VoxelWorldConfig,
     },
@@ -253,6 +260,13 @@ pub struct ChunkData<I> {
     pub(crate) voxels_hash: u64,
     pub(crate) is_full: bool,
     pub(crate) is_empty: bool,
+    /// Whether every voxel of the chunk, padding included, is opaque. A
+    /// translucent voxel holds a material but isn't opaque, so a chunk can be
+    /// full without being opaque throughout. The streaming occupancy and the
+    /// mesh skip read this, not `is_full`.
+    pub(crate) all_opaque: bool,
+    /// Whether no voxel of the chunk, padding included, is opaque.
+    pub(crate) no_opaque: bool,
     pub(crate) fill_type: FillType<I>,
     pub(crate) entity: Entity,
     pub(crate) has_generated: bool,
@@ -268,6 +282,8 @@ impl<I: Hash + Copy + PartialEq> ChunkData<I> {
             voxels_hash: 0,
             is_full: false,
             is_empty: true,
+            all_opaque: false,
+            no_opaque: true,
             fill_type: FillType::Empty,
             entity: Entity::PLACEHOLDER,
             has_generated: false,
@@ -302,6 +318,18 @@ impl<I: Hash + Copy + PartialEq> ChunkData<I> {
         } else {
             self.voxels_hash = 0;
         }
+    }
+
+    /// Returns the hash of a chunk of one voxel throughout, which keys the
+    /// mesh cache for such a chunk that is meshed. It covers the voxel, so
+    /// every chunk of one material throughout at one level shares a mesh.
+    fn uniform_hash(&self) -> u64 {
+        let mut hasher = FixedHasher.build_hasher();
+        self.key.lod_level.hash(&mut hasher);
+        self.data_shape.to_array().hash(&mut hasher);
+        self.mesh_shape.to_array().hash(&mut hasher);
+        self.fill_voxel().hash(&mut hasher);
+        hasher.finish()
     }
 
     /// Get the voxel at the given position in the chunk.
@@ -355,12 +383,16 @@ impl<I: Hash + Copy + PartialEq> ChunkData<I> {
         Some(self.get_voxel(chunk_block))
     }
 
-    /// Returns true if the chunk is full. No mesh will be generated for full chunks.
+    /// Returns true if every voxel of the chunk holds a material.
+    ///
+    /// Translucent voxels hold a material too, so a full chunk of glass or
+    /// water can still have faces to draw, and spawning rays see through it.
     pub fn is_full(&self) -> bool {
         self.is_full
     }
 
-    /// Returns true if the chunk is empty. No mesh will be generated for empty chunks.
+    /// Returns true if no voxel of the chunk holds a material. An empty chunk
+    /// has no mesh.
     pub fn is_empty(&self) -> bool {
         self.is_empty
     }
@@ -653,44 +685,119 @@ struct Sampled<I> {
     voxels: Vec<WorldVoxel<I>>,
     /// How many voxels are solid.
     filled_count: usize,
-    /// The first solid voxel, and whether every solid voxel is the same as it.
-    first_solid: Option<WorldVoxel<I>>,
-    one_material: bool,
+    /// How many voxels are opaque.
+    opaque_count: usize,
+}
+
+/// Tells the sampling loop which materials are opaque.
+trait Opacity<I> {
+    /// Whether every material is opaque. The loop then counts no opaque
+    /// voxels of its own, and takes the count of solid voxels instead.
+    const EVERY_MATERIAL: bool;
+
+    fn is_opaque(&mut self, material: I) -> bool;
+}
+
+/// The opacity of a world that declares no translucent material.
+struct EveryMaterialOpaque;
+
+impl<I> Opacity<I> for EveryMaterialOpaque {
+    const EVERY_MATERIAL: bool = true;
+
+    #[inline]
+    fn is_opaque(&mut self, _material: I) -> bool {
+        true
+    }
+}
+
+impl<I: Copy + Eq + Hash> Opacity<I> for MaterialLookup<'_, I> {
+    const EVERY_MATERIAL: bool = false;
+
+    #[inline]
+    fn is_opaque(&mut self, material: I) -> bool {
+        self.get(material).seen == Seen::Opaque
+    }
 }
 
 /// Samples the voxel at every data coordinate of a chunk, x fastest, then y,
-/// then z, as the voxels are stored. `voxel_at` gets each voxel's world
-/// position and data coordinates.
+/// then z, as the voxels are stored. `voxel_at` gets the world position and
+/// the data coordinates of each voxel.
+///
+/// The loop counts the opaque voxels beside the solid ones. A world with no
+/// translucent material passes [`EveryMaterialOpaque`], and its loop counts
+/// only the solid voxels.
+///
+/// The loop runs for every data voxel of every chunk generated, and it calls
+/// the voxel lookup of the world each time. So it keeps nothing else: whether
+/// a full chunk is one material throughout is worked out afterwards, by
+/// [`one_voxel_throughout`], and only for full chunks.
 #[inline]
-fn sample<I: Copy + PartialEq>(
+fn sample<I: Copy + PartialEq, O: Opacity<I>>(
     world_coordinates: &[Vec<i32>; 3],
     mut voxel_at: impl FnMut(IVec3, usize, usize, usize) -> WorldVoxel<I>,
+    mut opacity: O,
 ) -> Sampled<I> {
     let [xs, ys, zs] = world_coordinates;
     let mut voxels = Vec::with_capacity(xs.len() * ys.len() * zs.len());
     let mut filled_count = 0;
-    let mut first_solid = None;
-    let mut one_material = true;
+    let mut opaque_count = 0;
     for (z_index, &z) in zs.iter().enumerate() {
         for (y_index, &y) in ys.iter().enumerate() {
             for (x_index, &x) in xs.iter().enumerate() {
                 let voxel = voxel_at(IVec3::new(x, y, z), x_index, y_index, z_index);
                 voxels.push(voxel);
-                if voxel.is_solid() {
+                if let WorldVoxel::Solid(material) = voxel {
                     filled_count += 1;
-                    match first_solid {
-                        None => first_solid = Some(voxel),
-                        Some(first) => one_material &= voxel == first,
+                    if !O::EVERY_MATERIAL && opacity.is_opaque(material) {
+                        opaque_count += 1;
                     }
                 }
             }
         }
     }
+    if O::EVERY_MATERIAL {
+        opaque_count = filled_count;
+    }
     Sampled {
         voxels,
         filled_count,
-        first_solid,
-        one_material,
+        opaque_count,
+    }
+}
+
+/// Returns the voxel that fills all of `voxels`, or `None` when they hold
+/// more than one voxel or none.
+fn one_voxel_throughout<I: Copy + PartialEq>(
+    voxels: &[WorldVoxel<I>],
+) -> Option<WorldVoxel<I>> {
+    let (&first, rest) = voxels.split_first()?;
+    rest.iter().all(|voxel| *voxel == first).then_some(first)
+}
+
+/// Samples a chunk as [`sample`] does, with `edits` over the voxels that
+/// `generated` returns.
+///
+/// Edits are looked up in a loop of their own, so that the loop for a chunk
+/// without edits, which is most chunks, carries no edit lookup.
+#[inline]
+fn sample_with_edits<I: Copy + Eq + Hash, O: Opacity<I>>(
+    edits: &ChunkEdits<I>,
+    world_coordinates: &[Vec<i32>; 3],
+    mut generated: impl FnMut(IVec3, usize, usize, usize) -> WorldVoxel<I>,
+    opacity: O,
+) -> Sampled<I> {
+    if edits.is_empty() {
+        sample(world_coordinates, generated, opacity)
+    } else {
+        sample(
+            world_coordinates,
+            |block_pos, x, y, z| {
+                edits
+                    .get(block_pos)
+                    .unwrap_or_else(|| generated(block_pos, x, y, z))
+            },
+            opacity,
+        )
     }
 }
 
@@ -707,7 +814,31 @@ where
     /// checked against in debug builds.
     pub hint: FillHint<I>,
     pub disagrees_with_hint: bool,
-    pub mesh: Option<Mesh>,
+    /// The meshes of the face groups that have faces, once the chunk is
+    /// meshed. An empty list means the chunk meshed to no faces.
+    pub meshes: Option<Vec<(FaceGroup, Mesh)>>,
+    /// Whether the chunk is one translucent material throughout and shows the
+    /// faces between its voxels, so it is meshed although it keeps no voxels.
+    meshes_uniform: bool,
+    /// Whether the task meshes the published voxels of the chunk again and
+    /// publishes only its meshes: see [`remesh`](Self::remesh).
+    pub remeshes: bool,
+    /// The version of the material table the task meshes under, which keys
+    /// the mesh cache with the voxels.
+    materials_version: u32,
+    /// The hash that keys the meshes of the chunk in the mesh cache, with
+    /// `materials_version`: the hash of its voxels, or for a chunk of one
+    /// translucent material throughout that is meshed, the hash of that
+    /// voxel. The published data of such a chunk keeps no voxels, so its own
+    /// hash stays 0.
+    mesh_hash: u64,
+    /// The triangles of the blended mesh the task made, when that mesh
+    /// resorts.
+    pub blended_triangles: Option<Arc<BlendedTriangles>>,
+    /// The order the task sorted a blended mesh that resorts in, for the
+    /// nearest camera. The mesh is the one the task made, or the one in the
+    /// mesh cache.
+    pub first_sort: Option<FirstSort>,
     pub user_bundle: Option<C::ChunkUserBundle>,
     /// What the task needs to solve the chunk's light, in a world with light
     /// propagation.
@@ -739,7 +870,13 @@ impl<C: VoxelWorldConfig + Send + Sync + 'static, I: Hash + Copy + Eq> ChunkTask
             edits,
             hint,
             disagrees_with_hint: false,
-            mesh: None,
+            meshes: None,
+            meshes_uniform: false,
+            remeshes: false,
+            materials_version: 0,
+            mesh_hash: 0,
+            blended_triangles: None,
+            first_sort: None,
             user_bundle: None,
             #[cfg(feature = "light_propagation")]
             light: None,
@@ -765,10 +902,14 @@ impl<C: VoxelWorldConfig + Send + Sync + 'static, I: Hash + Copy + Eq> ChunkTask
     /// Generate voxel data for the chunk. The task's edits are first checked, then
     /// the chunk's previous data, if it has any, and where neither has a voxel the
     /// `voxel_data_fn` is called to get data from the consumer.
+    ///
+    /// `materials` tells which voxels are opaque, for the flags that the
+    /// streaming occupancy and the mesh skip read.
     pub fn generate<F>(
         &mut self,
         mut voxel_data_fn: F,
         previous_data: Option<ChunkData<I>>,
+        materials: &MaterialTable<I>,
     ) where
         F: FnMut(IVec3, Option<WorldVoxel<I>>) -> WorldVoxel<I> + Send + 'static,
     {
@@ -792,7 +933,7 @@ impl<C: VoxelWorldConfig + Send + Sync + 'static, I: Hash + Copy + Eq> ChunkTask
         // The generated voxel at `block_pos`, which is at data coordinates `x`,
         // `y` and `z`. It is the previous data's voxel where there is one, and
         // otherwise the one `voxel_data_fn` returns.
-        let mut generated = |block_pos: IVec3, x: usize, y: usize, z: usize| {
+        let generated = |block_pos: IVec3, x: usize, y: usize, z: usize| {
             let previous_voxel = previous_voxels
                 .as_ref()
                 .and_then(|previous| previous.get(x, y, z));
@@ -801,34 +942,43 @@ impl<C: VoxelWorldConfig + Send + Sync + 'static, I: Hash + Copy + Eq> ChunkTask
                 _ => voxel_data_fn(block_pos, previous_voxel),
             }
         };
-        // Edits are looked up in a loop of their own, so that the loop for a
-        // chunk without edits, which is most chunks, carries no edit lookup.
-        let sampled = if self.edits.is_empty() {
-            sample(&world_coordinates, generated)
+        let sampled = if materials.all_opaque() {
+            sample_with_edits(
+                &self.edits,
+                &world_coordinates,
+                generated,
+                EveryMaterialOpaque,
+            )
         } else {
-            let edits = &self.edits;
-            sample(&world_coordinates, |block_pos, x, y, z| {
-                edits
-                    .get(block_pos)
-                    .unwrap_or_else(|| generated(block_pos, x, y, z))
-            })
+            sample_with_edits(
+                &self.edits,
+                &world_coordinates,
+                generated,
+                materials.lookup(),
+            )
         };
         let Sampled {
             voxels,
             filled_count,
-            first_solid,
-            one_material,
+            opaque_count,
         } = sampled;
 
         self.chunk_data.is_empty = filled_count == 0;
         self.chunk_data.is_full = filled_count == voxels.len();
+        self.chunk_data.no_opaque = opaque_count == 0;
+        self.chunk_data.all_opaque = opaque_count == voxels.len();
 
-        match first_solid {
-            Some(voxel) if self.chunk_data.is_full && one_material => {
+        let uniform = self
+            .chunk_data
+            .is_full
+            .then(|| one_voxel_throughout(&voxels))
+            .flatten();
+        match uniform {
+            Some(voxel) => {
                 self.chunk_data.fill_type = FillType::Uniform(voxel);
                 self.chunk_data.voxels = None;
             }
-            Some(_) => {
+            None if filled_count > 0 => {
                 self.chunk_data.fill_type = FillType::Mixed;
                 self.chunk_data.voxels = Some(Arc::from(voxels));
             }
@@ -837,8 +987,39 @@ impl<C: VoxelWorldConfig + Send + Sync + 'static, I: Hash + Copy + Eq> ChunkTask
                 self.chunk_data.voxels = None;
             }
         }
+        self.hash_for(materials);
+    }
 
+    /// Readies the task to mesh `published`, the voxel data the chunk map
+    /// holds for the chunk, again under `materials`, with no generating and
+    /// no light solve.
+    ///
+    /// A remesh follows a change of how a material draws, which leaves every
+    /// material as opaque or translucent as it was. So the opacity flags of
+    /// the published data still hold, and only what decides the meshes is
+    /// worked out again.
+    pub fn remesh(&mut self, published: ChunkData<I>, materials: &MaterialTable<I>) {
+        self.chunk_data = published;
+        self.remeshes = true;
+        self.hash_for(materials);
+    }
+
+    /// Notes whether the chunk is meshed although it keeps no voxels, and
+    /// hashes its voxels for the mesh cache under `materials`.
+    fn hash_for(&mut self, materials: &MaterialTable<I>) {
+        self.materials_version = materials.version();
+        self.meshes_uniform = match self.chunk_data.fill_type {
+            FillType::Uniform(WorldVoxel::Solid(material)) => {
+                !self.chunk_data.all_opaque
+                    && !materials.get(material).hides_inner_faces()
+            }
+            _ => false,
+        };
         self.chunk_data.generate_hash();
+        self.mesh_hash = match self.meshes_uniform {
+            true => self.chunk_data.uniform_hash(),
+            false => self.chunk_data.voxels_hash,
+        };
     }
 
     /// Works out what the chunk needs from its finished voxels. Runs for every
@@ -867,50 +1048,138 @@ impl<C: VoxelWorldConfig + Send + Sync + 'static, I: Hash + Copy + Eq> ChunkTask
             let _span = bevy::log::info_span!("wait_mesh_cache_read").entered();
             mesh_map.read().unwrap()
         }
-        .contains_key(&self.voxels_hash())
+        .contains_key(&self.mesh_key())
     }
 
-    /// Generate a mesh for the chunk based on the currect voxel data
+    /// Meshes the chunk from its voxels with `chunk_meshing_fn`, unless it has
+    /// meshes already or nothing to mesh. Keeps the mesh of each face group
+    /// that has vertices, scaled to the extent of the chunk.
+    ///
+    /// A chunk of one translucent material throughout keeps no voxels, so
+    /// the task fills an array for the mesher and drops it afterwards.
     pub fn mesh(
         &mut self,
         mut chunk_meshing_fn: ChunkMeshingFn<I, C::ChunkUserBundle>,
         texture_index_mapper: TextureIndexMapperFn<I>,
+        materials: MeshingMaterials<I>,
     ) {
         #[cfg(feature = "trace")]
         let _span = bevy::log::info_span!("mesh_chunk").entered();
-        if self.mesh.is_none() {
-            if let Some(voxels) = self.chunk_data.voxels.as_ref() {
-                let data_shape = self.chunk_data.data_shape;
-                let mesh_shape = self.chunk_data.mesh_shape;
-                let (mut mesh, user_bundle) = chunk_meshing_fn(
-                    Arc::clone(voxels),
-                    data_shape,
-                    mesh_shape,
-                    texture_index_mapper,
-                );
-                scale_mesh_to_level(&mut mesh, self.key.lod_level);
-                self.mesh = Some(mesh);
-                self.user_bundle = user_bundle;
+        if self.meshes.is_some() {
+            return;
+        }
+        let voxels = match (&self.chunk_data.voxels, self.meshes_uniform) {
+            (Some(voxels), _) => Arc::clone(voxels),
+            (None, true) => {
+                let count = self.chunk_data.data_shape.element_product() as usize;
+                Arc::from(vec![self.chunk_data.fill_voxel(); count])
+            }
+            (None, false) => return,
+        };
+        let (meshes, user_bundle) = chunk_meshing_fn(MeshingInput {
+            voxels,
+            data_shape: self.chunk_data.data_shape,
+            mesh_shape: self.chunk_data.mesh_shape,
+            lod_level: self.key.lod_level,
+            texture_index_mapper,
+            materials,
+        });
+        let lod_level = self.key.lod_level;
+        self.meshes = Some(
+            meshes
+                .into_groups()
+                .into_iter()
+                .filter(|(_, mesh)| mesh.count_vertices() > 0)
+                .map(|(group, mut mesh)| {
+                    scale_mesh_to_level(&mut mesh, lod_level);
+                    (group, mesh)
+                })
+                .collect(),
+        );
+        self.user_bundle = user_bundle;
+    }
+
+    /// Orders the blended mesh the task made, and sorts it for `camera`, in
+    /// the frame of the mesh, when the mesh resorts. See the `blended_order`
+    /// module.
+    pub fn order_blended(&mut self, camera: Option<Vec3>) {
+        let Some(meshes) = &mut self.meshes else {
+            return;
+        };
+        let Some((_, mesh)) = meshes
+            .iter_mut()
+            .find(|(group, _)| *group == FaceGroup::BLENDED)
+        else {
+            return;
+        };
+        self.blended_triangles = blended_order::order_blended(mesh);
+        if let (Some(triangles), Some(camera)) = (&self.blended_triangles, camera) {
+            let first_sort = FirstSort::new(triangles, camera, self.key.voxel_extent());
+            mesh.insert_indices(Indices::U32(first_sort.indices.clone()));
+            self.first_sort = Some(first_sort);
+        }
+    }
+
+    /// Orders by plane each blended mesh the task made of one material alone,
+    /// as under `BlendedOrder::Fixed`. Such meshes never sort again, so the
+    /// mesh cache shares them.
+    pub fn order_by_plane(&mut self) {
+        for (group, mesh) in self.meshes.iter_mut().flatten() {
+            if group.is_one_blended_material() {
+                blended_order::order_by_plane(mesh);
             }
         }
     }
 
-    pub fn is_empty(&self) -> bool {
+    /// Sorts the cached blended mesh of the voxels of the chunk for
+    /// `camera`, in the frame of the mesh, when that mesh resorts.
+    pub fn sort_cached(&mut self, mesh_map: &RwLock<WeakMeshMap>, camera: Vec3) {
+        let cached = mesh_map.read().unwrap().get(&self.mesh_key());
+        if let Some(triangles) = cached
+            .as_ref()
+            .and_then(|meshes| meshes.blended_triangles())
+        {
+            self.first_sort =
+                Some(FirstSort::new(triangles, camera, self.key.voxel_extent()));
+        }
+    }
+
+    /// Whether the chunk has no faces to mesh, so the mesher is skipped.
+    ///
+    /// That holds when:
+    ///
+    /// - the chunk is empty;
+    /// - every voxel is opaque, padding included, so every face is hidden;
+    /// - the chunk keeps no voxels and isn't one translucent material
+    ///   throughout that shows the faces between its voxels. A chunk of water
+    ///   throughout, whose inner faces are hidden, has no faces.
+    ///
+    /// A full chunk with translucent voxels among opaque ones is meshed.
+    pub fn skips_mesh(&self) -> bool {
         self.chunk_data.is_empty
+            || self.chunk_data.all_opaque
+            || (self.chunk_data.voxels.is_none() && !self.meshes_uniform)
     }
 
-    pub fn is_full(&self) -> bool {
-        self.chunk_data.is_full
-    }
-
-    pub fn voxels_hash(&self) -> u64 {
-        self.chunk_data.voxels_hash
+    /// Returns the key of the meshes of the chunk in the mesh cache: the hash
+    /// of its voxels and the version of the material table it meshes under.
+    ///
+    /// The version is in the key because the same voxels mesh differently
+    /// once the declaration of how materials draw changes. Without it, a
+    /// chunk meshing again after a change would find the meshes of a chunk of
+    /// the same voxels made before it.
+    pub fn mesh_key(&self) -> u64 {
+        let mut hasher = FixedHasher.build_hasher();
+        self.mesh_hash.hash(&mut hasher);
+        self.materials_version.hash(&mut hasher);
+        hasher.finish()
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::material_table::MaterialTable;
 
     #[test]
     fn a_level_0_key_is_the_chunk_position_of_the_voxel() {
@@ -1019,6 +1288,123 @@ mod tests {
         // An uneven spacing still picks the last data voxel at or before the offset.
         assert_eq!(data_coordinate(5, 3.2, 12), Some(2));
         assert_eq!(data_coordinate(6, 3.2, 12), Some(3));
+    }
+
+    const STONE: u8 = 1;
+    const GLASS: u8 = 2;
+
+    /// A world that declares `translucent` and nothing else.
+    #[derive(Resource, Clone, Default)]
+    struct World {
+        translucent: Vec<(u8, crate::prelude::Translucency)>,
+    }
+
+    impl VoxelWorldConfig for World {
+        type MaterialIndex = u8;
+        type ChunkUserBundle = ();
+
+        fn translucent_materials(&self) -> Vec<(u8, crate::prelude::Translucency)> {
+            self.translucent.clone()
+        }
+    }
+
+    /// The level-0 chunk at the origin, generated from `voxel_at` in a world
+    /// that declares glass translucent when `glass_translucent` is set.
+    fn generated(
+        glass_translucent: bool,
+        voxel_at: impl FnMut(IVec3, Option<WorldVoxel<u8>>) -> WorldVoxel<u8> + Send + 'static,
+    ) -> ChunkData<u8> {
+        let world = World {
+            translucent: if glass_translucent {
+                vec![(GLASS, crate::prelude::Translucency::blended())]
+            } else {
+                Vec::new()
+            },
+        };
+        let materials = MaterialTable::of_config(&world, 0);
+        let key = ChunkKey::new(IVec3::ZERO, 0);
+        let shape = UVec3::splat(PADDED_CHUNK_SIZE);
+        let edits = crate::voxel_edits::VoxelEdits::<World, u8>::default();
+        let mut task = ChunkTask::<World, u8>::new(
+            Entity::PLACEHOLDER,
+            key,
+            shape,
+            shape,
+            edits.chunk_edits(key, padding_depth(shape, 0)),
+            FillHint::Unknown,
+        );
+        task.generate(voxel_at, None, &materials);
+        task.chunk_data
+    }
+
+    /// Whether the chunk is full, empty, every voxel opaque, and no voxel
+    /// opaque, in that order.
+    fn flags(data: &ChunkData<u8>) -> [bool; 4] {
+        [data.is_full, data.is_empty, data.all_opaque, data.no_opaque]
+    }
+
+    #[test]
+    fn a_stone_chunk_with_one_glass_voxel_is_full_but_not_opaque_throughout() {
+        let data = generated(true, |position, _| {
+            if position == IVec3::new(5, 5, 5) {
+                WorldVoxel::Solid(GLASS)
+            } else {
+                WorldVoxel::Solid(STONE)
+            }
+        });
+
+        assert_eq!(flags(&data), [true, false, false, false]);
+    }
+
+    #[test]
+    fn a_chunk_of_glass_and_air_has_no_opaque_voxel() {
+        let data = generated(true, |position, _| {
+            if position.y < 10 {
+                WorldVoxel::Solid(GLASS)
+            } else {
+                WorldVoxel::Air
+            }
+        });
+
+        assert_eq!(flags(&data), [false, false, false, true]);
+    }
+
+    #[test]
+    fn a_chunk_of_glass_throughout_is_full_with_no_opaque_voxel() {
+        let data = generated(true, |_, _| WorldVoxel::Solid(GLASS));
+
+        assert_eq!(flags(&data), [true, false, false, true]);
+    }
+
+    #[test]
+    fn where_no_material_is_translucent_opaque_is_solid() {
+        let stone_and_glass = |position: IVec3, _| {
+            if position == IVec3::new(5, 5, 5) {
+                WorldVoxel::Solid(GLASS)
+            } else {
+                WorldVoxel::Solid(STONE)
+            }
+        };
+        let glass_and_air = |position: IVec3, _| {
+            if position.y < 10 {
+                WorldVoxel::Solid(GLASS)
+            } else {
+                WorldVoxel::Air
+            }
+        };
+
+        assert_eq!(
+            flags(&generated(false, stone_and_glass)),
+            [true, false, true, false]
+        );
+        assert_eq!(
+            flags(&generated(false, glass_and_air)),
+            [false, false, false, false]
+        );
+        assert_eq!(
+            flags(&generated(false, |_, _| WorldVoxel::Air)),
+            [false, true, false, true]
+        );
     }
 
     #[test]

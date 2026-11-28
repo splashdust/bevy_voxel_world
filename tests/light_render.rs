@@ -67,6 +67,21 @@
 //!   lamp on one side of the boundary and a green lamp on the other. Along
 //!   the plate's top face, which lies off the world's grid, the colour turns
 //!   from red to green with no step anywhere, the chunk boundary included.
+//! - A pane of multiplied voxels in front of a grey clear colour draws its
+//!   tint unlit: the picture through it is the same under the sun and in the
+//!   dark, and is neither the grey nor black.
+//! - The floor of a room under a clear glass roof is grey. Once the glass
+//!   turns red, every chunk draws in the frame the shaders compile for
+//!   `SKY_COLOR` and in each frame after it, and the floor takes the colour
+//!   of the glass.
+//! - Under a white environment map and no ambient light, a polished floor
+//!   under a roof of glass reflects grey while the glass is clear. Once the
+//!   glass turns red, it reflects red. With `tinted_reflections` off it
+//!   reflects grey again, and red once the setting is back on. A second world
+//!   beside it, on the default material, draws in each of those steps.
+//! - On native, a tank of glass filled with water draws the same under
+//!   `BlendedOrder::OrderIndependent`, through the order-independent
+//!   transparency of Bevy, as under `BlendedOrder::Sorted`.
 //!
 //! The lamp room's checks run with sky light off because the room spans a
 //! chunk boundary with more open columns than a chunk's walk can settle, so
@@ -75,8 +90,10 @@
 //! It exits with a failure if a check fails. With a directory after `check`,
 //! it also saves each picture there. `check-sky-off`, `check-sky-on`,
 //! `check-sky-openness`, `check-fill-paths`, `check-fill-openness`,
-//! `check-color`, `check-first-flip` and, with `sub_grids`, `check-sub-grid`
-//! each run one part of the checks. The sub-grid check runs with
+//! `check-color`, `check-first-flip`, `check-multiplied`, `check-sky-color`,
+//! `check-reflections`, `check-oit` (on native) and, with `sub_grids`,
+//! `check-sub-grid` each run one part of the checks. The sub-grid check runs
+//! with
 //!
 //! ```text
 //! cargo test --release --features light_propagation,sub_grids --test light_render -- check-sub-grid
@@ -85,7 +102,8 @@
 //! In the browser, `check` can't start processes of its own, so each part
 //! runs from its own page load: `?check-sky-off`, `?check-sky-on`,
 //! `?check-sky-openness`, `?check-fill-paths`, `?check-fill-openness`,
-//! `?check-color`, `?check-first-flip` and `?check-sub-grid`. Each
+//! `?check-color`, `?check-first-flip`, `?check-multiplied`,
+//! `?check-sky-color`, `?check-reflections` and `?check-sub-grid`. Each
 //! logs `PASS` or `FAIL` per check and a last line saying whether all passed.
 //!
 //! With the argument `budget`, it measures what voxel edits cost: once the
@@ -750,6 +768,17 @@ fn add_lights(commands: &mut Commands) {
     });
 }
 
+// After `report!`, which a module declared earlier can't use.
+#[path = "light_render/multiplied.rs"]
+mod multiplied;
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "light_render/oit.rs"]
+mod oit;
+#[path = "light_render/reflections.rs"]
+mod reflections;
+#[path = "light_render/sky_color.rs"]
+mod sky_color;
+
 fn main() {
     match arguments().first().map(String::as_str) {
         None | Some("check") => check(),
@@ -764,13 +793,20 @@ fn main() {
         }
         Some("check-color") => check_color_part(),
         Some("check-first-flip") => check_first_flip_part(),
+        Some("check-multiplied") => multiplied::check_multiplied_part(),
+        Some("check-sky-color") => sky_color::check_sky_color_part(),
+        Some("check-reflections") => reflections::check_reflections_part(),
+        #[cfg(not(target_arch = "wasm32"))]
+        Some("check-oit") => oit::check_oit_part(),
         Some("check-sub-grid") => check_sub_grid_part(),
         Some("budget") => budget(),
         Some(other) => {
             eprintln!(
                 "unknown argument {other:?}: expected check, check-sky-off, check-sky-on, \
                  check-sky-openness, check-fill-paths, check-fill-openness, check-color, \
-                 check-first-flip, check-sub-grid or budget"
+                 check-first-flip, check-multiplied, check-sky-color, check-reflections, \
+                 check-oit, \
+                 check-sub-grid or budget"
             );
             std::process::exit(2);
         }
@@ -1394,6 +1430,24 @@ fn switch_lamps(voxel_world: &mut VoxelWorld<CaveWorld>, lit_room: bool) {
 #[derive(Resource, Clone, Default)]
 struct RendererReady(Arc<AtomicBool>);
 
+/// What a check reads to tell whether world `C` is drawn: whether the
+/// renderer is ready, and the chunks of the world.
+#[derive(bevy::ecs::system::SystemParam)]
+struct Drawn<'w, 's, C: VoxelWorldConfig> {
+    renderer_ready: Res<'w, RendererReady>,
+    chunks: Query<'w, 's, &'static Chunk<C>>,
+}
+
+impl<C: VoxelWorldConfig> Drawn<'_, '_, C> {
+    /// Returns whether the renderer is ready and the world has chunks, each of
+    /// them `ready`.
+    fn all(&self, ready: impl Fn(&Chunk<C>) -> bool) -> bool {
+        self.renderer_ready.0.load(Ordering::Relaxed)
+            && !self.chunks.is_empty()
+            && self.chunks.iter().all(ready)
+    }
+}
+
 /// Sets [`RendererReady`] once every pipeline but those Bevy specialized for
 /// a material's meshes has compiled.
 fn follow_renderer_ready(
@@ -1466,8 +1520,9 @@ struct CheckPlan {
 fn check() {
     error!(
         "in the browser, run ?check-sky-off, ?check-sky-on, ?check-sky-openness, \
-         ?check-fill-paths, ?check-fill-openness, ?check-color, ?check-first-flip and \
-         ?check-sub-grid, each in a page load"
+         ?check-fill-paths, ?check-fill-openness, ?check-color, ?check-first-flip, \
+         ?check-multiplied, ?check-sky-color, ?check-reflections and ?check-sub-grid, \
+         each in a page load"
     );
 }
 
@@ -1485,6 +1540,10 @@ fn check() {
         "fill-openness",
         "color",
         "first-flip",
+        "multiplied",
+        "sky-color",
+        "reflections",
+        "oit",
     ];
     if cfg!(feature = "sub_grids") {
         parts.push("sub-grid");
@@ -1803,18 +1862,14 @@ fn run_checks(
         With<VoxelWorldCamera<CaveWorld>>,
     >,
     mut suns: Query<&mut DirectionalLight>,
-    chunks: Query<&Chunk<CaveWorld>>,
+    drawn: Drawn<CaveWorld>,
     mut voxel_world: VoxelWorld<CaveWorld>,
-    renderer_ready: Res<RendererReady>,
     mut exit: MessageWriter<AppExit>,
 ) {
     plan.frame += 1;
     let frame = plan.frame;
-    let unready = !renderer_ready.0.load(Ordering::Relaxed)
-        || chunks.is_empty()
-        || chunks
-            .iter()
-            .any(|chunk| chunk_status(&voxel_world, chunk) != Some(ChunkStatus::Ready));
+    let unready =
+        !drawn.all(|chunk| chunk_status(&voxel_world, chunk) == Some(ChunkStatus::Ready));
     if unready {
         plan.last_unready_frame = frame;
     }

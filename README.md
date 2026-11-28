@@ -107,6 +107,52 @@ See the [textures example](https://github.com/splashdust/bevy_voxel_world/blob/m
 
 If you need to customize materials futher, you can use `.with_material(MyCustomVoxelMaterial)`, when adding the plugin, to register your own Bevy material. This allows you to use your own custom shader with `bevy_voxel_world`. See [this example](https://github.com/splashdust/bevy_voxel_world/blob/main/examples/custom_material.rs) for more details.
 
+## Translucency
+
+A world can declare some of its materials translucent, so the faces behind them show: leaves, grates, glass and water. Every other material stays opaque, and a world that declares none draws as before.
+
+```rust
+impl VoxelWorldConfig for MyWorld {
+    // ...
+    fn translucent_materials(&self) -> Vec<(u8, Translucency)> {
+        vec![
+            (LEAVES, Translucency::cutout()),
+            (GLASS, Translucency::blended()),
+            (STAINED_GLASS, Translucency::multiplied()),
+        ]
+    }
+}
+```
+
+There are two kinds of translucent material:
+
+- A **cutout** material, such as leaves, is fully opaque or fully clear at each point of its faces, by the alpha of its texture.
+- A **blended** material, such as glass or water, lets part of what's behind it show through. A blended material can also be drawn **multiplied**, as stained glass is: its faces darken and tint what's behind them, and add no light of their own.
+
+Each `Translucency` can also say whether the faces between two voxels of the same material show, whether inner faces show, and how the material takes part in ambient occlusion.
+
+```rust
+Translucency::blended().with_inner_faces(InnerFaces::Shown),
+```
+
+In a world using `light_propagation`, translucent materials can also have a `LightFilter`, which dims light passing through it and can give the light a colour.
+
+```rust
+Translucency::multiplied().with_light_filter(
+    LightFilter::dim(0.0).with_color(Color::srgb(1.0, 0.4, 0.4)),
+),
+```
+
+`VoxelWorldConfig::translucent_look` configures global settings: mips, alpha to coverage, blended order and shadows.
+
+Check out the [`translucency` example](https://github.com/splashdust/bevy_voxel_world/blob/main/examples/translucency.rs) to see how it is set up.
+
+<img alt src="https://raw.githubusercontent.com/splashdust/bevy_voxel_world/main/examples/translucency.png" />
+
+```bash
+$ cargo run -r --example translucency --features light_propagation
+```
+
 ## Ray casting
 
 To find a voxel location in the world from a pixel location on the screen, for example the mouse location, you can ray cast into the voxel world.
@@ -137,9 +183,11 @@ See this [full example of ray casting](https://github.com/splashdust/bevy_voxel_
 
 ## Custom meshing
 
-Custom meshing is supported though a delegate function that can be specified in the config. The function recives an array of voxel data for the chunk to be meshed, and a reference to the texture index mapper functon. This delegate is then called from a thread in the task pool and needs to return a Bevy Mesh that can be inserted on the chunk entity.
+Custom meshing is supported through a delegate function that can be specified in the config. The delegate makes a meshing function for each chunk, which runs on a thread in the task pool. The meshing function gets a `MeshingInput`, holding the voxels of the chunk, its shapes, its LOD level, the texture index mapper and the face rules of the world, and returns the meshes of the chunk as `ChunkMeshes`. A mesher whose faces are all opaque returns `mesh.into()`. A mesher that only adds to the built-in one calls `generate_chunk_mesh(&input)`.
 
-The meshing delegate function can also return a Bevy component or bundle that will be inserted along with the mesh. This is useful for generating additional data based on the meshing data, such as nav meshes. It can be beneficial to do all such processing at once, while the voxel data is already hot in the caches.
+The meshing function can also return a Bevy component or bundle that will be inserted along with the mesh. This is useful for generating additional data based on the meshing data, such as nav meshes. It can be beneficial to do all such processing at once, while the voxel data is already hot in the caches.
+
+The crate no longer builds in [block-mesh](https://crates.io/crates/block-mesh). A game that meshes with it wraps `WorldVoxel` in a type of its own and implements the block-mesh traits for that type, since Rust forbids implementing a trait of one crate for a type of another. The `custom_meshing` example shows the wrapper, `BlockVoxel`.
 
 See this [full example of custom meshing](https://github.com/splashdust/bevy_voxel_world/blob/main/examples/custom_meshing.rs) for more details.
 
@@ -167,8 +215,8 @@ Other `VoxelWorldConfig` methods that matter with LOD levels:
 
 - `chunk_data_shape` and `chunk_meshing_shape` can be used for sampling a level more or less densely than the default.
 - `voxel_lookup_delegate` is called with world positions, so it works unchanged at every level.
-- `chunk_meshing_delegate` builds its mesh as for a level-0 chunk, and the crate scales it to the chunk's size. A custom mesher should scale its own texture coordinates with `scale_texture_coordinates`.
-- `chunk_fill_hint` is an opt-in optimization that lets a world hint at the contents of a chunk. By hinting that a chunk is either 100% air or 100% solid material, the chunk streaming policy can decide to skip over it or stop at it, thereby avoiding unnecessary work.
+- `chunk_meshing_delegate` builds its mesh as for a level-0 chunk, and the crate scales it to the chunk's size. `generate_chunk_mesh` already scales its texture coordinates by the LOD level. A custom mesher that builds its own mesh should scale its texture coordinates with `scale_texture_coordinates`.
+- `chunk_fill_hint` is an opt-in optimization that lets a world hint at the contents of a chunk. By hinting that a chunk is all air or all one material, the chunk streaming policy can decide to skip over it, or to stop at it when the material is opaque, thereby avoiding unnecessary work.
 
 The consuming code is responsible for hiding seams between levels. `examples/noise_terrain_lod.rs` streams terrain 500 chunks out in six levels, uses fill hints, and hides cracks with skirts by returning `WorldVoxel::Unset` in the padding of its level-1 chunks.
 

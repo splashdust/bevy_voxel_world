@@ -45,7 +45,8 @@ function pngSize(file: string) {
 
 /**
  * Lists the crate's examples as Cargo finds them, which covers every file in `examples/`.
- * Each comes with the PNG next to its source file, if there is one.
+ * Each comes with its screenshot, if it has one: the PNG next to its source file, or, for an
+ * example in a directory of its own, the PNG of its name in `examples/`.
  */
 function listExamples(): { example: Example; screenshotFile?: string }[] {
   const metadata = execFileSync('cargo', ['metadata', '--no-deps', '--format-version', '1'], {
@@ -64,7 +65,10 @@ function listExamples(): { example: Example; screenshotFile?: string }[] {
         throw new Error(`${path} needs a //! doc comment at the top, for the site's examples page`);
       }
       const features = target['required-features'] ?? [];
-      const screenshotFile = target.src_path.replace(/\.rs$/, '.png');
+      const screenshotFile = [
+        target.src_path.replace(/\.rs$/, '.png'),
+        `${repository}examples/${target.name}.png`,
+      ].find((file) => existsSync(file));
       return {
         example: {
           name: target.name,
@@ -74,7 +78,7 @@ function listExamples(): { example: Example; screenshotFile?: string }[] {
             (features.length > 0 ? ` --features ${features.join(',')}` : ''),
           path,
         },
-        screenshotFile: existsSync(screenshotFile) ? screenshotFile : undefined,
+        screenshotFile,
       };
     })
     .sort((a, b) => a.example.name.localeCompare(b.example.name));

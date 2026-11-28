@@ -404,6 +404,21 @@ impl<C: VoxelWorldConfig> Handovers<C> {
         self.light.entry(id).or_default().extend(keys);
     }
 
+    /// Whether a handover holds the chunk `entity`. Its newest task result
+    /// then waits unpublished, or is still to come.
+    pub fn holds(&self, entity: Entity) -> bool {
+        self.held.contains_key(&entity)
+    }
+
+    /// The voxel data of the newest finished task of the chunk `entity`,
+    /// where a handover keeps that result unpublished.
+    pub fn kept_data(
+        &self,
+        entity: Entity,
+    ) -> Option<&crate::chunk::ChunkData<C::MaterialIndex>> {
+        self.held.get(&entity)?.kept.as_ref()?.chunk_data.as_ref()
+    }
+
     /// Keeps `finished` if a handover holds its chunk, and returns it to
     /// publish otherwise. Called after the chunk's state has moved on, so a
     /// superseded task's follow-up starts either way.

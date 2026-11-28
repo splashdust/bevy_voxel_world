@@ -22,7 +22,7 @@ use bevy::platform::collections::HashMap;
 use bevy::prelude::*;
 
 use super::faces::Face;
-use super::inputs::Occupancy;
+use super::inputs::{LightInputs, Occupancy};
 use super::solver::{ChunkLevels, ChunkLight};
 use super::view::ViewMaps;
 use crate::chunk::CHUNK_SIZE_U;
@@ -121,10 +121,7 @@ impl ChangeCensus {
             None => {
                 self.arrived.insert(key, self.frame);
                 self.counts.arrivals += 1;
-                if visible_voxels(&new.inputs.occupancy)
-                    .iter()
-                    .any(|c| *c != 0)
-                {
+                if visible_voxels(&new.inputs).iter().any(|c| *c != 0) {
                     self.counts.shown += 1;
                 }
             }
@@ -148,7 +145,7 @@ impl ChangeCensus {
             else {
                 continue;
             };
-            let solid = &neighbour.light.inputs.occupancy;
+            let solid = neighbour.light.inputs.solid();
             if shell_change_shows(old, new, face, solid) {
                 self.count_visible(beside, Change::Shell);
             }
@@ -192,28 +189,42 @@ impl ChangeCensus {
     }
 }
 
-/// The chunk's open voxels touching one of its solid voxels by a face, one
+/// Returns the voxels in front of the faces of the chunk with `inputs`, one
+/// `u32` column along z at `x + y × 32`. Those are the voxels holding no
+/// material that touch a solid voxel by a face, and the translucent voxels
+/// that touch an opaque one, whose light the face of the opaque voxel shows.
+fn visible_voxels(inputs: &LightInputs) -> Vec<u32> {
+    let mut visible = in_front_of(inputs.solid());
+    if inputs.filters.is_some() {
+        for (column, opaque) in visible.iter_mut().zip(in_front_of(inputs.opaque())) {
+            *column |= opaque;
+        }
+    }
+    visible
+}
+
+/// Returns the voxels outside `set` touching a voxel of it by a face, one
 /// `u32` column along z at `x + y × 32`.
-fn visible_voxels(occupancy: &Occupancy) -> Vec<u32> {
-    let Occupancy::Mixed(solid) = occupancy else {
+fn in_front_of(set: &Occupancy) -> Vec<u32> {
+    let Occupancy::Mixed(set) = set else {
         return vec![0; CHUNK * CHUNK];
     };
     let mut visible = vec![0; CHUNK * CHUNK];
     for y in 0..CHUNK {
         for x in 0..CHUNK {
-            let column = solid[x + y * CHUNK];
+            let column = set[x + y * CHUNK];
             let mut touching = column << 1 | column >> 1;
             if x > 0 {
-                touching |= solid[x - 1 + y * CHUNK];
+                touching |= set[x - 1 + y * CHUNK];
             }
             if x + 1 < CHUNK {
-                touching |= solid[x + 1 + y * CHUNK];
+                touching |= set[x + 1 + y * CHUNK];
             }
             if y > 0 {
-                touching |= solid[x + (y - 1) * CHUNK];
+                touching |= set[x + (y - 1) * CHUNK];
             }
             if y + 1 < CHUNK {
-                touching |= solid[x + (y + 1) * CHUNK];
+                touching |= set[x + (y + 1) * CHUNK];
             }
             visible[x + y * CHUNK] = touching & !column;
         }
@@ -232,7 +243,7 @@ fn own_change_shows(old: &ChunkLight, new: &ChunkLight) -> bool {
     if !levels && !colors {
         return false;
     }
-    let visible = visible_voxels(&new.inputs.occupancy);
+    let visible = visible_voxels(&new.inputs);
     visible.iter().enumerate().any(|(column, bits)| {
         let (x, y) = (column % CHUNK, column / CHUNK);
         let mut bits = *bits;
@@ -266,10 +277,11 @@ fn color_changed(
         && old.color.packed_at(x, y, z) != new.color.packed_at(x, y, z)
 }
 
-/// Whether light changed between `old` and `new` at an open voxel on `face`
-/// that lies in front of a solid voxel of the neighbour across that face.
+/// Whether light changed between `old` and `new` at a voxel on `face` that
+/// isn't opaque and lies in front of a solid voxel of the neighbour across
+/// that face.
 ///
-/// `solid` is the occupancy of that neighbour. A change counts if the sky
+/// `solid` holds the solid voxels of that neighbour. A change counts if the sky
 /// light level, the voxel light level or the light colour of the voxel light
 /// differs there. With `old` as `None`, the levels before count as 0, and
 /// light colours aren't compared.
@@ -288,7 +300,7 @@ fn shell_change_shows(
         (0..CHUNK).any(|u| {
             let (x, y, z) = face.voxel(u, v);
             let (ax, ay, az) = face.opposite().voxel(u, v);
-            if new.inputs.occupancy.is_solid(x, y, z) || !solid.is_solid(ax, ay, az) {
+            if new.inputs.opaque().holds(x, y, z) || !solid.holds(ax, ay, az) {
                 return false;
             }
             kinds.iter().any(|kind| {

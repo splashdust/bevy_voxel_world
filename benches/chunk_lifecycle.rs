@@ -135,6 +135,67 @@
 //! white and in three light colours, until its light settles. They only
 //! report. The cost of a coarse solve, `coarse_solve_us_per_chunk`, is read
 //! by hand, and a ratio line compares the coloured row with the white row.
+//!
+//! # Glass scenes
+//!
+//! Five rows stream the worlds of `glass_scenes` at a spawning distance of
+//! 25, in which leaves, glass or water let light through. Each runs beside
+//! its opaque twin, the same world with every material opaque, interleaved
+//! in the same bench run, as a coloured row runs beside white. The twin of
+//! each row is named after it with `_opaque` added.
+//!
+//! - `forest_lit` streams the forest, with cutout leaves that dim light,
+//!   until light settles, as `caves` streams.
+//! - `lake_lit` streams the lake, with fill hints and coloured water, until
+//!   light settles.
+//! - `cathedral_edits` streams the cathedral, then makes single voxel edits
+//!   beside its stained windows and under its glass roof.
+//! - `cathedral_fly` streams the cathedral, then circles the camera around
+//!   it, so that its blended faces sort again as the camera moves.
+//! - `forest_unlit` streams the forest unlit, as `stream_in` streams.
+//!
+//! A row holds its counts of work and its stream time as ratios to its twin,
+//! in its `TwinCaps`, so that machine load and the cost of the twin itself
+//! don't read as the cost of translucency. The counts are the solves per
+//! arrival, and the relights per edit of `cathedral_edits`. Each ratio is
+//! reported as `<metric>_to_opaque`.
+//!
+//! The four lit rows and their twins end each run with the fresh-solve
+//! check, and each counts in `gate_failures` every limit of a lit row it
+//! misses:
+//!
+//! - no chunk or light entry is stale;
+//! - `visible_per_shown` holds at the limit of `caves`;
+//! - light takes at most 1 ms of main thread in a frame, as the median over
+//!   the runs;
+//! - the last light change of an edit lands within 2 frames.
+//!
+//! # The vehicle with glass
+//!
+//! `vehicle_glass` flies the hull of `vehicle_lit` with glass in it:
+//! coloured glass fills the door of the gondola, and a band of clear windows
+//! runs round the envelope. The windows face every way round the curve, so
+//! their blended faces sort again while the hull tumbles. Its paced edits
+//! set coloured glass on the surface. It runs interleaved with `vehicle_lit`
+//! and `vehicle_lit_3_colors` in the same bench run, and `vehicle_lit` is
+//! its opaque row.
+//!
+//! It holds its counts of work and the time to build and light the hull as
+//! ratios to `vehicle_lit`, in `VEHICLE_GLASS_CAPS`, as a glass scene holds
+//! to its twin. The counts are the solves of the build, the relights per
+//! paced edit, and the relights of the edits every frame. It also holds
+//! every limit of a lit row listed above:
+//!
+//! - The main thread limit binds the frames of each phase in which the hull
+//!   only moves, and of each paced edit. The build lands the light of the
+//!   whole hull in one frame, which takes more than 1 ms in `vehicle_lit`
+//!   too, so a frame of the build passes within its ratio to `vehicle_lit`
+//!   instead, as coloured `caves` passes within its ratio to white.
+//! - The light of a new sub-grid chunk lands by relight, which the change
+//!   counts of `lit_stream` don't see, so `visible_per_shown` bounds the
+//!   changes from above by the relights of the build: see
+//!   `build_lit_vehicle`.
+//! - Each run ends with the fresh-solve check.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
@@ -175,6 +236,11 @@ mod vehicle_hull;
 #[path = "common/lift_pieces.rs"]
 mod lift_pieces;
 
+#[path = "common/glass_scenes.rs"]
+mod glass_scenes;
+
+use glass_scenes::{GlassKind, GlassScene, Hint};
+
 /// Pool sizes are pinned so the machine's core count can't skew comparisons, and
 /// kept, with the main thread, below the M1 Max's 8 performance cores so
 /// background work has room to run beside the benchmark rather than on top of it.
@@ -191,6 +257,9 @@ const NEAR_DISTANCE: i32 = 4;
 /// How many frames in a row without any lifecycle change end `stream_in`.
 const SETTLE_FRAMES: u32 = 30;
 const MAX_FRAMES: u32 = 5000;
+/// How long a stream into a world that spawns only the chunks in view may
+/// take: see `Tracker::in_view`.
+const IN_VIEW_CAP: std::time::Duration = std::time::Duration::from_secs(120);
 
 /// For scenarios whose run-to-run spread sits close to the gates.
 const MANY_RUNS: usize = 9;
@@ -401,17 +470,22 @@ impl<const LIT: bool, const COLORS: usize> VoxelWorldConfig for LampWorld<LIT, C
 /// With `LAMPS`, the materials of `lamp_emission(COLORS)` glow at level 15,
 /// which is `LAMP` alone when `COLORS` is 1. The terrain holds none of them,
 /// so only the voxels a scenario sets with them are lamps.
+///
+/// With `GLASS`, the glass materials of the vehicle hull are translucent, as
+/// `vehicle_hull::glass_materials` declares them, so that `vehicle_glass` can
+/// fly the hull with glass in it. The terrain holds none of them either.
 #[cfg(feature = "light_propagation")]
 #[derive(Resource, Clone, Default)]
 struct LitBenchWorld<
     const TERRAIN: u8,
     const LAMPS: bool = false,
     const COLORS: usize = 1,
+    const GLASS: bool = false,
 >;
 
 #[cfg(feature = "light_propagation")]
-impl<const TERRAIN: u8, const LAMPS: bool, const COLORS: usize> VoxelWorldConfig
-    for LitBenchWorld<TERRAIN, LAMPS, COLORS>
+impl<const TERRAIN: u8, const LAMPS: bool, const COLORS: usize, const GLASS: bool>
+    VoxelWorldConfig for LitBenchWorld<TERRAIN, LAMPS, COLORS, GLASS>
 {
     type MaterialIndex = u8;
     type ChunkUserBundle = ();
@@ -442,6 +516,14 @@ impl<const TERRAIN: u8, const LAMPS: bool, const COLORS: usize> VoxelWorldConfig
         } else {
             Vec::new()
         }
+    }
+
+    fn translucent_materials(&self) -> Vec<(Self::MaterialIndex, Translucency)> {
+        #[cfg(feature = "sub_grids")]
+        if GLASS {
+            return vehicle_hull::glass_materials();
+        }
+        Vec::new()
     }
 }
 
@@ -594,10 +676,31 @@ impl<const SCENE: usize, const MODEL: u8, const CEILING: bool> VoxelWorldConfig
 
 /// The world of `stream_in`, lit, with light settings that `settings_lit`
 /// changes while it runs.
+///
+/// It declares `SETTINGS_GLASS` translucent with the light filter `glass`, so
+/// that `settings_lit` can change a light filter. The terrain holds no voxel
+/// of that material. A change of light filter relights every chunk that
+/// holds a solid voxel all the same, so the step costs what it would in a
+/// world with glass in every chunk.
 #[cfg(feature = "light_propagation")]
-#[derive(Resource, Clone, Default)]
+#[derive(Resource, Clone)]
 struct SettingsWorld {
     light: LightPropagation,
+    glass: LightFilter,
+}
+
+/// The translucent material of `SettingsWorld`, which its terrain never holds.
+#[cfg(feature = "light_propagation")]
+const SETTINGS_GLASS: u8 = 2;
+
+#[cfg(feature = "light_propagation")]
+impl Default for SettingsWorld {
+    fn default() -> Self {
+        Self {
+            light: LightPropagation::default(),
+            glass: LightFilter::dim(1.0),
+        }
+    }
 }
 
 #[cfg(feature = "light_propagation")]
@@ -623,6 +726,13 @@ impl VoxelWorldConfig for SettingsWorld {
 
     fn light_propagation(&self) -> Option<LightPropagation> {
         Some(self.light.clone())
+    }
+
+    fn translucent_materials(&self) -> Vec<(Self::MaterialIndex, Translucency)> {
+        vec![(
+            SETTINGS_GLASS,
+            Translucency::cutout().with_light_filter(self.glass),
+        )]
     }
 }
 
@@ -1059,6 +1169,117 @@ impl<const LIT: bool> VoxelWorldConfig for TerrainLodWorld<LIT> {
     }
 }
 
+/// The spawning distance of the worlds of `glass_scenes`, at which games
+/// typically stream.
+const GLASS_SPAWNING_DISTANCE: u32 = 25;
+
+const FOREST: u8 = 0;
+const LAKE: u8 = 1;
+const CATHEDRAL: u8 = 2;
+
+/// The scene of `glass_scenes` numbered `SCENE`, one of [`FOREST`], [`LAKE`]
+/// and [`CATHEDRAL`], lit with the default light settings when `LIT`.
+///
+/// With `TRANSLUCENT`, the materials of `GlassScene::glass` are translucent,
+/// each with its light filter. Without it, every material is opaque, so the
+/// world is the opaque twin of the translucent one.
+///
+/// The world spawns the chunks in view within `GLASS_SPAWNING_DISTANCE`, as a
+/// game would. Streaming every chunk within that distance would take most of
+/// the run to generate air and stone far from any camera.
+#[derive(Resource, Clone, Default)]
+struct GlassWorld<const SCENE: u8, const LIT: bool, const TRANSLUCENT: bool>;
+
+impl<const SCENE: u8, const LIT: bool, const TRANSLUCENT: bool>
+    GlassWorld<SCENE, LIT, TRANSLUCENT>
+{
+    const SCENE: GlassScene = match SCENE {
+        FOREST => GlassScene::Forest,
+        LAKE => GlassScene::Lake,
+        CATHEDRAL => GlassScene::Cathedral,
+        _ => panic!("no glass scene has this number"),
+    };
+
+    /// Returns where the camera of the scene starts.
+    fn camera() -> CameraStart {
+        let (at, target) = Self::SCENE.camera();
+        CameraStart { at, target }
+    }
+}
+
+impl<const SCENE: u8, const LIT: bool, const TRANSLUCENT: bool> VoxelWorldConfig
+    for GlassWorld<SCENE, LIT, TRANSLUCENT>
+{
+    type MaterialIndex = u8;
+    type ChunkUserBundle = ();
+
+    fn spawning_distance(&self) -> u32 {
+        GLASS_SPAWNING_DISTANCE
+    }
+
+    fn translucent_materials(&self) -> Vec<(Self::MaterialIndex, Translucency)> {
+        if !TRANSLUCENT {
+            return Vec::new();
+        }
+        Self::SCENE
+            .glass()
+            .iter()
+            .map(|glass| {
+                let translucency = match glass.kind {
+                    GlassKind::Cutout => Translucency::cutout(),
+                    GlassKind::Blended => Translucency::blended(),
+                };
+                let filter = LightFilter::dim(glass.dim);
+                let filter = match glass.color {
+                    Some([red, green, blue]) => {
+                        filter.with_color(Color::srgb(red, green, blue))
+                    }
+                    None => filter,
+                };
+                (glass.material, translucency.with_light_filter(filter))
+            })
+            .collect()
+    }
+
+    fn voxel_lookup_delegate(&self) -> VoxelLookupDelegate<Self::MaterialIndex> {
+        Box::new(|chunk, _, _| {
+            let mut sample = Self::SCENE.sampler(chunk);
+            Box::new(move |pos: IVec3, _| {
+                sample(pos).map_or(WorldVoxel::Air, WorldVoxel::Solid)
+            })
+        })
+    }
+
+    fn chunk_fill_hint(&self, key: ChunkKey) -> FillHint<Self::MaterialIndex> {
+        if key.lod_level != 0 {
+            return FillHint::Unknown;
+        }
+        match Self::SCENE.hint(key.position) {
+            Hint::Unknown => FillHint::Unknown,
+            Hint::Air => FillHint::Uniform(WorldVoxel::Air),
+            Hint::Solid(material) => FillHint::Uniform(WorldVoxel::Solid(material)),
+        }
+    }
+
+    #[cfg(feature = "light_propagation")]
+    fn light_propagation(&self) -> Option<LightPropagation> {
+        LIT.then(LightPropagation::default)
+    }
+
+    #[cfg(feature = "light_propagation")]
+    fn emissive_materials(&self) -> Vec<(Self::MaterialIndex, Emission)> {
+        glass_scenes::LAMPS
+            .iter()
+            .map(|&(material, level, [red, green, blue])| {
+                (
+                    material,
+                    Emission::level(level).with_color(Color::srgb(red, green, blue)),
+                )
+            })
+            .collect()
+    }
+}
+
 // --- Lifecycle observation -------------------------------------------------
 
 /// The message that marks a chunk's voxel data as published.
@@ -1072,6 +1293,15 @@ struct Tracker {
     ready: HashMap<IVec3, Entity>,
     /// Frame of the latest lifecycle change of any kind.
     last_change: u32,
+    /// Whether the world spawns only the chunks in view.
+    ///
+    /// The spawning rays of such a world find the next chunks only once the
+    /// chunks in front of them have published. Generating those takes longer
+    /// than `SETTLE_FRAMES` frames that have nothing else to do, so a stream
+    /// is quiet only once every spawned chunk has published. Frames that
+    /// wait for chunks are fast, so `stream_in` caps the stream at
+    /// `IN_VIEW_CAP` of wall-clock time rather than at `MAX_FRAMES`.
+    in_view: bool,
 }
 
 fn track<C: VoxelWorldConfig>(
@@ -1346,15 +1576,19 @@ struct StreamIn {
     frame_times: Vec<f64>,
 }
 
-/// Runs frames until the lifecycle has been quiet for `SETTLE_FRAMES`.
+/// Runs frames until the lifecycle has been quiet for `SETTLE_FRAMES`, for
+/// at most `MAX_FRAMES`, or for at most `IN_VIEW_CAP` of wall-clock time in a
+/// world that spawns only the chunks in view.
 fn stream_in<C: VoxelWorldConfig>(app: &mut App) -> StreamIn {
     let start = Instant::now();
     let near = near_offsets();
+    let in_view = app.world().resource::<Tracker>().in_view;
     let mut near_time_ms = None;
     let mut frame_times = Vec::new();
     let mut last_count = chunk_count::<C>(app);
     let mut last_change = (0, 0.0);
-    for frame in 1..=MAX_FRAMES {
+    let max_frames = if in_view { u32::MAX } else { MAX_FRAMES };
+    for frame in 1..=max_frames {
         let frame_start = Instant::now();
         app.update();
         frame_times.push(frame_start.elapsed().as_secs_f64() * 1000.0);
@@ -1363,11 +1597,15 @@ fn stream_in<C: VoxelWorldConfig>(app: &mut App) -> StreamIn {
         }
         let count = chunk_count::<C>(app);
         let tracker = app.world().resource::<Tracker>();
-        if count != last_count || tracker.last_change == tracker.frame {
+        let waiting = tracker.in_view && count != tracker.ready.len();
+        if count != last_count || tracker.last_change == tracker.frame || waiting {
             last_change = (frame, start.elapsed().as_secs_f64() * 1000.0);
         }
         last_count = count;
         if count > 0 && frame - last_change.0 >= SETTLE_FRAMES {
+            break;
+        }
+        if in_view && start.elapsed() >= IN_VIEW_CAP {
             break;
         }
     }
@@ -1425,8 +1663,13 @@ fn frame_metrics(prefix: &str, times: &[f64], metrics: &mut Metrics) {
 fn scenario_stream_in<C: VoxelWorldConfig<MaterialIndex = u8> + Default>(
     prefix: &str,
 ) -> Metrics {
-    let mut app = build_app(C::default());
-    let result = stream_in::<C>(&mut app);
+    stream_in_metrics::<C>(&mut build_app(C::default()), prefix)
+}
+
+/// Streams `app` in as `stream_in` does, and returns what an unlit stream
+/// reports, under `prefix`.
+fn stream_in_metrics<C: VoxelWorldConfig>(app: &mut App, prefix: &str) -> Metrics {
+    let result = stream_in::<C>(app);
     let ready = app.world().resource::<Tracker>().ready.len();
     let publishes = app.world().resource::<Tracker>().publishes;
     let mut metrics = Metrics::new();
@@ -1441,7 +1684,7 @@ fn scenario_stream_in<C: VoxelWorldConfig<MaterialIndex = u8> + Default>(
     );
     metrics.insert(
         format!("{prefix}.coverage"),
-        coverage::<C>(&mut app, &wanted_offsets()),
+        coverage::<C>(app, &wanted_offsets()),
     );
     frame_metrics(prefix, &result.frame_times, &mut metrics);
     metrics
@@ -1519,7 +1762,8 @@ fn stream_in_settled<C: VoxelWorldConfig>(
         }
         let count = chunk_count::<C>(app);
         let tracker = app.world().resource::<Tracker>();
-        if count != last_count || tracker.last_change == tracker.frame {
+        let waiting = tracker.in_view && count != tracker.ready.len();
+        if count != last_count || tracker.last_change == tracker.frame || waiting {
             last_change = (frame, elapsed_ms);
         }
         last_count = count;
@@ -2018,8 +2262,36 @@ fn recolor_step<const COLORS: usize>(
 }
 
 /// Streams into the caves of the reference scene at the default light
-/// settings, sky reach 30 with round `LightShape`, until light has settled.
-/// Reports how often light changes after chunks first show it, and why:
+/// settings, sky reach 30 with round `LightShape`, until light has settled,
+/// and reports what `lit_stream` reports. It ends with the fresh-solve check,
+/// reported as `stale_chunks`: the chunks and light entries whose light
+/// differs from a fresh solve of the settled world.
+///
+/// The thresholds are in `gates`. `threshold_gates` checks them, and that
+/// light settled within `CAVE_CAP`. Returns the metrics and the settled app.
+#[cfg(feature = "light_propagation")]
+fn scenario_caves<const COLORS: usize>(
+    prefix: &str,
+    gates: &[(&str, f64)],
+) -> (Metrics, App) {
+    use bevy_voxel_world::light_bench::fresh_solve_check;
+
+    cave_table();
+    let mut app = build_app(CaveWorld::<COLORS>::default());
+    app.insert_resource(CAVE_CAMERA);
+    let (mut metrics, capped) =
+        lit_stream::<CaveWorld<COLORS>>(&mut app, prefix, CAVE_CAP);
+    let fresh = fresh_solve_check::<CaveWorld<COLORS>>(app.world());
+    report_stale(prefix, &fresh);
+    metrics.insert(format!("{prefix}.stale_chunks"), fresh.stale.len() as f64);
+    threshold_gates(&mut metrics, prefix, gates, capped);
+    (metrics, app)
+}
+
+/// Streams a lit world into `app` until light has settled, for at most
+/// `cap`, then runs `IDLE_LIGHT_FRAMES` more frames. Returns its metrics
+/// under `prefix`, and whether the cap ended the stream. It reports how often
+/// light changes after chunks first show it, and why:
 ///
 /// - `solves_per_arrival`: the solves in chunk tasks and relights, per chunk
 ///   whose light landed.
@@ -2039,42 +2311,27 @@ fn recolor_step<const COLORS: usize>(
 /// included, and the slots and memory light took at their peak. It counts the
 /// relight landings by whether they changed the level of a voxel, only its
 /// light colour, or nothing.
-///
-/// It ends with the fresh-solve check, reported as `stale_chunks`: the chunks
-/// and light entries whose light differs from a fresh solve of the settled
-/// world.
-///
-/// The thresholds are in `gates`. The scenario checks them, and that light
-/// settled within `CAVE_CAP`, and counts each one missed in the
-/// `gate_failures` under `prefix`. Returns the metrics and the settled app.
 #[cfg(feature = "light_propagation")]
-fn scenario_caves<const COLORS: usize>(
+fn lit_stream<C: VoxelWorldConfig>(
+    app: &mut App,
     prefix: &str,
-    gates: &[(&str, f64)],
-) -> (Metrics, App) {
-    use bevy_voxel_world::light_bench::{
-        change_counts, count_changes, fresh_solve_check, light_stats,
-    };
+    cap: std::time::Duration,
+) -> (Metrics, bool) {
+    use bevy_voxel_world::light_bench::{change_counts, count_changes, light_stats};
 
-    cave_table();
-    let mut app = build_app(CaveWorld::<COLORS>::default());
-    app.insert_resource(CAVE_CAMERA);
-    count_changes::<CaveWorld<COLORS>>(app.world_mut());
-    let result = stream_in_settled::<CaveWorld<COLORS>>(&mut app, CAVE_CAP, |_| {});
-    let stats = light_stats::<CaveWorld<COLORS>>(app.world()).expect("a lit world");
-    let counts = change_counts::<CaveWorld<COLORS>>(app.world()).expect("counted");
+    count_changes::<C>(app.world_mut());
+    let result = stream_in_settled::<C>(app, cap, |_| {});
+    let stats = light_stats::<C>(app.world()).expect("a lit world");
+    let counts = change_counts::<C>(app.world()).expect("counted");
     for _ in 0..IDLE_LIGHT_FRAMES {
         app.update();
     }
-    let idle = light_stats::<CaveWorld<COLORS>>(app.world()).expect("a lit world");
-    let fresh = fresh_solve_check::<CaveWorld<COLORS>>(app.world());
-    report_stale(prefix, &fresh);
+    let idle = light_stats::<C>(app.world()).expect("a lit world");
 
     let mut metrics = Metrics::new();
     let mut put = |name: &str, value: f64| {
         metrics.insert(format!("{prefix}.{name}"), value);
     };
-    put("stale_chunks", fresh.stale.len() as f64);
     put(
         "landed_changing_levels",
         stats.landed_changing_levels as f64,
@@ -2179,23 +2436,34 @@ fn scenario_caves<const COLORS: usize>(
     );
     put("record_kib", stats.record_bytes as f64 / 1024.0);
     frame_metrics(prefix, &result.stream.frame_times, &mut metrics);
+    (metrics, result.capped)
+}
 
+/// Counts in the `gate_failures` under `prefix` each threshold of `gates`
+/// that a metric under `prefix` is over, and a stream the cap ended, as
+/// `capped`. Prints what it counted.
+#[cfg(feature = "light_propagation")]
+fn threshold_gates(
+    metrics: &mut Metrics,
+    prefix: &str,
+    gates: &[(&str, f64)],
+    capped: bool,
+) {
     let failures: Vec<String> = gates
         .iter()
         .filter(|(name, most)| metrics[&format!("{prefix}.{name}")] > *most)
         .map(|(name, most)| format!("{name} > {most}"))
         .collect();
-    if !failures.is_empty() || result.capped {
+    if !failures.is_empty() || capped {
         eprintln!(
             "{prefix}: missed its thresholds: {failures:?}{}",
-            if result.capped { " (capped)" } else { "" }
+            if capped { " (capped)" } else { "" }
         );
     }
     metrics.insert(
         format!("{prefix}.gate_failures"),
-        (failures.len() + result.capped as usize) as f64,
+        (failures.len() + capped as usize) as f64,
     );
-    (metrics, app)
 }
 
 /// How many frames `lod_scale` times at rest.
@@ -2489,7 +2757,6 @@ fn report_stale(prefix: &str, fresh: &bevy_voxel_world::light_bench::FreshSolve)
 
 /// Returns how many runs a scenario that repeats itself makes: `runs`, or 1
 /// when profiling.
-#[cfg(feature = "light_propagation")]
 fn repeats(runs: usize) -> usize {
     if PROFILING.load(Ordering::Relaxed) {
         1
@@ -2763,12 +3030,19 @@ fn edits_lamps_run<const COLORS: usize>(prefix: &str) -> LampEditsRun {
     }
 }
 
-/// Changes of light settings on the lit sine terrain once its light is at
-/// rest, each made through the config resource, as a game's system would:
-/// sky reach, voxel reach, a sky ceiling in place of the clearance, sky light
-/// off, and back on. Reports for each how long light took to settle, in
-/// frames run as fast as they go, how many relights it started, and the most
-/// main thread light took in one frame.
+/// Makes changes of light settings on the lit sine terrain once its light is
+/// at rest. Each change goes through the config resource, as a system of a
+/// game would make it. The changes, in order:
+///
+/// - `sky_reach` shortens the sky reach.
+/// - `voxel_reach` shortens the voxel reach.
+/// - `sky_ceiling` puts a sky ceiling in place of the clearance.
+/// - `sky_off` turns sky light off, and `sky_on` turns it back on.
+/// - `light_filter` makes the light filter of `SETTINGS_GLASS` dim more.
+///
+/// Reports for each how long light took to settle, in frames run as fast as
+/// they go, how many relights it started, and the most main thread light
+/// took in one frame.
 #[cfg(feature = "light_propagation")]
 fn scenario_settings_lit() -> Metrics {
     use bevy_voxel_world::light_bench::light_stats;
@@ -2778,19 +3052,22 @@ fn scenario_settings_lit() -> Metrics {
     stream_in::<SettingsWorld>(&mut app);
     settle_light::<SettingsWorld>(&mut app);
 
-    type Change = (&'static str, fn(&mut LightPropagation));
-    let changes: [Change; 5] = [
-        ("sky_reach", |light| light.sky_reach = 16),
-        ("voxel_reach", |light| light.voxel_reach = 8),
-        ("sky_ceiling", |light| light.sky = Sky::Ceiling { y: 64 }),
-        ("sky_off", |light| light.sky = Sky::Off),
-        ("sky_on", |light| light.sky = Sky::default()),
+    type Change = (&'static str, fn(&mut SettingsWorld));
+    let changes: [Change; 6] = [
+        ("sky_reach", |world| world.light.sky_reach = 16),
+        ("voxel_reach", |world| world.light.voxel_reach = 8),
+        ("sky_ceiling", |world| {
+            world.light.sky = Sky::Ceiling { y: 64 }
+        }),
+        ("sky_off", |world| world.light.sky = Sky::Off),
+        ("sky_on", |world| world.light.sky = Sky::default()),
+        ("light_filter", |world| world.glass = LightFilter::dim(2.0)),
     ];
     let mut metrics = Metrics::new();
     for (name, change) in changes {
         let stats = |app: &App| light_stats::<SettingsWorld>(app.world()).unwrap();
         let before = stats(&app);
-        change(&mut app.world_mut().resource_mut::<SettingsWorld>().light);
+        change(&mut app.world_mut().resource_mut::<SettingsWorld>());
         let start = Instant::now();
         let mut frames = 0;
         let mut worst_ms: f64 = 0.0;
@@ -3435,7 +3712,7 @@ fn fragment_hull_cut(app: &mut App, prefix: &str, metrics: &mut Metrics) -> usiz
     let (hull, built) = spawn_hull::<FragmentWorld>(
         app,
         Transform::from_translation(FRAGMENT_HULL_AT),
-        None,
+        |position| vehicle_hull::hull_voxel(position, None),
     );
     let ready = settle_hull::<FragmentWorld>(app, hull);
     if ready != built.chunks.len() {
@@ -3671,22 +3948,22 @@ fn record_hull_publishes<C: VoxelWorldConfig>(
     publishes.chunks.extend(published);
 }
 
-/// Spawns a sub-grid at `transform` and builds the vehicle hull in it, with
-/// lamp voxels of the materials that `lamp` returns, when it is given.
-/// Returns the entity of the sub-grid and what the hull holds. The hull
-/// commits in the next frame.
+/// Spawns a sub-grid at `transform` and builds in it the vehicle hull whose
+/// voxels `voxel` returns, as `vehicle_hull::build` builds it. Returns the
+/// entity of the sub-grid and what the hull holds. The hull commits in the
+/// next frame.
 #[cfg(feature = "sub_grids")]
 fn spawn_hull<C: VoxelWorldConfig<MaterialIndex = u8>>(
     app: &mut App,
     transform: Transform,
-    lamp: Option<fn(IVec3) -> u8>,
+    voxel: impl Fn(IVec3) -> Option<u8> + Copy + Send + Sync + 'static,
 ) -> (Entity, vehicle_hull::Hull) {
     use bevy::ecs::system::RunSystemOnce;
     app.world_mut()
         .run_system_once(move |mut voxel_world: VoxelWorld<C>| {
             let hull = voxel_world.spawn_sub_grid(transform);
             let mut grid = voxel_world.grid_mut(Grid::SubGrid(hull)).unwrap();
-            (hull, vehicle_hull::build(&mut grid, lamp))
+            (hull, vehicle_hull::build(&mut grid, voxel))
         })
         .unwrap()
 }
@@ -3751,8 +4028,7 @@ fn add_vehicle<C: VoxelWorldConfig>(app: &mut App) {
         .add_systems(Last, record_hull_publishes::<C>);
 }
 
-/// Builds the vehicle hull in a new sub-grid at the start of its flight, with
-/// lamp voxels of the materials that `lamp` returns, when it is given. Runs
+/// Builds the vehicle hull in a new sub-grid at the start of its flight. Runs
 /// frames until the chunks of the hull are Ready, reports its solid voxels
 /// and Ready chunks under `prefix`, and returns the entity of the sub-grid.
 ///
@@ -3762,10 +4038,11 @@ fn add_vehicle<C: VoxelWorldConfig>(app: &mut App) {
 fn build_vehicle<C: VoxelWorldConfig<MaterialIndex = u8>>(
     app: &mut App,
     prefix: &str,
-    lamp: Option<fn(IVec3) -> u8>,
     metrics: &mut Metrics,
 ) -> Entity {
-    let (hull, built) = spawn_hull::<C>(app, vehicle_pose(false, 0), lamp);
+    let (hull, built) = spawn_hull::<C>(app, vehicle_pose(false, 0), |position| {
+        vehicle_hull::hull_voxel(position, None)
+    });
     let ready = settle_hull::<C>(app, hull);
     if ready != built.chunks.len() {
         eprintln!(
@@ -3948,7 +4225,7 @@ fn scenario_vehicle() -> Metrics {
     stream_in::<SineWorld>(&mut app);
 
     let mut metrics = Metrics::new();
-    let hull = build_vehicle::<SineWorld>(&mut app, prefix, None, &mut metrics);
+    let hull = build_vehicle::<SineWorld>(&mut app, prefix, &mut metrics);
 
     set_motion(&mut app, Some(hull), false);
     let times = timed_frames(&mut app, VEHICLE_PHASE_FRAMES as usize, |_| {});
@@ -4324,16 +4601,19 @@ impl<C: VoxelWorldConfig> BurstWatch for LightWatch<C> {
 ///
 /// The sites are on the top of the envelope and the floor of the cabin, in
 /// the middle of a chunk and against chunk faces. Each dig leaves the wall
-/// under it closed, so the hull stays enclosed. `lamp` is the function that
-/// gave the lamps of the hull their materials in `vehicle_hull::build`, so
-/// the edits read the hull as it was built.
+/// under it closed, so the hull stays enclosed. `voxel` returns the voxels
+/// of the hull as `vehicle_hull::build` built it, so the edits read the hull
+/// as it is. The block set on the surface is of the material `placed`, or of
+/// the surface material when `placed` is `None`.
 #[cfg(all(feature = "light_propagation", feature = "sub_grids"))]
-fn paced_hull_edits(lamp: fn(IVec3) -> u8) -> Vec<(IVec3, WorldVoxel<u8>)> {
-    let lamp = Some(lamp);
+fn paced_hull_edits(
+    voxel: impl Fn(IVec3) -> Option<u8>,
+    placed: Option<u8>,
+) -> Vec<(IVec3, WorldVoxel<u8>)> {
     let first_solid_down = |from: IVec3| {
         (0..=from.y)
             .map(|down| from - IVec3::Y * down)
-            .find(|position| vehicle_hull::hull_voxel(*position, lamp).is_some())
+            .find(|position| voxel(*position).is_some())
             .unwrap()
     };
     let top = vehicle_hull::MAX.y - 1;
@@ -4349,9 +4629,9 @@ fn paced_hull_edits(lamp: fn(IVec3) -> u8) -> Vec<(IVec3, WorldVoxel<u8>)> {
     ];
     let mut edits = Vec::new();
     for surface in surfaces {
-        let material = vehicle_hull::hull_voxel(surface, lamp).unwrap();
+        let material = voxel(surface).unwrap();
         let above = surface + IVec3::Y;
-        edits.push((above, WorldVoxel::Solid(material)));
+        edits.push((above, WorldVoxel::Solid(placed.unwrap_or(material))));
         edits.push((above, WorldVoxel::Air));
         edits.push((surface, WorldVoxel::Air));
         edits.push((surface, WorldVoxel::Solid(material)));
@@ -4367,38 +4647,210 @@ struct VehicleLitRun {
     edits: Vec<EditRun>,
 }
 
-/// Runs `vehicle_lit` with white lamps, and `vehicle_lit_3_colors`, where
-/// each lamp of the hull takes one of three light colours by a hash of its
-/// position. The world itself holds no lamps. The two rows run interleaved
-/// `runs` times so background load weighs on each alike, and the runs of each
-/// row are summed up as `run_repeatedly` sums the runs of a scenario.
-/// `vehicle_lit_run` makes each run and checks its gates.
+/// Mesh assets modified since the scenario last read the count. While no
+/// edit lands, the only meshes modified are blended meshes sorted again for
+/// the camera: the first sort of a mesh copies it into a new asset instead.
+#[cfg(all(feature = "light_propagation", feature = "sub_grids"))]
+#[derive(Resource, Default)]
+struct MeshRewrites(u64);
+
+#[cfg(all(feature = "light_propagation", feature = "sub_grids"))]
+fn count_mesh_rewrites(
+    mut rewrites: ResMut<MeshRewrites>,
+    mut events: MessageReader<AssetEvent<Mesh>>,
+) {
+    rewrites.0 += events
+        .read()
+        .filter(|event| matches!(event, AssetEvent::Modified { .. }))
+        .count() as u64;
+}
+
+/// Builds the hull whose voxels `voxel` returns in a new sub-grid at the
+/// start of its flight, in the lit world `C`, and runs frames until its
+/// chunks are Ready and light is settled. Returns the entity of the
+/// sub-grid.
+///
+/// It reports under `prefix`:
+///
+/// - `solid_voxels` and `ready_chunks`, as `build_vehicle` reports them.
+/// - `hull_relit_ms`: the time from building the hull to the frame from
+///   which its chunks stayed Ready and light stayed settled for
+///   `SETTLE_FRAMES` frames.
+/// - `build.solves`, `build.relights`, `build.sub_grid_relights`,
+///   `build.sub_grid_chunk_solves` and `build.max_main_thread_us`: the light
+///   work of the build, and the most main thread light took in one of its
+///   frames.
+/// - `visible_per_shown`: the relights of hull chunks beyond the first
+///   relight of each, per Ready chunk. It bounds from above the frames in
+///   which a chunk of the hull changed the light it shows after it first
+///   showed light, which `lit_stream` reports under the same name.
+///
+/// The light of a new sub-grid chunk lands by relight, not from its chunk
+/// task, so the change counts of `lit_stream` never see it arrive. That is
+/// why `visible_per_shown` counts relights instead.
+#[cfg(all(feature = "light_propagation", feature = "sub_grids"))]
+fn build_lit_vehicle<C: VoxelWorldConfig<MaterialIndex = u8>>(
+    app: &mut App,
+    prefix: &str,
+    voxel: impl Fn(IVec3) -> Option<u8> + Copy + Send + Sync + 'static,
+    metrics: &mut Metrics,
+) -> Entity {
+    let mut watch = LightWatch::<C>::new(app);
+    watch.start("build");
+    let start = Instant::now();
+    let (hull, built) = spawn_hull::<C>(app, vehicle_pose(false, 0), voxel);
+    let mut settled_from: Option<(u32, f64)> = None;
+    for frame in 0..MAX_FRAMES {
+        app.update();
+        watch.frame(app);
+        let (chunks, ready) = hull_chunks::<C>(app, hull);
+        if chunks > 0 && ready == chunks && light_is_settled::<C>(app) {
+            settled_from.get_or_insert((frame, start.elapsed().as_secs_f64() * 1000.0));
+        } else {
+            settled_from = None;
+        }
+        if settled_from.is_some_and(|(first, _)| frame - first >= SETTLE_FRAMES) {
+            break;
+        }
+    }
+    let relit_ms = settled_from.map_or_else(
+        || {
+            eprintln!("{prefix}: the hull didn't settle in {MAX_FRAMES} frames");
+            f64::INFINITY
+        },
+        |(_, ms)| ms,
+    );
+    let ready = hull_chunks::<C>(app, hull).1;
+    if ready != built.chunks.len() {
+        eprintln!(
+            "{prefix}: {ready} hull chunks are Ready, but the hull should have {}",
+            built.chunks.len()
+        );
+    }
+
+    let work = watch.in_phase("build");
+    // Each chunk needs one relight to show its first light, and each relight
+    // after that changes what the chunk shows in one frame at most.
+    let shown = ready.max(1) as f64;
+    let after_first = (work.sub_grid_relights as f64 - shown).max(0.0);
+    let mut put = |name: &str, value: f64| {
+        metrics.insert(format!("{prefix}.{name}"), value);
+    };
+    put("solid_voxels", built.solid_voxels as f64);
+    put("ready_chunks", ready as f64);
+    put("hull_relit_ms", relit_ms);
+    put("build.solves", work.solves as f64);
+    put("build.relights", work.relights as f64);
+    put("build.sub_grid_relights", work.sub_grid_relights as f64);
+    put(
+        "build.sub_grid_chunk_solves",
+        work.sub_grid_chunk_solves as f64,
+    );
+    put("build.max_main_thread_us", work.main_thread_us);
+    put("visible_per_shown", after_first / shown);
+    hull
+}
+
+/// Runs three rows of the vehicle hull, interleaved `runs` times so that
+/// background load weighs on each alike:
+///
+/// - `vehicle_lit`, with white lamps;
+/// - `vehicle_lit_3_colors`, where each lamp of the hull takes one of three
+///   light colours by a hash of its position;
+/// - `vehicle_glass`, with white lamps and the glass of
+///   `vehicle_hull::glass_hull_voxel`, whose paced edits set coloured glass
+///   on the surface.
+///
+/// The world itself holds no lamps. The runs of each row are summed up as
+/// `run_repeatedly` sums the runs of a scenario. `vehicle_lit_run` makes
+/// each run and checks its gates.
 ///
 /// The paced edits gate on their runs summed up by `edit_medians`, reported
-/// as `put_edits` reports them under `{row}.paced`. In white, the last light
-/// change of each edit lands within `EDIT_FRAMES_GATE` frames. In the
-/// coloured row, it lands within `EDIT_FRAMES_GATE` frames, or within the
-/// frames of white for the same edit where those are more. In both rows,
-/// light takes at most `EDIT_MAIN_THREAD_GATE_US` of main thread in any
-/// frame, as the median over the runs. Each edit that misses counts once in
-/// the `gate_failures` of its row.
+/// as `put_edits` reports them under `{row}.paced`. In white and in glass,
+/// the last light change of each edit lands within `EDIT_FRAMES_GATE`
+/// frames. In the coloured row, it lands within `EDIT_FRAMES_GATE` frames,
+/// or within the frames of white for the same edit where those are more. In
+/// every row, light takes at most `EDIT_MAIN_THREAD_GATE_US` of main thread
+/// in any frame, as the median over the runs. Each edit that misses counts
+/// once in the `gate_failures` of its row.
+///
+/// `vehicle_glass` also holds to `vehicle_lit` by `VEHICLE_GLASS_CAPS`, as a
+/// translucent row holds to its opaque twin. Light takes at most
+/// `EDIT_MAIN_THREAD_GATE_US` of main thread in a frame of each phase in
+/// which the hull only moves, as the median over the runs. A frame of the
+/// build passes that limit or `VEHICLE_GLASS_BUILD_MAIN_THREAD_CAP`.
 #[cfg(all(feature = "light_propagation", feature = "sub_grids"))]
 fn scenario_vehicle_lit_rows(runs: usize) -> Metrics {
-    let mut white = Vec::new();
-    let mut three = Vec::new();
+    let (mut white, mut three, mut glass) = (Vec::new(), Vec::new(), Vec::new());
     for _ in 0..runs {
-        white.push(vehicle_lit_run::<1>("vehicle_lit"));
-        three.push(vehicle_lit_run::<3>("vehicle_lit_3_colors"));
+        white.push(vehicle_lit_run::<1, false>("vehicle_lit"));
+        three.push(vehicle_lit_run::<3, false>("vehicle_lit_3_colors"));
+        glass.push(vehicle_lit_run::<1, true>("vehicle_glass"));
     }
     let mut metrics = Metrics::new();
-    let white = put_vehicle_lit("vehicle_lit", &white, None, &mut metrics);
-    let limits: Vec<u32> = white
+    let white_edits = put_vehicle_lit("vehicle_lit", &white, None, &mut metrics);
+    let limits: Vec<u32> = white_edits
         .iter()
         .map(|edit| edit.frames.max(EDIT_FRAMES_GATE))
         .collect();
     put_vehicle_lit("vehicle_lit_3_colors", &three, Some(&limits), &mut metrics);
+
+    let (row, twin) = ("vehicle_glass", "vehicle_lit");
+    put_vehicle_lit(row, &glass, None, &mut metrics);
+    let runs_of = |runs: &[VehicleLitRun]| -> Vec<Metrics> {
+        runs.iter().map(|run| run.metrics.clone()).collect()
+    };
+    let (glass, white) = (runs_of(&glass), runs_of(&white));
+    twin_gates(&mut metrics, row, twin, &glass, &white, &VEHICLE_GLASS_CAPS);
+    for phase in ["hover", "flight", "tumble"] {
+        let name = format!("{phase}.max_main_thread_us");
+        median_gate(&mut metrics, row, &name, EDIT_MAIN_THREAD_GATE_US);
+    }
+
+    // The relights of the whole hull land in one frame of the build, which
+    // takes more than 1 ms of main thread in `vehicle_lit` too, so the build
+    // also passes within its ratio to `vehicle_lit`, as coloured `caves`
+    // passes within its ratio to white.
+    let name = "build.max_main_thread_us";
+    let key = format!("{row}.{name}");
+    let ratios: Vec<f64> = glass
+        .iter()
+        .zip(&white)
+        .map(|(glass, white)| glass[&key] / white[&format!("{twin}.{name}")])
+        .collect();
+    let ratio = percentile(&ratios, 0.5);
+    metrics.insert(format!("{key}_to_opaque"), ratio);
+    let (median, most) = (metrics[&key], VEHICLE_GLASS_BUILD_MAIN_THREAD_CAP);
+    if median > EDIT_MAIN_THREAD_GATE_US && (ratio > most || ratio.is_nan()) {
+        eprintln!(
+            "{row}: {name} is {median:.0}, over {EDIT_MAIN_THREAD_GATE_US}, \
+             and {ratio:.3} of {twin}, over {most}"
+        );
+        *metrics.entry(format!("{row}.gate_failures")).or_default() += 1.0;
+    }
     metrics
 }
+
+/// The most the main thread of a frame of the build of `vehicle_glass` may
+/// be as a ratio to `vehicle_lit`, the median of the ratios of each run,
+/// where it is over `EDIT_MAIN_THREAD_GATE_US`.
+#[cfg(all(feature = "light_propagation", feature = "sub_grids"))]
+const VEHICLE_GLASS_BUILD_MAIN_THREAD_CAP: f64 = 1.4;
+
+/// The caps of `vehicle_glass` to `vehicle_lit`: see `twin_gates`.
+///
+/// The relights of the edits every frame depend on how many edits a chunk
+/// task or relight gathers before it starts, which varies with timing, so
+/// their cap takes the margin of a time.
+#[cfg(all(feature = "light_propagation", feature = "sub_grids"))]
+const VEHICLE_GLASS_CAPS: TwinCaps = TwinCaps {
+    counts: &[
+        ("build.solves", 1.25),
+        ("paced.mean_relights", 1.35),
+        ("edited.relights", 1.15),
+    ],
+    times: &[("hull_relit_ms", 1.75)],
+};
 
 /// Puts the summary of the runs `runs` of a `vehicle_lit` row into `metrics`
 /// under `prefix`. Their metrics are summed up as `run_repeatedly` sums them
@@ -4432,9 +4884,11 @@ fn put_vehicle_lit(
 /// for one run of a `vehicle_lit` row under `prefix`.
 ///
 /// The lamps are white when `COLORS` is 1. With more, each lamp takes one of
-/// that many light colours, as `lamp_material` picks. The hull is built by
-/// voxel edits, and its light and tag map settle before timing starts: see
-/// `settle_tag_map`. It hovers for `VEHICLE_HOVER_FRAMES`, then flies and
+/// that many light colours, as `lamp_material` picks. With `GLASS`, the hull
+/// holds the glass of `vehicle_hull::glass_hull_voxel`, and its paced edits
+/// set `vehicle_hull::DOOR_GLASS` on the surface. The hull is built by voxel
+/// edits, as `build_lit_vehicle` builds and reports it, and its light and
+/// tag map settle before timing starts: see `settle_tag_map`. It hovers for `VEHICLE_HOVER_FRAMES`, then flies and
 /// tumbles as in `vehicle`. Still tumbling, it takes the edits of
 /// `paced_hull_edits` one at a time, with frames paced at 60 a second as in
 /// `edits_lit`, and then an edit every frame as in `vehicle`.
@@ -4445,6 +4899,8 @@ fn put_vehicle_lit(
 ///   `LightWatch::report_tag_map` reports: the entries of the tag map, the
 ///   entries written per frame, full rewrites, upkeep per frame, and the
 ///   slots that world chunks of air around the hull hold.
+/// - For each phase with no edits, `mesh_rewrites_per_frame`: the blended
+///   meshes sorted again per frame, as `MeshRewrites` counts them.
 /// - For each phase with no edits, the sub-grid solves and relights it
 ///   started, and the most main thread light took in a frame.
 /// - For the paced edits, their frames and time to publish, counting the
@@ -4459,23 +4915,37 @@ fn put_vehicle_lit(
 /// no tag map entry is written while it hovers. Each solve, relight and entry
 /// written counts once. While the hull tumbles, its entries written per frame
 /// and the slots of the air chunks stay within `VEHICLE_TAG_MAP_GATES`, and
-/// each one over counts once. The paced edits gate once the runs of the row
-/// are summed up: see `scenario_vehicle_lit_rows`. The edits every frame
-/// have no gate, and no timing has a threshold.
+/// each one over counts once. With `GLASS`, the run ends with the
+/// fresh-solve check and holds `GLASS_GATES`, as `glass_gates` checks them.
+/// The paced edits gate once the runs of the row are summed up: see
+/// `scenario_vehicle_lit_rows`. The edits every frame have no gate, and no
+/// timing has a threshold.
 #[cfg(all(feature = "light_propagation", feature = "sub_grids"))]
-fn vehicle_lit_run<const COLORS: usize>(prefix: &str) -> VehicleLitRun {
-    type Lit<const N: usize> = LitBenchWorld<SINE, true, N>;
+fn vehicle_lit_run<const COLORS: usize, const GLASS: bool>(
+    prefix: &str,
+) -> VehicleLitRun {
+    type Lit<const N: usize, const G: bool> = LitBenchWorld<SINE, true, N, G>;
     let lamp: fn(IVec3) -> u8 = |position| lamp_material(position, COLORS);
-    let mut app = build_app(Lit::<COLORS>::default());
-    add_vehicle::<Lit<COLORS>>(&mut app);
-    stream_in::<Lit<COLORS>>(&mut app);
-    settle_light::<Lit<COLORS>>(&mut app);
+    let voxel = move |position| {
+        if GLASS {
+            vehicle_hull::glass_hull_voxel(position, Some(lamp))
+        } else {
+            vehicle_hull::hull_voxel(position, Some(lamp))
+        }
+    };
+    let mut app = build_app(Lit::<COLORS, GLASS>::default());
+    add_vehicle::<Lit<COLORS, GLASS>>(&mut app);
+    app.init_resource::<MeshRewrites>()
+        .add_systems(Last, count_mesh_rewrites);
+    stream_in::<Lit<COLORS, GLASS>>(&mut app);
+    settle_light::<Lit<COLORS, GLASS>>(&mut app);
 
     let mut metrics = Metrics::new();
-    let hull = build_vehicle::<Lit<COLORS>>(&mut app, prefix, Some(lamp), &mut metrics);
-    settle_light::<Lit<COLORS>>(&mut app);
-    settle_tag_map::<Lit<COLORS>>(&mut app);
-    let mut watch = LightWatch::<Lit<COLORS>>::new(&app);
+    let hull =
+        build_lit_vehicle::<Lit<COLORS, GLASS>>(&mut app, prefix, voxel, &mut metrics);
+    settle_light::<Lit<COLORS, GLASS>>(&mut app);
+    settle_tag_map::<Lit<COLORS, GLASS>>(&mut app);
+    let mut watch = LightWatch::<Lit<COLORS, GLASS>>::new(&app);
 
     let mut still = 0;
     for (name, motion, frames) in [
@@ -4485,8 +4955,14 @@ fn vehicle_lit_run<const COLORS: usize>(prefix: &str) -> VehicleLitRun {
     ] {
         set_motion(&mut app, motion.map(|_| hull), motion == Some(true));
         watch.start(name);
+        app.world_mut().resource_mut::<MeshRewrites>().0 = 0;
         let times = timed_frames(&mut app, frames as usize, |app| watch.frame(app));
         frame_metrics(&format!("{prefix}.{name}"), &times, &mut metrics);
+        let rewrites = app.world().resource::<MeshRewrites>().0;
+        metrics.insert(
+            format!("{prefix}.{name}.mesh_rewrites_per_frame"),
+            rewrites as f64 / frames as f64,
+        );
         still += watch.report_still(prefix, name, &mut metrics);
         watch.report_tag_map(prefix, name, &mut metrics);
     }
@@ -4512,8 +4988,8 @@ fn vehicle_lit_run<const COLORS: usize>(prefix: &str) -> VehicleLitRun {
         hull: Some(hull),
         chunks: Vec::new(),
     };
-    let mut state = SystemState::<VoxelWorld<Lit<COLORS>>>::new(app.world_mut());
-    let edits = paced_hull_edits(lamp);
+    let mut state = SystemState::<VoxelWorld<Lit<COLORS, GLASS>>>::new(app.world_mut());
+    let edits = paced_hull_edits(voxel, GLASS.then_some(vehicle_hull::DOOR_GLASS));
     let mut times = Vec::new();
     let mut runs = Vec::new();
     let mut frames_to_publish = Vec::new();
@@ -4620,7 +5096,7 @@ fn vehicle_lit_run<const COLORS: usize>(prefix: &str) -> VehicleLitRun {
     watch.report_tag_map(prefix, "paced", &mut metrics);
 
     watch.start("edited");
-    edit_vehicle_every_frame::<Lit<COLORS>>(
+    edit_vehicle_every_frame::<Lit<COLORS, GLASS>>(
         &mut app,
         hull,
         &format!("{prefix}.edited"),
@@ -4631,10 +5107,15 @@ fn vehicle_lit_run<const COLORS: usize>(prefix: &str) -> VehicleLitRun {
     watch.report_until_settled(prefix, "edited", &mut metrics);
     watch.report_tag_map(prefix, "edited", &mut metrics);
 
-    metrics.insert(
-        format!("{prefix}.gate_failures"),
-        (still as usize + hovered as usize + over.len()) as f64,
-    );
+    let failures = (still as usize + hovered as usize + over.len()) as f64;
+    if GLASS {
+        // `glass_gates` counts its own misses in `gate_failures`, so the
+        // misses above are added after it.
+        glass_gates::<Lit<COLORS, GLASS>>(&app, prefix, false, &mut metrics);
+    }
+    *metrics
+        .entry(format!("{prefix}.gate_failures"))
+        .or_default() += failures;
     VehicleLitRun {
         metrics,
         edits: runs,
@@ -5417,7 +5898,478 @@ fn run_all(only: Option<&str>) -> Metrics {
     });
     #[cfg(all(feature = "light_propagation", feature = "sub_grids"))]
     step("lift_burst_lit", RUNS, &scenario_lift_burst_lit);
+    // The rows of the glass scenes run their own repeats, interleaving each
+    // translucent row with its opaque twin, so that each edit can be summed
+    // up over the runs.
+    step("forest_unlit", 1, &|| {
+        scenario_glass_unlit::<FOREST>("forest_unlit", repeats(RUNS), &FOREST_UNLIT_CAPS)
+    });
+    #[cfg(feature = "light_propagation")]
+    step("forest_lit", 1, &|| {
+        scenario_glass_stream::<FOREST>(
+            "forest_lit",
+            repeats(GLASS_RUNS),
+            &FOREST_LIT_CAPS,
+        )
+    });
+    #[cfg(feature = "light_propagation")]
+    step("lake_lit", 1, &|| {
+        scenario_glass_stream::<LAKE>("lake_lit", repeats(GLASS_RUNS), &LAKE_LIT_CAPS)
+    });
+    #[cfg(feature = "light_propagation")]
+    step("cathedral_edits", 1, &|| {
+        scenario_cathedral_edits(
+            "cathedral_edits",
+            repeats(GLASS_RUNS),
+            &CATHEDRAL_EDITS_CAPS,
+        )
+    });
+    #[cfg(feature = "light_propagation")]
+    step("cathedral_fly", 1, &|| {
+        scenario_cathedral_fly("cathedral_fly", repeats(GLASS_RUNS), &CATHEDRAL_FLY_CAPS)
+    });
     metrics
+}
+
+// --- Glass scenes and their opaque twins -----------------------------------
+
+/// How many times the lit rows of the glass scenes repeat their runs.
+#[cfg(feature = "light_propagation")]
+const GLASS_RUNS: usize = 3;
+
+/// The thresholds of each run of a lit glass scene, each the most a metric
+/// may reach. A shown chunk may change its visible light no more often than
+/// in `caves`, and no chunk or light entry may be stale.
+#[cfg(feature = "light_propagation")]
+const GLASS_GATES: [(&str, f64); 2] = [
+    ("visible_per_shown", CAVE_VISIBLE_PER_SHOWN),
+    ("stale_chunks", 0.0),
+];
+
+/// The ratio caps of a translucent row to its opaque twin in the same bench
+/// run, each as a metric and the most its ratio may be: see `twin_gates`.
+///
+/// Each cap sits a margin above the ratios of the first runs. A count of
+/// work moves little between runs, so its margin is smaller than the margin
+/// of a time.
+struct TwinCaps {
+    /// Counts of work, held as the ratio of the medians over the runs.
+    counts: &'static [(&'static str, f64)],
+    /// Times, held as the median of the ratios of each run.
+    times: &'static [(&'static str, f64)],
+}
+
+/// The caps of `forest_lit` to `forest_lit_opaque`.
+#[cfg(feature = "light_propagation")]
+const FOREST_LIT_CAPS: TwinCaps = TwinCaps {
+    counts: &[("solves_per_arrival", 1.6)],
+    times: &[("relit_ms", 3.0)],
+};
+
+/// The caps of `lake_lit` to `lake_lit_opaque`.
+#[cfg(feature = "light_propagation")]
+const LAKE_LIT_CAPS: TwinCaps = TwinCaps {
+    counts: &[("solves_per_arrival", 1.8)],
+    times: &[("relit_ms", 5.3)],
+};
+
+/// The caps of `cathedral_edits` to `cathedral_edits_opaque`.
+#[cfg(feature = "light_propagation")]
+const CATHEDRAL_EDITS_CAPS: TwinCaps = TwinCaps {
+    counts: &[("solves_per_arrival", 1.65), ("mean_relights", 2.4)],
+    times: &[("relit_ms", 4.1)],
+};
+
+/// The caps of `cathedral_fly` to `cathedral_fly_opaque`.
+#[cfg(feature = "light_propagation")]
+const CATHEDRAL_FLY_CAPS: TwinCaps = TwinCaps {
+    counts: &[("solves_per_arrival", 1.6), ("fly_solves_per_arrival", 1.5)],
+    times: &[("relit_ms", 2.4)],
+};
+
+/// The caps of `forest_unlit` to `forest_unlit_opaque`.
+const FOREST_UNLIT_CAPS: TwinCaps = TwinCaps {
+    counts: &[],
+    times: &[("time_ms", 1.5)],
+};
+
+/// The point the camera of `cathedral_fly` circles and looks at.
+#[cfg(feature = "light_propagation")]
+const GLASS_ORBIT_CENTRE: Vec3 = Vec3::new(0.0, 30.0, 0.0);
+/// The radius of the circle of the camera of `cathedral_fly`. The circle
+/// clears the cathedral by 30 voxels at its nearest.
+#[cfg(feature = "light_propagation")]
+const GLASS_ORBIT_RADIUS: f32 = 80.0;
+/// The height of the circle of the camera of `cathedral_fly`.
+#[cfg(feature = "light_propagation")]
+const GLASS_ORBIT_HEIGHT: f32 = 40.0;
+
+/// Returns an app of the glass world `GlassWorld<SCENE, LIT, TRANSLUCENT>`,
+/// with its camera where the scene starts it.
+fn glass_app<const SCENE: u8, const LIT: bool, const TRANSLUCENT: bool>() -> App {
+    let mut app = build_app(GlassWorld::<SCENE, LIT, TRANSLUCENT>);
+    app.insert_resource(GlassWorld::<SCENE, LIT, TRANSLUCENT>::camera());
+    app.world_mut().resource_mut::<Tracker>().in_view = true;
+    app
+}
+
+/// Returns the name of the opaque twin of the translucent row `row`.
+fn twin_of(row: &str) -> String {
+    format!("{row}_opaque")
+}
+
+/// Returns the runs of the translucent row `row` and of its opaque twin,
+/// each summed up as `run_repeatedly` sums up runs.
+fn summarise_twins(rows: &[Metrics], twins: &[Metrics]) -> Metrics {
+    let mut metrics = summarise(twins);
+    metrics.extend(summarise(rows));
+    metrics
+}
+
+/// Holds the translucent row `row` to its opaque twin, the row `twin`, by
+/// `caps`, in `metrics`, which holds both rows summed up. The lists `rows`
+/// and `twins` hold the runs of each in the order they ran, interleaved, so
+/// that run `i` of each saw the same load.
+///
+/// The ratio of each metric of `caps` is reported as `<name>_to_opaque`.
+/// Each ratio over its cap, or not a number, counts in the `gate_failures`
+/// of `row`. A count of work holds as the ratio of the medians, as the
+/// coloured rows hold theirs to white. A time holds as the median of the
+/// ratios of each run, since a load spike weighs on both rows of one run
+/// alike.
+fn twin_gates(
+    metrics: &mut Metrics,
+    row: &str,
+    twin: &str,
+    rows: &[Metrics],
+    twins: &[Metrics],
+    caps: &TwinCaps,
+) {
+    metrics.entry(format!("{row}.gate_failures")).or_default();
+    let put = |metrics: &mut Metrics, name: &str, ratio: f64, most: f64| {
+        metrics.insert(format!("{row}.{name}_to_opaque"), ratio);
+        if ratio > most || ratio.is_nan() {
+            eprintln!("{row}: {name} is {ratio:.3} of {twin}, over {most}");
+            *metrics.entry(format!("{row}.gate_failures")).or_default() += 1.0;
+        }
+    };
+    for &(name, most) in caps.counts {
+        let ratio =
+            metrics[&format!("{row}.{name}")] / metrics[&format!("{twin}.{name}")];
+        put(metrics, name, ratio, most);
+    }
+    for &(name, most) in caps.times {
+        let (key, twin_key) = (format!("{row}.{name}"), format!("{twin}.{name}"));
+        let ratios: Vec<f64> = rows
+            .iter()
+            .zip(twins)
+            .map(|(row, twin)| row[&key] / twin[&twin_key])
+            .collect();
+        put(metrics, name, percentile(&ratios, 0.5), most);
+    }
+}
+
+/// Streams the unlit glass world of `SCENE`, as the translucent row `row`
+/// and as its opaque twin, interleaved `runs` times. Reports for each what
+/// `stream_in` reports, and holds the row to its twin by `caps`.
+fn scenario_glass_unlit<const SCENE: u8>(
+    row: &str,
+    runs: usize,
+    caps: &TwinCaps,
+) -> Metrics {
+    let twin = twin_of(row);
+    let (mut twins, mut rows) = (Vec::new(), Vec::new());
+    for _ in 0..runs {
+        twins.push(stream_in_metrics::<GlassWorld<SCENE, false, false>>(
+            &mut glass_app::<SCENE, false, false>(),
+            &twin,
+        ));
+        rows.push(stream_in_metrics::<GlassWorld<SCENE, false, true>>(
+            &mut glass_app::<SCENE, false, true>(),
+            row,
+        ));
+    }
+    let mut metrics = summarise_twins(&rows, &twins);
+    twin_gates(&mut metrics, row, &twin, &rows, &twins, caps);
+    metrics
+}
+
+/// Ends a run of a lit glass scene with the fresh-solve check, reported as
+/// `stale_chunks`, and counts the thresholds of `GLASS_GATES` that the run
+/// missed in its `gate_failures`. A stream the cap ended, as `capped`, counts
+/// as a failure too.
+#[cfg(feature = "light_propagation")]
+fn glass_gates<C: VoxelWorldConfig>(
+    app: &App,
+    prefix: &str,
+    capped: bool,
+    metrics: &mut Metrics,
+) {
+    let fresh = bevy_voxel_world::light_bench::fresh_solve_check::<C>(app.world());
+    report_stale(prefix, &fresh);
+    metrics.insert(format!("{prefix}.stale_chunks"), fresh.stale.len() as f64);
+    threshold_gates(metrics, prefix, &GLASS_GATES, capped);
+}
+
+/// Counts a failure in the `gate_failures` under `prefix` when the metric
+/// `name` under `prefix`, the median over the runs, is over `most`.
+#[cfg(feature = "light_propagation")]
+fn median_gate(metrics: &mut Metrics, prefix: &str, name: &str, most: f64) {
+    let value = metrics[&format!("{prefix}.{name}")];
+    if value > most || value.is_nan() {
+        eprintln!("{prefix}: {name} is {value:.3}, over {most}");
+        *metrics
+            .entry(format!("{prefix}.gate_failures"))
+            .or_default() += 1.0;
+    }
+}
+
+/// Holds the translucent row `row` and its opaque twin each at
+/// `EDIT_MAIN_THREAD_GATE_US` of main thread in a frame of the stream, as
+/// the median over the runs. The ratio of the row to its twin is reported as
+/// `main_thread_max_frame_ms_to_opaque`, and gates nothing.
+#[cfg(feature = "light_propagation")]
+fn stream_main_thread_gates(metrics: &mut Metrics, row: &str) {
+    let twin = twin_of(row);
+    let name = "main_thread_max_frame_ms";
+    let most = EDIT_MAIN_THREAD_GATE_US / 1000.0;
+    for prefix in [row, &twin] {
+        median_gate(metrics, prefix, name, most);
+    }
+    let ratio = metrics[&format!("{row}.{name}")] / metrics[&format!("{twin}.{name}")];
+    metrics.insert(format!("{row}.{name}_to_opaque"), ratio);
+}
+
+/// Streams the lit glass world of `SCENE` until light has settled, and
+/// reports what `lit_stream` reports, under `prefix`. The run ends with the
+/// fresh-solve check and holds `GLASS_GATES`.
+#[cfg(feature = "light_propagation")]
+fn glass_stream_run<const SCENE: u8, const TRANSLUCENT: bool>(prefix: &str) -> Metrics {
+    let mut app = glass_app::<SCENE, true, TRANSLUCENT>();
+    let (mut metrics, capped) =
+        lit_stream::<GlassWorld<SCENE, true, TRANSLUCENT>>(&mut app, prefix, IN_VIEW_CAP);
+    glass_gates::<GlassWorld<SCENE, true, TRANSLUCENT>>(
+        &app,
+        prefix,
+        capped,
+        &mut metrics,
+    );
+    metrics
+}
+
+/// Streams the lit glass world of `SCENE` as the translucent row `row` and
+/// as its opaque twin, interleaved `runs` times, and reports for each what
+/// `glass_stream_run` reports, summed up over the runs.
+///
+/// The row holds to its twin by `caps`. Each row holds `GLASS_GATES` in
+/// each run, and the main thread limit of `stream_main_thread_gates`.
+#[cfg(feature = "light_propagation")]
+fn scenario_glass_stream<const SCENE: u8>(
+    row: &str,
+    runs: usize,
+    caps: &TwinCaps,
+) -> Metrics {
+    let twin = twin_of(row);
+    let (mut twins, mut rows) = (Vec::new(), Vec::new());
+    for _ in 0..runs {
+        twins.push(glass_stream_run::<SCENE, false>(&twin));
+        rows.push(glass_stream_run::<SCENE, true>(row));
+    }
+    let mut metrics = summarise_twins(&rows, &twins);
+    twin_gates(&mut metrics, row, &twin, &rows, &twins, caps);
+    stream_main_thread_gates(&mut metrics, row);
+    metrics
+}
+
+/// Streams the lit cathedral until light has settled, then makes the single
+/// voxel edits of `cathedral_edits`, each followed by its undo, and ends with
+/// the fresh-solve check. Returns what `glass_stream_run` reports of the
+/// stream, under `prefix`, and the light of each edit.
+#[cfg(feature = "light_propagation")]
+fn cathedral_edits_run<const TRANSLUCENT: bool>(prefix: &str) -> (Metrics, Vec<EditRun>) {
+    let sites: Vec<(IVec3, WorldVoxel<u8>)> = glass_scenes::cathedral_edits()
+        .into_iter()
+        .map(|(at, material)| (at, material.map_or(WorldVoxel::Air, WorldVoxel::Solid)))
+        .collect();
+    let mut app = glass_app::<CATHEDRAL, true, TRANSLUCENT>();
+    let (mut metrics, capped) = lit_stream::<GlassWorld<CATHEDRAL, true, TRANSLUCENT>>(
+        &mut app,
+        prefix,
+        IN_VIEW_CAP,
+    );
+    let edits = sites
+        .iter()
+        .map(|site| {
+            run_edit::<GlassWorld<CATHEDRAL, true, TRANSLUCENT>>(
+                &mut app,
+                std::slice::from_ref(site),
+            )
+        })
+        .collect();
+    glass_gates::<GlassWorld<CATHEDRAL, true, TRANSLUCENT>>(
+        &app,
+        prefix,
+        capped,
+        &mut metrics,
+    );
+    (metrics, edits)
+}
+
+/// Runs `cathedral_edits_run` as the translucent row `row` and as its opaque
+/// twin, interleaved `runs` times.
+///
+/// It reports for each row what `scenario_glass_stream` reports of the
+/// stream, and holds the same gates. It reports the edits as `edits_lit`
+/// does, and holds their gates in each row. The last light change of each
+/// edit lands within `EDIT_FRAMES_GATE` frames, and light takes at most
+/// `EDIT_MAIN_THREAD_GATE_US` of main thread in any frame. Both hold as the
+/// median over the runs. The row also holds its mean relights per edit to
+/// its twin by `caps`.
+#[cfg(feature = "light_propagation")]
+fn scenario_cathedral_edits(row: &str, runs: usize, caps: &TwinCaps) -> Metrics {
+    let twin = twin_of(row);
+    let (mut twins, mut rows) = (Vec::new(), Vec::new());
+    let (mut twin_edits, mut row_edits) = (Vec::new(), Vec::new());
+    for _ in 0..runs {
+        let (metrics, edits) = cathedral_edits_run::<false>(&twin);
+        twins.push(metrics);
+        twin_edits.push(edits);
+        let (metrics, edits) = cathedral_edits_run::<true>(row);
+        rows.push(metrics);
+        row_edits.push(edits);
+    }
+    let mut metrics = summarise_twins(&rows, &twins);
+    for (prefix, edits) in [(twin.as_str(), &twin_edits), (row, &row_edits)] {
+        let edits = edit_medians(edits);
+        let limits = vec![EDIT_FRAMES_GATE; edits.len()];
+        let failures = put_edits(prefix, &edits, Some(&limits), &mut metrics);
+        *metrics
+            .entry(format!("{prefix}.gate_failures"))
+            .or_default() += failures as f64;
+    }
+    twin_gates(&mut metrics, row, &twin, &rows, &twins, caps);
+    stream_main_thread_gates(&mut metrics, row);
+    metrics
+}
+
+/// Streams the lit cathedral until light has settled, then circles the
+/// camera once around the cathedral in `FLY_FRAMES` frames, looking at it,
+/// and lets light settle again. It ends with the fresh-solve check.
+///
+/// The camera turns by the same angle each frame, so each run spawns the
+/// same chunks and the counts of work compare between runs. It reports what
+/// `glass_stream_run` reports of the stream, under `prefix`. Of the circle
+/// it reports:
+///
+/// - `fly.*`: the times of its frames, as `fly_through` reports them.
+/// - `fly_main_thread_max_us`: the most main thread light took in a frame.
+/// - `fly_arrivals`, `fly_solves` and `fly_relights`: the chunks whose light
+///   landed, the solves, and the relights started.
+/// - `fly_solves_per_arrival`: the solves per arrival.
+#[cfg(feature = "light_propagation")]
+fn cathedral_fly_run<const TRANSLUCENT: bool>(prefix: &str) -> Metrics {
+    use bevy_voxel_world::light_bench::{change_counts, light_stats};
+
+    let stats = |app: &App| {
+        light_stats::<GlassWorld<CATHEDRAL, true, TRANSLUCENT>>(app.world())
+            .expect("a lit world")
+    };
+    let arrivals = |app: &App| {
+        change_counts::<GlassWorld<CATHEDRAL, true, TRANSLUCENT>>(app.world())
+            .expect("counted")
+            .arrivals
+    };
+    let mut app = glass_app::<CATHEDRAL, true, TRANSLUCENT>();
+    let (mut metrics, capped) = lit_stream::<GlassWorld<CATHEDRAL, true, TRANSLUCENT>>(
+        &mut app,
+        prefix,
+        IN_VIEW_CAP,
+    );
+    let (before, arrived) = (stats(&app), arrivals(&app));
+    let mut worst_us: f64 = 0.0;
+    let mut times = Vec::with_capacity(FLY_FRAMES);
+    for frame in 1..=FLY_FRAMES {
+        let angle = std::f32::consts::TAU * frame as f32 / FLY_FRAMES as f32;
+        let at = GLASS_ORBIT_CENTRE.with_y(GLASS_ORBIT_HEIGHT)
+            + GLASS_ORBIT_RADIUS * Vec3::new(angle.sin(), 0.0, -angle.cos());
+        place_camera::<GlassWorld<CATHEDRAL, true, TRANSLUCENT>>(
+            &mut app,
+            at,
+            GLASS_ORBIT_CENTRE,
+        );
+        let main = stats(&app).main_thread_ms;
+        let start = Instant::now();
+        app.update();
+        times.push(start.elapsed().as_secs_f64() * 1000.0);
+        worst_us = worst_us.max((stats(&app).main_thread_ms - main) * 1000.0);
+    }
+    let (after, landed) = (stats(&app), arrivals(&app) - arrived);
+    settle_light::<GlassWorld<CATHEDRAL, true, TRANSLUCENT>>(&mut app);
+    frame_metrics(&format!("{prefix}.fly"), &times, &mut metrics);
+    let solves = (after.solves - before.solves) as f64;
+    let mut put = |name: &str, value: f64| {
+        metrics.insert(format!("{prefix}.{name}"), value);
+    };
+    put("fly_main_thread_max_us", worst_us);
+    put("fly_arrivals", landed as f64);
+    put("fly_solves", solves);
+    put("fly_relights", (after.relights - before.relights) as f64);
+    put("fly_solves_per_arrival", solves / landed.max(1) as f64);
+    glass_gates::<GlassWorld<CATHEDRAL, true, TRANSLUCENT>>(
+        &app,
+        prefix,
+        capped,
+        &mut metrics,
+    );
+    metrics
+}
+
+/// Runs `cathedral_fly_run` as the translucent row `row` and as its opaque
+/// twin, interleaved `runs` times.
+///
+/// It reports for each row what `scenario_glass_stream` reports of the
+/// stream, and holds the same gates. The most main thread light took in a
+/// frame of the circle, `fly_main_thread_max_us`, holds at
+/// `EDIT_MAIN_THREAD_GATE_US` as the median over the runs, in each row. The
+/// row holds its solves per arrival on the circle to its twin by `caps`. The
+/// ratio of the median frame of the circle, `fly.p50_ms_to_opaque`, only
+/// reports.
+#[cfg(feature = "light_propagation")]
+fn scenario_cathedral_fly(row: &str, runs: usize, caps: &TwinCaps) -> Metrics {
+    let twin = twin_of(row);
+    let (mut twins, mut rows) = (Vec::new(), Vec::new());
+    for _ in 0..runs {
+        twins.push(cathedral_fly_run::<false>(&twin));
+        rows.push(cathedral_fly_run::<true>(row));
+    }
+    let mut metrics = summarise_twins(&rows, &twins);
+    twin_gates(&mut metrics, row, &twin, &rows, &twins, caps);
+    stream_main_thread_gates(&mut metrics, row);
+    for prefix in [row, &twin] {
+        median_gate(
+            &mut metrics,
+            prefix,
+            "fly_main_thread_max_us",
+            EDIT_MAIN_THREAD_GATE_US,
+        );
+    }
+    let frame =
+        |metrics: &Metrics, prefix: &str| metrics[&format!("{prefix}.fly.p50_ms")];
+    let ratio = frame(&metrics, row) / frame(&metrics, &twin);
+    metrics.insert(format!("{row}.fly.p50_ms_to_opaque"), ratio);
+    metrics
+}
+
+/// Moves the camera of world `C` to `at`, looking at `target`.
+#[cfg(feature = "light_propagation")]
+fn place_camera<C: VoxelWorldConfig>(app: &mut App, at: Vec3, target: Vec3) {
+    let world = app.world_mut();
+    let mut cameras = world
+        .query_filtered::<(&mut Transform, &mut GlobalTransform), With<VoxelWorldCamera<C>>>();
+    for (mut transform, mut global) in cameras.iter_mut(world) {
+        *transform = Transform::from_translation(at).looking_at(target, Vec3::Y);
+        *global = GlobalTransform::from(*transform);
+    }
 }
 
 // --- Gating ----------------------------------------------------------------
@@ -5461,6 +6413,10 @@ fn gate(key: &str) -> Gate {
         || key.starts_with("lift_burst")
         || key.starts_with("vehicle_lit")
         || key.starts_with("lift_burst_lit")
+        // The lit rows of the glass scenes gate in the bench, as `gate_failures`.
+        || key.starts_with("forest_lit")
+        || key.starts_with("lake_lit")
+        || key.starts_with("cathedral_")
     {
         return Gate::ReportOnly;
     }
@@ -5574,7 +6530,7 @@ fn compare(before: &Metrics, after: &Metrics) -> bool {
 ///
 /// A side lacking either metric prints `-`, so a ratio between scenarios only
 /// the after build runs still shows. A pair neither side has prints nothing.
-const RATIO_LINES: [(&str, &str); 9] = [
+const RATIO_LINES: [(&str, &str); 16] = [
     (
         "stream_in_lod_colored.coarse_solve_us_per_chunk",
         "stream_in_lod_lamps.coarse_solve_us_per_chunk",
@@ -5611,6 +6567,28 @@ const RATIO_LINES: [(&str, &str); 9] = [
         "lift_burst_lit.lift.max_main_thread_us",
         "lift_burst_lit.digs.max_main_thread_us",
     ),
+    (
+        "forest_lit.solves_per_arrival",
+        "forest_lit_opaque.solves_per_arrival",
+    ),
+    ("vehicle_glass.build.solves", "vehicle_lit.build.solves"),
+    (
+        "vehicle_glass.paced.mean_relights",
+        "vehicle_lit.paced.mean_relights",
+    ),
+    (
+        "lake_lit.solves_per_arrival",
+        "lake_lit_opaque.solves_per_arrival",
+    ),
+    (
+        "cathedral_edits.mean_relights",
+        "cathedral_edits_opaque.mean_relights",
+    ),
+    (
+        "cathedral_fly.fly_solves_per_arrival",
+        "cathedral_fly_opaque.fly_solves_per_arrival",
+    ),
+    ("forest_unlit.time_ms", "forest_unlit_opaque.time_ms"),
 ];
 
 /// The on gate: a lit stream against the same stream unlit in the before

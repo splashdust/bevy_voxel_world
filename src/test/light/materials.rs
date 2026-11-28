@@ -9,7 +9,6 @@ use bevy::prelude::*;
 use bevy::render::render_resource::AsBindGroup;
 
 use super::super::{chunk_materials, meshing_app, spawn_camera, update_until};
-use crate::custom_meshing::VoxelArray;
 use crate::light::route::LightRoute;
 use crate::prelude::*;
 use crate::rendering::{VoxelWorldMaterial, VoxelWorldMaterialHandle};
@@ -95,7 +94,7 @@ impl<const N: u8> VoxelWorldConfig for LampFloor<N> {
             return None;
         }
         Some(Box::new(|_, _, _, _, _| {
-            Box::new(|_voxels: VoxelArray<u8>, _, _, _| (sloped_triangle(), None))
+            Box::new(|_input: MeshingInput<u8>| (sloped_triangle().into(), None))
         }))
     }
 

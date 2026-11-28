@@ -57,7 +57,7 @@ fn set_in(app: &mut App, entity: Entity, position: IVec3, voxel: WorldVoxel) {
 
 /// Each chunk showing its mesh, with its grid's entity (`None` for the
 /// world), its chunk position on that grid, and its tag.
-fn tags(app: &mut App) -> Vec<(Option<Entity>, IVec3, u32)> {
+pub(super) fn tags(app: &mut App) -> Vec<(Option<Entity>, IVec3, u32)> {
     app.world_mut()
         .query::<(&Chunk<LampWorld>, &MeshTag, Option<&ChildOf>)>()
         .iter(app.world())
@@ -344,4 +344,50 @@ fn a_sub_grid_moved_near_the_camera_takes_a_farther_world_chunks_slot() {
     let tag = tag_of(&mut app, Some(entity), chunk).unwrap();
     assert_ne!(tag & HAS_SLOT, 0, "{tag:#x}");
     assert_eq!(tag_of(&mut app, None, IVec3::X).unwrap() & HAS_SLOT, 0);
+}
+
+#[test]
+fn the_children_of_a_world_chunk_take_the_tag_a_sub_grid_beside_it_gives_the_chunk() {
+    const LEAVES: u8 = 4;
+    // The lamp lights the chunk beside the origin up to its face, and the
+    // chunk at the origin, holding one voxel of leaves, not at all.
+    let lamp = IVec3::new(46, 16, 16);
+    let leaves = IVec3::new(5, 16, 16);
+    let mut world = world_of(vec![lamp], LightPrecision::Steps16, Sky::Off);
+    let scene = world.scene.clone();
+    world.scene = Arc::new(move |position| match position == leaves {
+        true => WorldVoxel::Solid(LEAVES),
+        false => scene(position),
+    });
+    world.translucent = vec![(LEAVES, Translucency::cutout())];
+    let mut app = app(world);
+    settle(&mut app, "the world to settle");
+    let before = tag_of(&mut app, None, IVec3::ZERO).unwrap();
+
+    let entity = spawn_holding(
+        &mut app,
+        Transform::default(),
+        &[(IVec3::new(20, 20, 20), WorldVoxel::Solid(STONE))],
+    );
+    settle_shown(&mut app, entity, &[IVec3::ZERO]);
+    let tag = tag_of(&mut app, None, IVec3::ZERO).unwrap();
+    assert_ne!(tag, before, "the sub-grid left the tag as it was");
+
+    let chunk = app
+        .world_mut()
+        .query::<(Entity, &Chunk<LampWorld>)>()
+        .iter(app.world())
+        .find(|(_, chunk)| {
+            chunk.grid_key().is_world() && chunk.key().position == IVec3::ZERO
+        })
+        .unwrap()
+        .0;
+    let children: Vec<u32> = app
+        .world_mut()
+        .query::<(&ChildOf, &MeshTag)>()
+        .iter(app.world())
+        .filter(|(child_of, _)| child_of.parent() == chunk)
+        .map(|(_, tag)| tag.value)
+        .collect();
+    assert_eq!(children, [tag]);
 }

@@ -12,8 +12,11 @@
 //
 // The fragment shader is Bevy's forward PBR, with the light
 // `sample_face_light` reads applied by `apply_voxel_light` before Bevy's
-// lighting and `remove_unshadowed_sun` after it. Vertex colours tint the base
-// colour as in Bevy's own shader. They belong to the mesher, so they
+// lighting and `finish_voxel_light` after it. Under `BLEND_MULTIPLY` it
+// returns the unlit base colour times alpha instead. Under
+// `MATERIAL_OIT_ENABLED` it hands blended colours to `oit_draw`, as the
+// shader of Bevy does. Vertex colours tint the base colour as in the shader
+// of Bevy. They belong to the mesher, so they
 // are not read as ambient occlusion, and the look's AO setting doesn't apply.
 //
 // Chunk meshes are never skinned or morphed, so neither is handled here.
@@ -24,9 +27,13 @@ import bevy_pbr::render::{
     view_transformations::position_world_to_clip,
     pbr_fragment::pbr_input_from_standard_material,
     pbr_functions::{alpha_discard, apply_pbr_lighting, main_pass_post_lighting_processing},
+    pbr_types,
     pbr_types::STANDARD_MATERIAL_FLAGS_UNLIT_BIT,
 };
-import bevy_voxel_world::light::{sample_face_light, apply_voxel_light, remove_unshadowed_sun};
+import bevy_voxel_world::light::{sample_face_light, apply_voxel_light, finish_voxel_light};
+
+@if(MATERIAL_OIT_ENABLED)
+import bevy_core_pipeline::oit::draw::oit_draw;
 
 struct LitVertexOutput {
     @builtin(position) position: vec4<f32>,
@@ -116,6 +123,17 @@ fn fragment(
         pbr_input.material.base_color
     );
 
+    // A multiplied face is unlit, and multiplies what is behind it by
+    // `1 - alpha + alpha * colour`. The blend state of Multiply computes that
+    // from the colour times alpha. Lit or tonemapped, the colour would darken
+    // the panes nearly to black.
+@if(BLEND_MULTIPLY) {
+    let color = pbr_input.material.base_color;
+    var multiplied: FragmentOutput;
+    multiplied.color = vec4<f32>(color.rgb * color.a, color.a);
+    return multiplied;
+}
+
     @if(SUB_GRIDS)
     let grid_position = in.world_grid_position;
     @if(!SUB_GRIDS)
@@ -134,10 +152,29 @@ fn fragment(
             1.0,
         );
         out.color = apply_pbr_lighting(pbr_input);
-        out.color = remove_unshadowed_sun(pbr_input, out.color);
+        out.color = finish_voxel_light(pbr_input, out.color);
     } else {
         out.color = pbr_input.material.base_color;
     }
     out.color = main_pass_post_lighting_processing(pbr_input, out.color);
+
+    // Under order-independent transparency, a blended fragment goes in the
+    // list of fragments of its pixel, with its colour times its alpha, and
+    // draws nothing here. Bevy sorts and blends each list after the
+    // transparent pass. Colours of the `Premultiplied` and `Add` modes are
+    // premultiplied already.
+@if(MATERIAL_OIT_ENABLED) {
+    let alpha_mode = pbr_input.material.flags & pbr_types::STANDARD_MATERIAL_FLAGS_ALPHA_MODE_RESERVED_BITS;
+    if alpha_mode == pbr_types::STANDARD_MATERIAL_FLAGS_ALPHA_MODE_BLEND {
+        oit_draw(in.position, vec4(out.color.rgb * out.color.a, out.color.a));
+        discard;
+    }
+    if alpha_mode == pbr_types::STANDARD_MATERIAL_FLAGS_ALPHA_MODE_PREMULTIPLIED
+        || alpha_mode == pbr_types::STANDARD_MATERIAL_FLAGS_ALPHA_MODE_ADD {
+        oit_draw(in.position, out.color);
+        discard;
+    }
+}
+
     return out;
 }

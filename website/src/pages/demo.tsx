@@ -16,13 +16,15 @@ mountPage(
           This is the <code>light_mountain_house</code> example compiled to
           WebAssembly, running in your browser. Sky light falls in through the
           door, the windows and the cave mouth. The lanterns, hearth and the
-          crystals spread light of their own.
+          crystals spread light of their own. Light passes through the leaves,
+          the glass and the crystals, and takes the colour of the stained glass
+          and the crystals on its way.
         </p>
         <p>
           <strong>Click the scene to look around.</strong> Walk with WASD and
           jump with Space. A left click places a voxel and a right click removes
           one, and the light follows. Remove a voxel of a trunk to fell a tree.
-          1 to 4 choose what to place, [ and ] lower and raise the sun, and Esc
+          1 to 6 choose what to place, [ and ] lower and raise the sun, and Esc
           frees the mouse.
         </p>
         <p>

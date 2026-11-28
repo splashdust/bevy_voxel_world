@@ -15,6 +15,7 @@ use crate::voxel_edits::VoxelEdits;
 use crate::voxel_world_internal::WorldRoot;
 
 mod debug_draw;
+mod face_groups;
 mod handover;
 mod lift;
 mod raycasts;

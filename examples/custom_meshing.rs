@@ -2,9 +2,14 @@
 //! wireframe to show the quads.
 //!
 //! Shows how to replace the default mesher with a `chunk_meshing_delegate`. The
-//! delegate runs on a thread in the task pool. It receives a chunk's voxels and the
-//! `texture_index_mapper`, and returns a Bevy mesh and an optional bundle to add to
-//! the chunk's entity.
+//! delegate runs on a thread in the task pool. It receives a `MeshingInput`, with
+//! the voxels of the chunk and the `texture_index_mapper`, and returns the meshes
+//! of the chunk and an optional bundle to add to the chunk entity.
+//!
+//! `block_mesh` meshes voxels that implement its `Voxel` and `MergeVoxel` traits.
+//! The orphan rule of Rust forbids implementing a trait of one crate for a type
+//! of another, so the example wraps `WorldVoxel` in a type of its own,
+//! `BlockVoxel`, and implements the traits for that.
 
 use std::sync::Arc;
 
@@ -24,17 +29,44 @@ use bevy::{
 };
 
 use bevy_voxel_world::{
-    custom_meshing::{PaddedChunkShape, VoxelArray, CHUNK_SIZE_U},
+    custom_meshing::{PaddedChunkShape, CHUNK_SIZE_U},
     prelude::*,
     rendering::ATTRIBUTE_TEX_INDEX,
 };
 
-use block_mesh::RIGHT_HANDED_Y_UP_CONFIG;
+use block_mesh::{MergeVoxel, Voxel, VoxelVisibility, RIGHT_HANDED_Y_UP_CONFIG};
 use ndshape::ConstShape;
 use noise::{HybridMulti, NoiseFn, Perlin};
 
 #[derive(Resource, Clone, Default)]
 struct MainWorld;
+
+/// A voxel of the world, wrapped so that it can implement the traits of
+/// `block_mesh`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct BlockVoxel(WorldVoxel);
+
+impl Voxel for BlockVoxel {
+    fn get_visibility(&self) -> VoxelVisibility {
+        if self.0.is_solid() {
+            VoxelVisibility::Opaque
+        } else {
+            VoxelVisibility::Empty
+        }
+    }
+}
+
+impl MergeVoxel for BlockVoxel {
+    type MergeValue = u8;
+
+    /// Faces merge only with faces of the same material.
+    fn merge_value(&self) -> Self::MergeValue {
+        match self.0 {
+            WorldVoxel::Solid(material) => material,
+            _ => 0,
+        }
+    }
+}
 
 impl VoxelWorldConfig for MainWorld {
     type MaterialIndex = u8;
@@ -77,13 +109,11 @@ impl VoxelWorldConfig for MainWorld {
             |_pos: IVec3, _lod, _data_shape, _mesh_shape, _previous| {
                 // If necessary, we can caputure data here based on the chunk position
                 // and move it into the closure below.
-                Box::new(
-                // The array of voxels for the chunk
-                |voxels: VoxelArray<Self::MaterialIndex>,
-                 _data_shape_in: UVec3,
-                 _mesh_shape_in: UVec3,
-                 // A reference to the texture index mapper function as defined in the config
-                 texture_index_mapper: TextureIndexMapperFn<Self::MaterialIndex>| {
+                Box::new(|input: MeshingInput<Self::MaterialIndex>| {
+                    // `input` holds the voxels of the chunk, and the texture index
+                    // mapper function as defined in the config.
+                    let voxels: Vec<BlockVoxel> =
+                        input.voxels.iter().copied().map(BlockVoxel).collect();
                     let faces = block_mesh::RIGHT_HANDED_Y_UP_CONFIG.faces;
                     let mut buffer = block_mesh::GreedyQuadsBuffer::new(voxels.len());
 
@@ -113,9 +143,11 @@ impl VoxelWorldConfig for MainWorld {
                                 face.signed_normal().z,
                             ]);
 
-                            indices
-                                .extend_from_slice(&face.quad_mesh_indices(positions.len() as u32));
-                            positions.extend_from_slice(&face.quad_mesh_positions(&quad, 1.0));
+                            indices.extend_from_slice(
+                                &face.quad_mesh_indices(positions.len() as u32),
+                            );
+                            positions
+                                .extend_from_slice(&face.quad_mesh_positions(&quad, 1.0));
                             normals.extend_from_slice(&face.quad_mesh_normals());
 
                             tex_coords.extend_from_slice(&face.tex_coords(
@@ -124,15 +156,15 @@ impl VoxelWorldConfig for MainWorld {
                                 &quad,
                             ));
 
-                            let voxel_index = PaddedChunkShape::linearize(quad.minimum) as usize;
-                            let material_type = match voxels[voxel_index] {
+                            let voxel_index =
+                                PaddedChunkShape::linearize(quad.minimum) as usize;
+                            let material_type = match voxels[voxel_index].0 {
                                 // Here we call the texture index mapper function to get the texture index
                                 // for the material type of the voxel
-                                WorldVoxel::Solid(mt) => texture_index_mapper(mt),
+                                WorldVoxel::Solid(mt) => (input.texture_index_mapper)(mt),
                                 _ => [1, 1, 1],
                             };
-                            material_types
-                                .extend(std::iter::repeat_n(material_type, 4));
+                            material_types.extend(std::iter::repeat_n(material_type, 4));
                         }
                     }
 
@@ -156,8 +188,10 @@ impl VoxelWorldConfig for MainWorld {
                         ATTRIBUTE_TEX_INDEX,
                         VertexAttributeValues::Uint32x3(material_types),
                     );
-                    render_mesh
-                        .insert_attribute(Mesh::ATTRIBUTE_COLOR, vec![[1.0; 4]; num_vertices]);
+                    render_mesh.insert_attribute(
+                        Mesh::ATTRIBUTE_COLOR,
+                        vec![[1.0; 4]; num_vertices],
+                    );
                     render_mesh.insert_indices(Indices::U32(indices.clone()));
 
                     // The second value in this tuple is an optional component bundle.
@@ -165,9 +199,10 @@ impl VoxelWorldConfig for MainWorld {
                     // you can put it here in a regular Bevy component. This will then get added
                     // to the spawned Chunk entity.
                     // The type of this bundle is defined in the `ChunkUserBundle` associated type.
-                    (render_mesh, None)
-                },
-            )
+                    // Every face of this mesher is opaque, so the mesh goes in the
+                    // opaque face group with `into`.
+                    (render_mesh.into(), None)
+                })
             },
         ))
     }

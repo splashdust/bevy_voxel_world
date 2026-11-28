@@ -50,13 +50,19 @@
 //! Border levels cost one bit plane of a face per bit of a level, for each
 //! run on each face that two or more runs light. So they grow with how many
 //! light colours meet on the faces of a chunk.
+//!
+//! Sky light keeps no border levels. Its three component runs are hashed
+//! keyed by their component, as voxel light runs are, but a neighbour whose
+//! sky light has a colour is counted as reachable wherever sky light lies
+//! beside it: see [`touches_colored_sky`].
 
 use std::sync::Arc;
 
 use bevy::prelude::*;
 
-use super::color::{voxel_index, EmissionTable, WHITE};
+use super::color::{voxel_index, ChunkColor, EmissionTable, WHITE};
 use super::config::LightPrecision;
+use super::filter::LightFilters;
 use super::inputs::Occupancy;
 use super::levels::LevelScale;
 use super::solver::{ChunkLevels, ChunkLight};
@@ -233,14 +239,15 @@ impl FaceRun {
 }
 
 impl BorderLevels {
-    /// Returns the border levels of a chunk with `occupancy`, lit by `runs`.
+    /// Returns the border levels of a chunk whose opaque voxels are `opaque`,
+    /// lit by `runs`.
     ///
     /// Each run gives its packed light colour and its level at every voxel of
     /// the chunk, in steps of `precision`, indexed by [`voxel_index`]. A face
     /// that fewer than two runs light keeps no border levels.
     pub fn of<'a>(
         runs: impl IntoIterator<Item = (u16, &'a [u8])> + Clone,
-        occupancy: &Occupancy,
+        opaque: &Occupancy,
         precision: LightPrecision,
     ) -> Self {
         let mut faces: [Box<[FaceRun]>; 6] = Default::default();
@@ -254,7 +261,7 @@ impl BorderLevels {
                     for v in 0..CHUNK {
                         let (x, y, z) = face.voxel(u, v);
                         let level = levels[voxel_index(x, y, z)];
-                        if level == 0 || occupancy.is_solid(x, y, z) {
+                        if level == 0 || opaque.holds(x, y, z) {
                             continue;
                         }
                         lights = true;
@@ -326,11 +333,16 @@ fn run_level(light: &ChunkLight, face: Face, u: usize, v: usize, color: u16) -> 
 /// - An emissive voxel of `from` on the face could light the open voxel of
 ///   `to` across it sooner than the voxel light of `to` there says: see
 ///   [`emissive_reaches_sooner`].
+/// - At some pair of touching voxels, one holds a light filter with a colour
+///   and the other holds voxel light: see [`touches_colored_filter`].
+/// - At some pair of touching open voxels, the voxel of `from` holds sky
+///   light and the voxel of `to` holds sky light of a colour: see
+///   [`touches_colored_sky`].
 ///
 /// `sky_scale` is `None` with sky light off. `colors` is the emission table
-/// of the world where it holds a light colour other than white, and `None`
-/// in a white world. With `colors`, voxel light is compared run by run, each
-/// run with the run of the same light colour across the face.
+/// of the world where it is coloured, and `None` in a white world. With
+/// `colors`, voxel light is compared run by run, each run with the run of
+/// the same light colour across the face.
 pub(crate) fn could_reach_sooner<I>(
     from: &ChunkLight,
     to: &ChunkLight,
@@ -353,8 +365,8 @@ pub(crate) fn could_reach_sooner<I>(
             for v in 0..CHUNK {
                 let (fx, fy, fz) = face.voxel(u, v);
                 let (tx, ty, tz) = back.voxel(u, v);
-                if from.inputs.occupancy.is_solid(fx, fy, fz)
-                    || to.inputs.occupancy.is_solid(tx, ty, tz)
+                if from.inputs.opaque().holds(fx, fy, fz)
+                    || to.inputs.opaque().holds(tx, ty, tz)
                 {
                     continue;
                 }
@@ -376,8 +388,50 @@ pub(crate) fn could_reach_sooner<I>(
         _ => reaches(voxel_scale, |light| &light.voxel),
     };
     voxel
+        || colors.is_some() && touches_colored_filter(from, to, face)
         || emissive_reaches_sooner(from, to, face, voxel_scale, colors)
-        || sky_scale.is_some_and(|scale| reaches(scale, |light| &light.sky))
+        || sky_scale.is_some_and(|scale| {
+            reaches(scale, |light| &light.sky) || touches_colored_sky(from, to, face)
+        })
+}
+
+/// Whether, at some pair of touching open voxels on `face`, the voxel of
+/// `from` holds sky light and the voxel of `to` holds sky light whose colour
+/// isn't white.
+///
+/// A chunk keeps only the highest level of its three component runs of sky
+/// light, so the comparison of levels can't tell whether light from `from`
+/// would raise a dimmer component of `to`. Where the sky light of `to` is
+/// white, its components are all at its level, and the comparison of levels
+/// is exact. Elsewhere this counts the neighbour as reachable whenever
+/// `from` holds sky light beside it, which overestimates near light filters
+/// with a colour.
+fn touches_colored_sky(from: &ChunkLight, to: &ChunkLight, face: Face) -> bool {
+    if to.sky_color == ChunkColor::White {
+        return false;
+    }
+    if let ChunkLevels::Uniform(0) = from.sky {
+        return false;
+    }
+    let back = face.opposite();
+    for u in 0..CHUNK {
+        for v in 0..CHUNK {
+            let (fx, fy, fz) = face.voxel(u, v);
+            let (tx, ty, tz) = back.voxel(u, v);
+            if from.inputs.opaque().holds(fx, fy, fz)
+                || to.inputs.opaque().holds(tx, ty, tz)
+            {
+                continue;
+            }
+            if from.sky.at(fx, fy, fz) > 0
+                && to.sky.at(tx, ty, tz) > 0
+                && to.sky_color.packed_at(tx, ty, tz) != WHITE
+            {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// Whether, at some pair of touching open voxels on `face`, a run of `from`
@@ -402,8 +456,8 @@ fn runs_reach_sooner(
         for v in 0..CHUNK {
             let (fx, fy, fz) = face.voxel(u, v);
             let (tx, ty, tz) = back.voxel(u, v);
-            if from.inputs.occupancy.is_solid(fx, fy, fz)
-                || to.inputs.occupancy.is_solid(tx, ty, tz)
+            if from.inputs.opaque().holds(fx, fy, fz)
+                || to.inputs.opaque().holds(tx, ty, tz)
             {
                 continue;
             }
@@ -419,6 +473,49 @@ fn runs_reach_sooner(
                 ),
             };
             if reaches {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Whether, at some pair of touching voxels on `face`, one holds a light
+/// filter with a colour and the other holds voxel light.
+///
+/// Light that meets such a filter can hand off to the component runs, which
+/// run apart from the run that brought it. Comparing runs of the same light
+/// colour across the face can then miss a change, so the comparison counts
+/// the filter as reachable whenever the voxel across from it is lit. This
+/// only decides whether the neighbour relights, so it may relight more than
+/// it needs to near coloured filters, never less.
+///
+/// It looks only at chunks that hold such a filter, so it costs nothing in a
+/// world whose filters have no colour.
+fn touches_colored_filter(from: &ChunkLight, to: &ChunkLight, face: Face) -> bool {
+    fn colored(light: &ChunkLight) -> Option<&LightFilters> {
+        light
+            .inputs
+            .filters
+            .as_deref()
+            .filter(|filters| filters.any_colored())
+    }
+    let (from_filters, to_filters) = (colored(from), colored(to));
+    if from_filters.is_none() && to_filters.is_none() {
+        return false;
+    }
+    let back = face.opposite();
+    for u in 0..CHUNK {
+        for v in 0..CHUNK {
+            let (fx, fy, fz) = face.voxel(u, v);
+            let (tx, ty, tz) = back.voxel(u, v);
+            let from_lit = from.voxel.at(fx, fy, fz) > 0;
+            let to_lit = to.voxel.at(tx, ty, tz) > 0;
+            let in_from =
+                from_filters.is_some_and(|filters| filters.holds_colored(fx, fy, fz));
+            let in_to =
+                to_filters.is_some_and(|filters| filters.holds_colored(tx, ty, tz));
+            if in_to && from_lit || in_from && to_lit {
                 return true;
             }
         }
@@ -456,7 +553,7 @@ fn emissive_reaches_sooner<I>(
             return false;
         };
         let (tx, ty, tz) = back.voxel(u, v);
-        if to.inputs.occupancy.is_solid(tx, ty, tz) {
+        if to.inputs.opaque().holds(tx, ty, tz) {
             return false;
         }
         let Some(start) = scale.start(scale.precision().of_whole(voxel.level())) else {

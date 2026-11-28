@@ -192,6 +192,54 @@ fn an_exposed_emissive_voxel_forces_a_slot() {
     assert_eq!(byte_at(&bytes, IVec3::ZERO, lamp), 0xF0 | 1);
 }
 
+/// A crystal of clear glass emitting light at level 1, which lights no voxel
+/// around it.
+const FAINT_CRYSTAL: u8 = 5;
+
+/// [`ground`] with `stones` and `crystals` set in it, the crystals of
+/// [`FAINT_CRYSTAL`].
+fn ground_with_crystals(stones: Vec<IVec3>, crystals: Vec<IVec3>) -> LampWorld {
+    let ground = ground(Vec::new());
+    let below = ground.scene.clone();
+    LampWorld {
+        scene: Arc::new(move |p| {
+            if crystals.contains(&p) {
+                WorldVoxel::Solid(FAINT_CRYSTAL)
+            } else if stones.contains(&p) {
+                WorldVoxel::Solid(STONE)
+            } else {
+                below(p)
+            }
+        }),
+        emissive: vec![(FAINT_CRYSTAL, Emission::level(1.0))],
+        translucent: vec![(FAINT_CRYSTAL, Translucency::blended())],
+        ..ground
+    }
+}
+
+#[test]
+fn the_cell_of_an_emissive_crystal_reads_its_glow_and_no_sky_in_a_chunk_with_no_opaque_voxel(
+) {
+    // The chunk above the ground holds only air and the crystal, whose light
+    // at level 1 lights nothing, so only the crystal can call for a slot.
+    let crystal = IVec3::new(16, 40, 16);
+    let mut app = app(ground_with_crystals(Vec::new(), vec![crystal]));
+    run_until_shown(&mut app, &[IVec3::Y]);
+    let bytes = slot_bytes(&mut app, IVec3::Y);
+    assert_eq!(byte_at(&bytes, IVec3::Y, crystal), 0xF0 | 1);
+}
+
+#[test]
+fn a_face_across_a_chunk_border_from_an_emissive_crystal_reads_its_glow_in_the_shell() {
+    // The stone at x = 31 faces the crystal at x = 32, in the chunk beside.
+    let crystal = IVec3::new(32, 1, 16);
+    let stone = IVec3::new(31, 1, 16);
+    let mut app = app(ground_with_crystals(vec![stone], vec![crystal]));
+    run_until_shown(&mut app, &[IVec3::ZERO, IVec3::X]);
+    let bytes = slot_bytes(&mut app, IVec3::ZERO);
+    assert_eq!(byte_at(&bytes, IVec3::ZERO, crystal), 0xF0 | 1);
+}
+
 #[test]
 fn an_unloaded_neighbour_never_forces_a_slot() {
     let _holding = Hold::exclusive();
@@ -457,7 +505,7 @@ fn a_one_colour_chunk_with_a_slot_sets_bit_29_and_its_entry_holds_its_colour() {
     assert_ne!(orange, 0);
     let route = app.world().resource::<LightRoute<LampWorld>>();
     assert_eq!(route.queued_entry(tag & 0xFF_FFFF), Some(orange));
-    assert_eq!(color_textures(&app), vec![UVec3::new(16, 8, 8)]);
+    assert_eq!(color_textures(&app), vec![UVec3::new(16, 8, 16)]);
 }
 
 #[test]

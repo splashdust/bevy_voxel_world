@@ -142,7 +142,7 @@ use bevy::tasks::{AsyncComputeTaskPool, Task};
 use futures_lite::future;
 
 use super::census::{Cause, ChangeCensus};
-use super::coarse::{emission_changed, CoarseSolved};
+use super::coarse::{materials_changed, CoarseSolved};
 use super::color::{unpack, EmissionTable};
 use super::faces::{could_reach_sooner, Face};
 use super::fill::open_cells;
@@ -164,7 +164,7 @@ use super::view::{
     ENTRY,
 };
 use super::{LightSettings, SolvedLight, TaskLight};
-use crate::chunk::{ChunkKey, CHUNK_SIZE_U};
+use crate::chunk::{ChunkData, ChunkKey, CHUNK_SIZE_U};
 use crate::chunk_lifecycle::{ChunkState, ChunkStateOf};
 use crate::chunk_map::ChunkMap;
 use crate::configuration::VoxelWorldConfig;
@@ -279,7 +279,8 @@ struct LandedCoarse<I> {
     /// The levels that its tag holds without a slot, as in a texel, with the
     /// light colour of its tag.
     levels: LightLevels,
-    /// The solid materials its cells hold, as its solve noted them.
+    /// The materials its light read, as its solve noted them: see
+    /// [`CoarseSolved::materials`].
     materials: Box<[I]>,
 }
 
@@ -342,6 +343,10 @@ pub(crate) struct LightWork<C: VoxelWorldConfig> {
     pub tracks_fill: bool,
     running: Vec<Running>,
     landing: VecDeque<Landing>,
+    /// The voxels each world chunk task in `landing` published, by entity,
+    /// for a landing to read its inputs again from if the light filters of
+    /// the world changed since its task started: see [`refilter_landing`].
+    published: HashMap<Entity, ChunkData<C::MaterialIndex>>,
     /// Relit light of chunks being re-meshed, held until their new mesh
     /// lands, by grid key.
     held: HashMap<GridKey, Landing>,
@@ -406,6 +411,7 @@ impl<C: VoxelWorldConfig> Default for LightWork<C> {
             fill_touched: Vec::new(),
             tracks_fill: false,
             running: Vec::new(),
+            published: HashMap::new(),
             landing: VecDeque::new(),
             held: HashMap::new(),
             kept_landing: Vec::new(),
@@ -461,15 +467,24 @@ impl<C: VoxelWorldConfig> LightWork<C> {
     /// Queues the light a chunk task solved for the chunk `entity` with
     /// `key`, to land with the chunk's voxels. It replaces any light a chunk
     /// task solved for the chunk that hasn't landed yet.
+    ///
+    /// A world chunk keeps `data`, the voxels its task published, until its
+    /// light lands. The chunk map makes those voxels readable only later in
+    /// the frame, and a change of the light filters before the light lands
+    /// reads the inputs of the chunk again from them.
     pub fn arrive(
         &mut self,
         key: GridKey,
         entity: Entity,
         solved: SolvedLight<C::MaterialIndex>,
+        data: &ChunkData<C::MaterialIndex>,
     ) {
         match solved {
             SolvedLight::Level0(solved) => {
                 self.meshed.insert(entity, solved.edit_frame);
+                if key.is_world() {
+                    self.published.insert(entity, data.clone());
+                }
                 self.arrive_level_0(key, entity, solved)
             }
             SolvedLight::Kept(kept) => {
@@ -490,6 +505,16 @@ impl<C: VoxelWorldConfig> LightWork<C> {
         self.coarse.get(&entity).map(|landed| landed.levels)
     }
 
+    /// Returns how many coarse chunks whose light has landed noted
+    /// `material`.
+    #[cfg(test)]
+    pub fn coarse_noting(&self, material: C::MaterialIndex) -> usize {
+        self.coarse
+            .values()
+            .filter(|landed| landed.materials.contains(&material))
+            .count()
+    }
+
     /// Queues every coarse chunk whose light has landed to be solved again
     /// from its published voxels, after a change of precision.
     ///
@@ -507,9 +532,9 @@ impl<C: VoxelWorldConfig> LightWork<C> {
     }
 
     /// Queues every coarse chunk whose light has landed to be solved again
-    /// from its published voxels, if it holds a material whose entry in the
-    /// emissive list differs between `old` and `new`, in level or in light
-    /// colour.
+    /// from its published voxels, if its light read a material that `old`
+    /// and `new` treat differently: one whose entry in the emissive list
+    /// differs in level or in light colour, or whose light filter differs.
     ///
     /// The old light of each chunk shows until its new light lands. A coarse
     /// chunk whose light is still to land, or which is queued or being solved
@@ -526,7 +551,7 @@ impl<C: VoxelWorldConfig> LightWork<C> {
             .chain(self.coarse_running.iter().map(|(_, entity, _)| *entity))
             .collect();
         for (entity, landed) in &self.coarse {
-            if !waiting.contains(entity) && emission_changed(&landed.materials, old, new)
+            if !waiting.contains(entity) && materials_changed(&landed.materials, old, new)
             {
                 self.coarse_queue.push((landed.key, *entity));
             }
@@ -1448,6 +1473,7 @@ impl<C: VoxelWorldConfig> LightWork<C> {
         hinted_air: impl Fn(IVec3) -> bool,
     ) -> Option<(GridKey, Left)> {
         self.landing.retain(|landing| landing.entity != entity);
+        self.published.remove(&entity);
         self.held.retain(|_, landing| landing.entity != entity);
         self.kept_landing.retain(|(_, held, _)| *held != entity);
         self.meshed.remove(&entity);
@@ -1878,9 +1904,10 @@ impl<C: VoxelWorldConfig> Relights<C> {
             let levels = LightLevels::of_steps(sky, voxel, solved.precision)
                 .with_voxel_color(unpack(solved.color.tag));
             // Whether the light was solved before a change of precision, or
-            // before a change to the emission of a material the chunk holds.
+            // before a change to the emission or the light filter of a
+            // material the light of the chunk read.
             let stale = solved.precision != settings.task.precision
-                || emission_changed(&solved.materials, &solved.settings, &settings.task);
+                || materials_changed(&solved.materials, &solved.settings, &settings.task);
             work.coarse.insert(
                 entity,
                 LandedCoarse {
@@ -1904,7 +1931,7 @@ impl<C: VoxelWorldConfig> Relights<C> {
                     solved.levels,
                     solved.precision,
                     solved.bytes,
-                    solved.color,
+                    [solved.color, solved.sky_color],
                 );
             }
         }
@@ -1957,6 +1984,11 @@ impl<C: VoxelWorldConfig> Relights<C> {
         let mut record = probes.is_some().then(|| settings.record.lock().unwrap());
         while let Some(mut landing) = work.landing.pop_front() {
             let (key, entity, source) = (landing.key, landing.entity, landing.source);
+            let published = if source == Source::ChunkTask {
+                work.published.remove(&entity)
+            } else {
+                None
+            };
             if work.is_stale_task(&landing, &settings.view) {
                 continue;
             }
@@ -1977,15 +2009,23 @@ impl<C: VoxelWorldConfig> Relights<C> {
             if alive {
                 // Only the world's chunks have sky probes and a sky record.
                 let world = world_position(&key);
+                let refiltered = source == Source::ChunkTask
+                    && landing.solved.generation < settings.task.filter_generation;
+                if let (true, Some(data)) = (refiltered, &published) {
+                    refilter_landing(&mut landing.solved, data, &settings.task);
+                }
+                let old_filters = refiltered && world.is_some();
                 if source == Source::ChunkTask
-                    && landing.solved.generation < settings.task.sky_generation
+                    && (landing.solved.generation < settings.task.sky_generation
+                        || old_filters)
                 {
                     // The task worked out its direct sky under the old sky
-                    // rule, so it is worked out again under the new one.
+                    // rule or the old light filters, so it is worked out
+                    // again under the new ones.
                     let padding = chunk_map
                         .get_read_lock()
                         .get_in(&key)
-                        .map(padding_row)
+                        .map(|data| padding_row(data, &settings.task.filters))
                         .or(landing.solved.sky.take().map(|found| found.open))
                         .unwrap_or([!0; CHUNK_SIZE_U as usize]);
                     landing.solved.sky = None;
@@ -1993,12 +2033,14 @@ impl<C: VoxelWorldConfig> Relights<C> {
                         (Some(probes), Some(record), Some(position)) => {
                             let own = landing.solved.own_edits;
                             if edits.edit_stamp(position) == own {
-                                let occupancy = &landing.solved.light.inputs.occupancy;
-                                let open =
-                                    record.keeps_cells().then(|| open_cells(occupancy));
+                                let inputs = &landing.solved.light.inputs;
+                                let open = record
+                                    .keeps_cells()
+                                    .then(|| open_cells(inputs.solid()));
                                 record.insert(
                                     position,
-                                    &occupancy.solid_columns(),
+                                    &inputs.opaque().columns_along_y(),
+                                    inputs.column_filters(),
                                     open,
                                     own,
                                 );
@@ -2023,6 +2065,7 @@ impl<C: VoxelWorldConfig> Relights<C> {
                             sky: light.sky.clone(),
                             voxel: light.voxel.clone(),
                             color: light.color.clone(),
+                            sky_color: light.sky_color.clone(),
                             borders: light.borders.clone(),
                             precision: light.precision,
                         });
@@ -2288,6 +2331,41 @@ enum Queue {
     Settings,
 }
 
+/// Gives the light `solved` of a chunk task the inputs of its published
+/// voxels under `settings`, for a task that started before the light filters
+/// of the world changed. A sub-grid chunk publishes its voxel edits over air,
+/// so its inputs come out as its edits give them.
+///
+/// The inputs are read again from `data`, the voxels the task published, at
+/// a cost that grows with the voxels of the chunk. Such tasks are only those
+/// running at the change, so the cost stays within the tasks the pool runs
+/// at once. The light itself stays as the task solved it. It was solved
+/// under older settings, so the chunk relights as it lands.
+fn refilter_landing<I: Copy + PartialEq>(
+    solved: &mut Solved,
+    data: &ChunkData<I>,
+    settings: &super::solver::LightTaskSettings<I>,
+) {
+    let light = &solved.light;
+    let (inputs, _) = super::inputs::LightInputs::of(
+        data,
+        &settings.emission,
+        &settings.filters,
+        light.inputs.columns.clone(),
+    );
+    // Light on other inputs than its seeds were found for.
+    solved.fill_seeds = None;
+    solved.light = Arc::new(ChunkLight {
+        inputs: Arc::new(inputs),
+        sky: light.sky.clone(),
+        voxel: light.voxel.clone(),
+        color: light.color.clone(),
+        sky_color: light.sky_color.clone(),
+        borders: light.borders.clone(),
+        precision: light.precision,
+    });
+}
+
 /// Where relights find a chunk's voxels to look for its emissive voxels
 /// again: its published data and its voxel edits.
 struct Rescans<'a, C: VoxelWorldConfig> {
@@ -2405,6 +2483,7 @@ fn rebase(landing: &mut Landing, view: &LightView) {
         sky: light.sky.clone(),
         voxel: light.voxel.clone(),
         color: light.color.clone(),
+        sky_color: light.sky_color.clone(),
         borders: light.borders.clone(),
         precision: light.precision,
     });

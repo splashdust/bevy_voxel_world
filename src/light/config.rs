@@ -154,10 +154,23 @@ use bevy::reflect::Reflect;
 /// [`wasm_relight_budget`](Self::wasm_relight_budget) each frame. At most one
 /// sky probe starts per frame. So a big edit costs time instead of a hitch.
 /// The light of a single voxel edit still lands as quickly as on native: see
-/// [Voxel edits](#voxel-edits). A chunk with emissive voxels of two or more
-/// light colours within voxel reach solves once for each colour, so its
-/// relight uses up the budget faster. A big edit among coloured light then
-/// lands over more frames.
+/// [Voxel edits](#voxel-edits).
+///
+/// Some relights use up the budget faster, so a big edit among them lands
+/// over more frames:
+///
+/// - A chunk with emissive voxels of two or more light colours within voxel
+///   reach solves voxel light once for each colour.
+/// - A chunk within sky reach of a
+///   [`LightFilter`](crate::prelude::LightFilter) with a colour, or below
+///   one, solves sky light three times, once for each colour component.
+///
+/// Translucent materials draw on WebGL2 as on native, with no setting of
+/// their own. WebGL2 can't run order-independent transparency, so
+/// [`BlendedOrder::OrderIndependent`](crate::prelude::BlendedOrder::OrderIndependent)
+/// draws as [`BlendedOrder::Sorted`](crate::prelude::BlendedOrder::Sorted)
+/// there. At most one chunk starts sorting its blended faces again each
+/// frame, nearest the camera first.
 ///
 /// A WASM application should choose a [`sky_reach`](Self::sky_reach) of 16.
 /// It is the largest reach at which each row of voxels that sky light spreads
@@ -178,10 +191,23 @@ use bevy::reflect::Reflect;
 /// material and its camera. A pipeline over the limit fails to build, and the
 /// default render error handler of Bevy then quits the app.
 ///
-/// Light colour works on WebGL2 too. To keep the light of a world white
-/// there, return white emissions from
-/// [`emissive_materials`](crate::prelude::VoxelWorldConfig::emissive_materials)
-/// under `cfg(target_arch = "wasm32")`:
+/// Light colour works on WebGL2 too, from emissive voxels and from light
+/// filters. Both take colour slots, from one pool. At the WebGL2 minimum of
+/// 256 texels a side, that pool holds at most 64 colour slots, though browsers
+/// usually give more. When the pool runs out, the chunks farthest from the
+/// cameras give theirs up, and each shows its most common light colour on
+/// every face.
+///
+/// To keep the light of a world white on WebGL2, drop the colours under
+/// `cfg(target_arch = "wasm32")`:
+///
+/// - return white emissions from
+///   [`emissive_materials`](crate::prelude::VoxelWorldConfig::emissive_materials);
+/// - drop `with_color` from the light filters of
+///   [`translucent_materials`](crate::prelude::VoxelWorldConfig::translucent_materials).
+///
+/// The crate doesn't do this itself. White sky light also saves the three
+/// solves of sky light.
 ///
 /// ```
 /// # use bevy::prelude::*;
@@ -196,6 +222,13 @@ use bevy::reflect::Reflect;
 ///     #[cfg(not(target_arch = "wasm32"))]
 ///     let torch = torch.with_color(LinearRgba::rgb(1.0, 0.6, 0.2));
 ///     vec![(3, torch)]
+/// }
+///
+/// fn translucent_materials(&self) -> Vec<(u8, Translucency)> {
+///     let red_glass = LightFilter::dim(0.0);
+///     #[cfg(not(target_arch = "wasm32"))]
+///     let red_glass = red_glass.with_color(Color::srgb(1.0, 0.5, 0.5));
+///     vec![(4, Translucency::blended().with_light_filter(red_glass))]
 /// }
 /// # }
 /// ```
@@ -613,41 +646,64 @@ fn first_warning_for(name: &str) -> bool {
     true
 }
 
-/// What sky a sub-grid's faces show, from
+/// What sky the faces of a sub-grid show, from
 /// [`LightPropagation::sub_grid_sky`].
 ///
-/// A sub-grid's voxels never shade the world's light, so the world's sky
-/// and lamps alone light a closed cabin's inside as brightly as the open air
-/// around it.
+/// The voxels of a sub-grid never shade the light of the world, so the sky
+/// and lamps of the world alone light the inside of a closed cabin as
+/// brightly as the open air around it.
 #[cfg(feature = "sub_grids")]
 #[derive(Reflect, Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum SubGridSky {
-    /// The world's sky, capped by the sub-grid's enclosure. A voxel of the
-    /// sub-grid has direct sky where any of the six lines along the
-    /// sub-grid's axes from it leaves the sub-grid without meeting one of its
-    /// voxels, and sky spreads from there with the world's `sky_reach`,
-    /// `precision` and `shape`. So a closed cabin is dark inside under an
+    /// The sky of the world, capped by the enclosure of the sub-grid. A voxel
+    /// of the sub-grid has direct sky where any of the six lines along the
+    /// axes of the sub-grid from it leaves the sub-grid without meeting an
+    /// opaque voxel. Sky spreads from there with the `sky_reach`, `precision`
+    /// and `shape` of the world. So a closed cabin is dark inside under an
     /// open sky, and its doorway fades inward the way a cave mouth does.
     /// Which way up the sub-grid is changes nothing, so turning it solves
     /// nothing.
     ///
-    /// The enclosure caps the world's voxel light the same way, so a world
-    /// lamp outside a closed cabin lights its outside and not its inside.
-    /// The cap says how open a voxel is to the outside, not which way, so
-    /// light from a world lamp beside the cabin still shows under an opening
-    /// in its roof. With sky light off no enclosure is solved, and the
-    /// world's voxel light shows inside as it does under `World`.
+    /// A line passes translucent voxels, and their light filters drop and
+    /// colour it. The direct sky of a line through glass drops by the summed
+    /// drops of the filters on it, colour by colour, and for each colour the
+    /// best of the six lines of a voxel wins. So clear glass in a windscreen
+    /// lights the cabin under it as an opening would, and a voxel in line
+    /// with a side window has direct sky through it. A red windscreen lights
+    /// the cabin red at full strength, as a red roof lights a floor in the
+    /// world. A face shows the product of the sky light colour of the world
+    /// and that of the sub-grid, so a red windscreen under a blue window of
+    /// the world shows light that passed both. The voxel light of the
+    /// sub-grid takes the colour of the filters it passes, as in the world.
     ///
-    /// It costs memory and edit time. Each sub-grid keeps a record of which
-    /// of its lines hold a voxel, which grows with its chunks. A voxel edit
-    /// also follows the three lines through each edited voxel across the
-    /// sub-grid, and relights the chunks around the voxels whose direct sky
-    /// it changed, which can lie far from the edit.
+    /// The enclosure caps the voxel light of the world the same way, so a
+    /// world lamp outside a closed cabin lights its outside and not its
+    /// inside. The cap says how open a voxel is to the outside, not which
+    /// way, so light from a world lamp beside the cabin still shows under an
+    /// opening in its roof. Where the enclosure caps the voxel light of the
+    /// world, it also tints that light by the sky light colour of the
+    /// sub-grid. So a world lamp beside a car with a red windscreen lights
+    /// the cabin red. With sky light off no enclosure is solved, and the
+    /// voxel light of the world shows inside as it does under `World`.
+    ///
+    /// It costs memory and edit time:
+    ///
+    /// - Each sub-grid keeps a record of which of its lines hold an opaque
+    ///   voxel, and the drops of the lines holding a light filter. The
+    ///   record grows with the chunks of the sub-grid, and with its lines
+    ///   through filters.
+    /// - A voxel edit follows the three lines through each edited voxel
+    ///   across the sub-grid. It relights the chunks around the voxels whose
+    ///   direct sky it changed, which can lie far from the edit.
+    /// - A change of a light filter rebuilds the records of the sub-grids
+    ///   holding a translucent voxel from their voxel edits.
     #[default]
     Enclosed,
-    /// The world's light alone, wherever the sub-grid is, inside or out. A
-    /// cabin's inside is as bright as the air around it, from the world's
-    /// sky and its lamps. Nothing is kept or solved for enclosure.
+    /// The light of the world alone, wherever the sub-grid is, inside or
+    /// out. The inside of a cabin is as bright as the air around it, from
+    /// the sky and the lamps of the world. Nothing is kept or solved for
+    /// enclosure. Light filters of the sub-grid drop and colour its own
+    /// voxel light only.
     World,
 }
 
@@ -930,6 +986,19 @@ pub struct LightLook {
     ///
     /// Shows on the next frame, for one uniform write. Defaults to `false`.
     pub tinted_glow: bool,
+    /// Whether the reflections of an environment map take the colour of the
+    /// sky light on a face, as its diffuse light does.
+    ///
+    /// On, a polished floor under green glass reflects green, and a pane of
+    /// coloured glass keeps its colour under an environment map. Off, the
+    /// reflections of the environment map stay white. Only a world with a
+    /// light filter of some colour, seen by a camera with an
+    /// `EnvironmentMapLight`, pays for the tint. There, each face with a sky
+    /// light colour other than white samples the environment map once more,
+    /// so the cost grows with the pixels of those faces on screen.
+    ///
+    /// Shows on the next frame, for one uniform write. Defaults to `true`.
+    pub tinted_reflections: bool,
     /// What the mesh's ambient occlusion darkens.
     ///
     /// Shows on the next frame, for one uniform write. Defaults to
@@ -953,6 +1022,7 @@ impl Default for LightLook {
             voxel_brightness: 1000.0,
             emissive_glow: 6.0,
             tinted_glow: false,
+            tinted_reflections: true,
             ao: LightAo::default(),
             minimum_brightness: 0.0,
         }
@@ -1136,16 +1206,37 @@ impl LevelCurve {
 /// Where Bevy's directional lights shine.
 #[derive(Reflect, Clone, PartialEq, Debug, Default)]
 pub enum SunGate {
-    /// Only where a voxel has direct sky, so the sun never shines through rock
-    /// that hasn't spawned.
+    /// Only where a voxel has direct sky at full strength, so the sun never
+    /// shines through rock that hasn't spawned.
     ///
-    /// Bevy's shadow map holds only the chunks that have spawned, and by
-    /// default chunks spawn around the camera and in view, so rock out of view
-    /// casts no shadow and the shadow map would let the sun into caves. Direct
-    /// sky is worked out from the world's voxels instead. Since sky light falls
-    /// straight down, the sun stops at an overhang's drip line, however the
-    /// sun is tilted, and ground under the overhang gets only spreading sky
-    /// light.
+    /// The shadow map of Bevy holds only the chunks that have spawned. By
+    /// default chunks spawn around the camera and in view, so rock out of
+    /// view casts no shadow, and the shadow map would let the sun into caves.
+    /// Direct sky is worked out from the voxels of the world instead. Since
+    /// sky light falls straight down, the sun stops at the drip line of an
+    /// overhang, however the sun is tilted. Ground under the overhang gets
+    /// only spreading sky light.
+    ///
+    /// # Under translucent materials
+    ///
+    /// Direct sky falls through translucent materials, at full strength less
+    /// the drops of their light filters. So clear glass, and coloured glass
+    /// that doesn't dim, let the sun through, while any light filter that
+    /// dims shuts the sun below it. Under filters that dim, that shows in
+    /// three ways:
+    ///
+    /// - Straight below a canopy of leaves, the sun is shut off in a hard
+    ///   footprint of the canopy, beside the shadow the canopy casts. Under
+    ///   a sun that isn't overhead, leaves then shade the ground twice.
+    /// - Sunlit leaves get a dark rim where sky light dimmed by the leaves
+    ///   beside them shuts the sun. At `LightFilter::dim(2.0)` the rim is
+    ///   plain, and at `dim(1.0)` faint.
+    /// - Water at `dim(0.2)` shuts the sun from two voxels down, where the
+    ///   drops of the water first take sky light below full strength, so
+    ///   the bed of a lake is dark.
+    ///
+    /// To keep a white sun from passing coloured glass, give the glass a
+    /// small dim.
     #[default]
     DirectSkyOnly,
     /// Scaled by the sky light level through this curve, from 0, no sun, to

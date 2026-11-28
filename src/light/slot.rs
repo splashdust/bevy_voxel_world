@@ -8,18 +8,47 @@
 //! those faces, as [`across`], whenever the light of either chunk changes. A
 //! neighbour that isn't loaded shows them nothing.
 //!
-//! The faces of a chunk read light from the open voxels in front of them.
-//! Those are the voxels of the chunk itself, and, through the shell of its
-//! slot, the border voxels of its six face neighbours. A chunk needs a slot
-//! unless every open voxel touching one of its solid voxels by a face, an
-//! edge or a corner holds one sky light level, one voxel light level and one
-//! light colour. Edges and corners count because a face off the voxel grid,
-//! from a mesher other than cubes, reads the voxels around it and not only
-//! the one in front.
+//! The faces of a chunk read light from the voxels in front of them. Those
+//! are the voxels of the chunk itself, and, through the shell of its slot,
+//! the border voxels of its six face neighbours. A chunk needs a slot unless
+//! every voxel that isn't opaque, touching one of its solid voxels by a face,
+//! an edge or a corner, holds one sky light level, one voxel light level and
+//! one light colour. Edges and corners count because a face off the voxel
+//! grid, from a mesher other than cubes, reads the voxels around it and not
+//! only the one in front.
+//!
+//! A translucent voxel holds the light leaving it, as an open voxel does. So
+//! an opaque face behind glass reads the light that passed the glass, and a
+//! face of the glass reads the air in front of it. Only an opaque voxel
+//! writes 0 to its texel, and the shader reads a cell holding light as it
+//! reads air.
+//!
+//! # The lamp marker
 //!
 //! A chunk with an emissive voxel touching an open voxel always needs a slot.
 //! Only a slot holds the cell of the emissive voxel itself, which makes its
-//! faces glow.
+//! faces glow. That cell holds the lamp marker of [`put_lamp`]: the top level
+//! in its voxel half, which no other voxel holds, and the level of the
+//! emissive voxel in its sky half. The shader reads a cell with the top
+//! level in its voxel half as no sky light, and the sky half as voxel light.
+//! The smooth reads of a face blend that cell with the cells beside it, as
+//! they blend any others.
+//!
+//! An emissive translucent voxel, such as a glowing crystal, holds the
+//! marker too. So a face that reads the cell of the crystal reads no sky
+//! light and the level of the crystal as voxel light, though sky light and
+//! the light of other sources pass through the crystal. The opaque face
+//! behind a crystal is such a face, whether the crystal lies in its own
+//! chunk or across a face of it, in the shell. A wider texel could keep the
+//! glow and the light passing the crystal apart, but it would double the
+//! memory of every slot in every lit world. A table of emission per material
+//! in the shader would need every custom material to carry it.
+//!
+//! In a world with a light filter of some colour, a chunk whose faces see
+//! sky light of a colour other than white needs a slot too, since a tag with
+//! no slot has no room for a sky light colour. A chunk whose faces see more
+//! than one sky light colour also takes a colour slot of sky light colour,
+//! laid out as the colour slot of light colours is.
 //!
 //! # Formats
 //!
@@ -45,7 +74,7 @@ use bevy::platform::hash::FixedHasher;
 use bevy::prelude::*;
 use bevy::render::render_resource::TextureFormat;
 
-use super::color::ChunkColor;
+use super::color::{ChunkColor, WHITE};
 use super::config::LightPrecision;
 use super::faces::Face;
 use super::inputs::{EmissiveVoxel, LightInputs, Occupancy};
@@ -127,8 +156,9 @@ pub(crate) fn texel_levels(sky: u8, voxel: u8, precision: LightPrecision) -> Lig
 }
 
 /// Writes the marker of a lamp at the whole level `level` into the texel at
-/// `texel`: the top level, which no open voxel holds, in its voxel half, and
-/// its level in its sky half, which a solid never uses.
+/// `texel`: the top level, which no other voxel holds, in its voxel half, and
+/// its level in its sky half. An emissive voxel gives up its sky light for
+/// the marker, even a translucent one that sky light passes through.
 pub(crate) fn put_lamp(
     bytes: &mut [u8],
     texel: usize,
@@ -218,6 +248,11 @@ pub(crate) struct FacesSee {
     /// coloured world read light colours. In any other world this is
     /// [`Seen::Nothing`].
     pub color: Seen<u16>,
+    /// The packed sky light colours of the sky light of these voxels. A voxel
+    /// with no sky light has no sky light colour, so it adds none. Only the
+    /// chunks of a world with a light filter of some colour read sky light
+    /// colours. In any other world this is [`Seen::Nothing`].
+    pub sky_color: Seen<u16>,
 }
 
 impl FacesSee {
@@ -227,20 +262,40 @@ impl FacesSee {
             voxel: self.voxel.join(other.voxel),
             lamp: self.lamp || other.lamp,
             color: self.color.join(other.color),
+            sky_color: self.sky_color.join(other.sky_color),
         }
     }
 
-    /// Whether the chunk needs a slot, which it does in any of three cases:
+    /// Whether the chunk needs a slot, which it does in any of four cases:
     ///
     /// - Its faces see more than one sky light level or voxel light level.
     /// - An emissive voxel of its own touches one of these voxels.
     /// - It needs a colour slot, since a chunk with a colour slot also takes
     ///   a slot.
+    /// - Its faces see a sky light colour other than white. A tag with no
+    ///   slot has no room for a sky light colour.
     pub fn needs_slot(&self) -> bool {
         self.lamp
             || self.sky == Seen::Mixed
             || self.voxel == Seen::Mixed
             || self.needs_color_slot()
+            || self.shows_sky_color()
+    }
+
+    /// Whether the faces of the chunk see a sky light colour other than
+    /// white.
+    pub fn shows_sky_color(&self) -> bool {
+        match self.sky_color {
+            Seen::Nothing => false,
+            Seen::One(color) => color != WHITE,
+            Seen::Mixed => true,
+        }
+    }
+
+    /// Whether the chunk needs a colour slot of sky light colour, which it
+    /// does when its faces see more than one sky light colour.
+    pub fn needs_sky_color_slot(&self) -> bool {
+        self.sky_color == Seen::Mixed
     }
 
     /// Whether the chunk needs a colour slot, which it does when its faces see
@@ -250,21 +305,33 @@ impl FacesSee {
     }
 }
 
-/// What a chunk's faces read from its own open voxels, given its `light`.
+/// Returns what the faces of a chunk read from its own open voxels, given
+/// its `light`.
+///
+/// The sky light colours come with the levels, at no cost where the sky
+/// light of the chunk is white. A world with no light filter of some colour
+/// then clears them on landing.
 pub(crate) fn own_faces_see(light: &ChunkLight) -> FacesSee {
-    let Occupancy::Mixed(solid) = &light.inputs.occupancy else {
+    let Some(touching) = in_front_of_faces(&light.inputs) else {
         return FacesSee::default();
     };
-    let touching = touching_open(solid);
+    let sky = seen_over(&light.sky, &touching);
     FacesSee {
-        sky: seen_over(&light.sky, &touching),
+        sky,
         voxel: seen_over(&light.voxel, &touching),
-        lamp: light
-            .inputs
-            .emissive
-            .iter()
-            .any(|lamp| touches_open(solid, lamp)),
+        lamp: match light.inputs.opaque() {
+            Occupancy::Mixed(opaque) => light
+                .inputs
+                .emissive
+                .iter()
+                .any(|lamp| touches_open(opaque, lamp)),
+            // Only a translucent voxel can be emissive in a chunk with no
+            // opaque voxel.
+            Occupancy::Open => !light.inputs.emissive.is_empty(),
+            Occupancy::Full => false,
+        },
         color: Seen::Nothing,
+        sky_color: sky_colors_seen(light, &touching, Some(sky)),
     }
 }
 
@@ -279,6 +346,10 @@ pub(crate) struct SlotParts {
     /// In a coloured world, the light colours of the voxels of the chunk
     /// itself.
     pub own_colors: Option<OwnColors>,
+    /// The bytes of the colour slot of sky light colour, with the shell at
+    /// 0: see [`sky_color_slot_bytes`]. A solve builds them only where the
+    /// voxels of the chunk itself see more than one sky light colour.
+    pub sky_color_bytes: Option<Box<[u8]>>,
     /// The border planes of the chunk, for the shells of its face neighbours.
     pub borders: Option<ChunkBorders>,
 }
@@ -311,8 +382,10 @@ pub(crate) fn plane_hash(plane: &ShellPlane) -> u64 {
 /// across its faces, each with its hash, indexed by [`Face`].
 ///
 /// Every face has a border plane. In a coloured world, every face also has
-/// a colour shell plane of border colours. The precision of the planes is
-/// that of the light they were built from.
+/// a colour shell plane of border colours. A chunk whose sky light holds a
+/// colour has a colour shell plane of its border sky light colours on every
+/// face as well. The precision of the planes is that of the light they were
+/// built from.
 ///
 /// A solve builds the planes off the main thread. Landing the light then
 /// hands them to the shells of the neighbours and compares hashes, and
@@ -321,6 +394,9 @@ pub(crate) struct ChunkBorders {
     pub precision: LightPrecision,
     pub levels: [BorderPlane; 6],
     pub colors: Option<[BorderPlane; 6]>,
+    /// The border sky light colours on each face, or `None` where the sky
+    /// light of the chunk is white, which every such plane then holds.
+    pub sky_colors: Option<[BorderPlane; 6]>,
 }
 
 thread_local! {
@@ -350,8 +426,8 @@ impl ChunkBorders {
             for_lamps_on(&light.inputs.emissive, face, |_, _, _| on = true);
             on
         });
-        let uniform = match (&light.inputs.occupancy, &light.sky, &light.voxel) {
-            (Occupancy::Solid, _, _) => Some((0, 0)),
+        let uniform = match (light.inputs.opaque(), &light.sky, &light.voxel) {
+            (Occupancy::Full, _, _) => Some((0, 0)),
             (_, ChunkLevels::Uniform(0), ChunkLevels::Uniform(0)) => Some((0, 0)),
             (Occupancy::Open, ChunkLevels::Uniform(sky), ChunkLevels::Uniform(voxel)) => {
                 Some((*sky, *voxel))
@@ -383,18 +459,28 @@ impl ChunkBorders {
             };
             Face::ALL.map(|face| {
                 if white && !lamps[face as usize] {
-                    WHITE_COLORS.with(BorderPlane::clone)
+                    white_colors()
                 } else {
                     BorderPlane::new(border_colors(light, face, lamp_color))
                 }
             })
         });
+        let sky_colors = (light.sky_color != ChunkColor::White).then(|| {
+            Face::ALL.map(|face| BorderPlane::new(border_sky_colors(light, face)))
+        });
         Self {
             precision: light.precision,
             levels,
             colors,
+            sky_colors,
         }
     }
+}
+
+/// Returns the colour shell plane that holds white throughout, built once on
+/// each thread and shared.
+pub(crate) fn white_colors() -> BorderPlane {
+    WHITE_COLORS.with(BorderPlane::clone)
 }
 
 /// What a solve in a coloured world works out about the light colours of the
@@ -442,11 +528,11 @@ pub(crate) fn own_colors_seen(
     light: &ChunkLight,
     lamp_color: impl Fn(u16) -> u16,
 ) -> Seen<u16> {
-    let Occupancy::Mixed(solid) = &light.inputs.occupancy else {
+    let Some(touching) = in_front_of_faces(&light.inputs) else {
         return Seen::Nothing;
     };
-    let seen = colors_seen(light, &touching_open(solid));
-    lamps_seen(light, solid, seen, lamp_color)
+    let seen = colors_seen(light, &touching);
+    lamps_seen(light, seen, lamp_color)
 }
 
 /// Returns the packed light colours of the voxel light of every open voxel
@@ -458,30 +544,33 @@ pub(crate) fn open_colors_seen(
     light: &ChunkLight,
     lamp_color: impl Fn(u16) -> u16,
 ) -> Seen<u16> {
-    let Some(open) = open_voxels(&light.inputs.occupancy) else {
+    let Some(open) = open_voxels(light.inputs.opaque()) else {
         return Seen::Nothing;
     };
     let seen = colors_seen(light, &open);
-    match &light.inputs.occupancy {
-        Occupancy::Mixed(solid) => lamps_seen(light, solid, seen, lamp_color),
-        _ => seen,
-    }
+    lamps_seen(light, seen, lamp_color)
 }
 
 /// Returns `seen` joined with the packed light colour of each emissive voxel
-/// touching an open voxel, in the chunk lit by `light` whose solid voxels are
-/// `solid`.
+/// touching an open voxel, in the chunk lit by `light`.
+///
+/// In a chunk with no opaque voxel, every emissive voxel is translucent and
+/// open itself, so each one counts.
 fn lamps_seen(
     light: &ChunkLight,
-    solid: &Plane,
     mut seen: Seen<u16>,
     lamp_color: impl Fn(u16) -> u16,
 ) -> Seen<u16> {
+    let opaque = match light.inputs.opaque() {
+        Occupancy::Mixed(opaque) => Some(opaque),
+        Occupancy::Open => None,
+        Occupancy::Full => return seen,
+    };
     for lamp in light.inputs.emissive.iter() {
         if seen == Seen::Mixed {
             break;
         }
-        if touches_open(solid, lamp) {
+        if opaque.is_none_or(|opaque| touches_open(opaque, lamp)) {
             seen = seen.join(Seen::One(lamp_color(lamp.material())));
         }
     }
@@ -501,6 +590,81 @@ pub(crate) fn colors_seen(light: &ChunkLight, voxels: &Plane) -> Seen<u16> {
         !matches!(light.color, ChunkColor::Mixed(_)) || seen == Seen::Mixed
     });
     seen
+}
+
+/// Returns the packed sky light colours of the sky light at the voxels set in
+/// `voxels`, in the chunk lit by `light`. A voxel with no sky light has no
+/// sky light colour, so it adds none.
+///
+/// `sky`, where given, is what the sky light of those voxels holds. It tells
+/// whether any of them has sky light without reading them again, which is
+/// all a chunk of white sky light needs. Otherwise the cost grows with the
+/// columns of the chunk, and with the voxels it reads where the sky light
+/// colour of the chunk varies.
+pub(crate) fn sky_colors_seen(
+    light: &ChunkLight,
+    voxels: &Plane,
+    sky: Option<Seen>,
+) -> Seen<u16> {
+    let white = light.sky_color == ChunkColor::White;
+    match sky {
+        Some(Seen::Nothing | Seen::One(0)) => return Seen::Nothing,
+        Some(_) if white => return Seen::One(WHITE),
+        _ => {}
+    }
+    let lit = lit_voxels(&light.sky, voxels, None);
+    if white {
+        return match lit.iter().any(|column| *column != 0) {
+            true => Seen::One(WHITE),
+            false => Seen::Nothing,
+        };
+    }
+    let mut seen = Seen::Nothing;
+    for_each_voxel(&lit, |x, y, z| {
+        seen = seen.join(Seen::One(light.sky_color.packed_at(x, y, z)));
+        // A chunk held in one sky light colour has it at every lit voxel.
+        !matches!(light.sky_color, ChunkColor::Mixed(_)) || seen == Seen::Mixed
+    });
+    seen
+}
+
+/// Returns the packed sky light colours of every open voxel of the chunk lit
+/// by `light`. Unlike [`own_faces_see`], it reads open voxels far from any
+/// solid too.
+pub(crate) fn open_sky_colors_seen(light: &ChunkLight) -> Seen<u16> {
+    match open_voxels(light.inputs.opaque()) {
+        Some(open) => sky_colors_seen(light, &open, None),
+        None => Seen::Nothing,
+    }
+}
+
+/// Adds to `counts` how many of the voxels set in `voxels`, in the chunk lit
+/// by `light`, have sky light of each packed sky light colour.
+pub(crate) fn count_sky_colors(
+    light: &ChunkLight,
+    voxels: &Plane,
+    counts: &mut Vec<(u16, u32)>,
+) {
+    let lit = lit_voxels(&light.sky, voxels, None);
+    let mut add = |packed: u16, count: u32| match counts
+        .iter_mut()
+        .find(|(color, _)| *color == packed)
+    {
+        Some((_, counted)) => *counted += count,
+        None => counts.push((packed, count)),
+    };
+    match &light.sky_color {
+        ChunkColor::Mixed(_) => for_each_voxel(&lit, |x, y, z| {
+            add(light.sky_color.packed_at(x, y, z), 1);
+            false
+        }),
+        held => {
+            let count: u32 = lit.iter().map(|column| column.count_ones()).sum();
+            if count > 0 {
+                add(held.packed_at(0, 0, 0), count);
+            }
+        }
+    }
 }
 
 /// Calls `visit` with the x, y and z of each voxel set in `voxels`, and stops
@@ -592,9 +756,25 @@ fn lit_voxels(levels: &ChunkLevels, voxels: &Plane, level: Option<u8>) -> Box<Pl
     lit
 }
 
-/// The open voxels of a chunk touching one of its `solid` voxels by a face,
-/// an edge or a corner, as columns along z like `solid`'s.
-pub(crate) fn touching_open(solid: &Plane) -> Box<Plane> {
+/// Returns the voxels in front of the faces of the chunk with `inputs`, as
+/// columns along z like a [`Plane`]: those that aren't opaque and touch a
+/// solid voxel by a face, an edge or a corner. A translucent voxel beside an
+/// opaque one counts, since the face of the opaque voxel reads it. Returns
+/// `None` for a chunk with no such voxel.
+pub(crate) fn in_front_of_faces(inputs: &LightInputs) -> Option<Box<Plane>> {
+    let opaque = inputs.opaque();
+    match inputs.solid() {
+        Occupancy::Open => None,
+        _ if matches!(opaque, Occupancy::Full) => None,
+        Occupancy::Mixed(solid) => Some(touching_open(solid, opaque)),
+        Occupancy::Full => Some(touching_open(&[!0; CHUNK * CHUNK], opaque)),
+    }
+}
+
+/// Returns the voxels of a chunk outside `opaque` touching one of its
+/// `solid` voxels by a face, an edge or a corner, as columns along z like
+/// `solid`.
+fn touching_open(solid: &Plane, opaque: &Occupancy) -> Box<Plane> {
     let mut along_z: Box<Plane> = Box::new([0; CHUNK * CHUNK]);
     for (spread, column) in along_z.iter_mut().zip(solid.iter()) {
         *spread = column | column << 1 | column >> 1;
@@ -608,19 +788,21 @@ pub(crate) fn touching_open(solid: &Plane) -> Box<Plane> {
                     near |= along_z[nx + ny * CHUNK];
                 }
             }
-            touching[x + y * CHUNK] = near & !solid[x + y * CHUNK];
+            touching[x + y * CHUNK] = near & !opaque.column(x, y);
         }
     }
     touching
 }
 
-/// Whether the emissive voxel `lamp` touches an open voxel of its own chunk.
-fn touches_open(solid: &Plane, lamp: &EmissiveVoxel) -> bool {
+/// Whether the emissive voxel `lamp` touches a voxel outside `opaque` in its
+/// own chunk. A translucent `lamp` lies outside `opaque` itself, so it always
+/// does: the faces of the solid voxels around it read its cell.
+fn touches_open(opaque: &Plane, lamp: &EmissiveVoxel) -> bool {
     let (x, y, z) = (lamp.x() as usize, lamp.y() as usize, lamp.z() as usize);
     let around = ((0b111u64 << z) >> 1) as u32;
     (y.saturating_sub(1)..(y + 2).min(CHUNK)).any(|ny| {
         (x.saturating_sub(1)..(x + 2).min(CHUNK))
-            .any(|nx| !solid[nx + ny * CHUNK] & around != 0)
+            .any(|nx| !opaque[nx + ny * CHUNK] & around != 0)
     })
 }
 
@@ -675,7 +857,7 @@ pub(crate) fn slot_bytes(light: &ChunkLight) -> Box<[u8]> {
     for y in 0..CHUNK {
         for x in 0..CHUNK {
             let column = x + y * CHUNK;
-            let open = !light.inputs.occupancy.solid_column(x, y);
+            let open = !light.inputs.opaque().column(x, y);
             let row = 1 + (x + 1) * SIDE + (y + 1) * SIDE * SIDE;
             for shift in (0..CHUNK).step_by(8) {
                 let open_byte = (open >> shift) as usize & 0xFF;
@@ -818,7 +1000,7 @@ pub(crate) fn border_plane(
         return converted_border_plane(light, face, precision);
     }
     let mut plane = vec![0; PLANE_TEXELS * texel_bytes(precision)].into_boxed_slice();
-    let occupancy = &light.inputs.occupancy;
+    let opaque = light.inputs.opaque();
     let side = if face as usize & 1 == 1 { CHUNK - 1 } else { 0 };
     // Puts 8 texels from `sky` and `voxel`, which hold a level in each byte.
     // The first goes at `texel`, and each next one `step` texels further on.
@@ -838,7 +1020,7 @@ pub(crate) fn border_plane(
                     _ => (u, side),
                 };
                 let column = x + y * CHUNK;
-                let open = !occupancy.solid_column(x, y);
+                let open = !opaque.column(x, y);
                 for shift in (0..CHUNK).step_by(8) {
                     let open = (open >> shift) as usize & 0xFF;
                     let sky = levels(&light.sky, column, shift, open);
@@ -855,7 +1037,7 @@ pub(crate) fn border_plane(
             for y in 0..CHUNK {
                 let row = y * CHUNK;
                 let open = (0..CHUNK).fold(0u32, |open, x| {
-                    open | ((!occupancy.solid_column(x, y) >> side) & 1) << x
+                    open | ((!opaque.column(x, y) >> side) & 1) << x
                 });
                 let sky = gathered(&light.sky, row, side);
                 let voxel = gathered(&light.voxel, row, side);
@@ -886,7 +1068,7 @@ fn converted_border_plane(
 ) -> Box<ShellPlane> {
     let mut plane = vec![0; PLANE_TEXELS * texel_bytes(precision)].into_boxed_slice();
     let from = light.precision;
-    for_border_voxels(light, face, false, |texel, x, y, z| {
+    for_border_voxels(light, face, None, |texel, x, y, z| {
         let sky = precision.convert(light.sky.at(x, y, z), from);
         let voxel = precision.convert(light.voxel.at(x, y, z), from);
         put_texel(&mut plane, texel, sky, voxel, precision);
@@ -937,7 +1119,8 @@ fn row_levels(row: &Row, shift: usize, open: usize) -> u64 {
 
 /// Calls `visit` with each open voxel on `face` of the chunk lit by `light`,
 /// giving the texel of the voxel in a shell plane and its x, y and z. With
-/// `lit`, it skips the voxels that hold no voxel light.
+/// `lit`, the sky light or the voxel light of the chunk, it skips the voxels
+/// that hold none of that light.
 ///
 /// It reads the voxels of the chunk a column along z at a time. On the faces
 /// across z, each column holds one voxel of the face. On the other faces,
@@ -945,21 +1128,21 @@ fn row_levels(row: &Row, shift: usize, open: usize) -> u64 {
 fn for_border_voxels(
     light: &ChunkLight,
     face: Face,
-    lit: bool,
+    lit: Option<&ChunkLevels>,
     mut visit: impl FnMut(usize, usize, usize, usize),
 ) {
     let side = if face as usize & 1 == 1 { CHUNK - 1 } else { 0 };
-    let lit_in = |column: usize| match &light.voxel {
-        _ if !lit => !0,
-        ChunkLevels::Uniform(0) => 0,
-        ChunkLevels::Uniform(_) => !0,
-        ChunkLevels::Planes(planes) => {
+    let lit_in = |column: usize| match lit {
+        None => !0,
+        Some(ChunkLevels::Uniform(0)) => 0,
+        Some(ChunkLevels::Uniform(_)) => !0,
+        Some(ChunkLevels::Planes(planes)) => {
             planes.iter().fold(0, |lit, plane| lit | plane[column])
         }
     };
-    let occupancy = &light.inputs.occupancy;
+    let opaque = light.inputs.opaque();
     let mut column = |x: usize, y: usize, on_face: u32| {
-        let mut voxels = on_face & !occupancy.solid_column(x, y);
+        let mut voxels = on_face & !opaque.column(x, y);
         if voxels != 0 {
             voxels &= lit_in(x + y * CHUNK);
         }
@@ -1022,7 +1205,7 @@ pub(crate) fn color_slot_bytes(
     lamp_color: impl Fn(u16) -> u16,
 ) -> Box<[u8]> {
     let mut bytes = vec![0u8; SLOT_TEXELS * COLOR_TEXEL_BYTES].into_boxed_slice();
-    if let Some(open) = open_voxels(&light.inputs.occupancy) {
+    if let Some(open) = open_voxels(light.inputs.opaque()) {
         let lit = lit_voxels(&light.voxel, &open, None);
         for_each_voxel(&lit, |x, y, z| {
             let cell = UVec3::new(x as u32 + 1, y as u32 + 1, z as u32 + 1);
@@ -1053,7 +1236,7 @@ pub(crate) fn border_colors(
     // chunk writes only its emissive voxels.
     let unlit = matches!(light.voxel, ChunkLevels::Uniform(0));
     if !unlit && light.color != ChunkColor::White {
-        for_border_voxels(light, face, true, |texel, x, y, z| {
+        for_border_voxels(light, face, Some(&light.voxel), |texel, x, y, z| {
             put_color(&mut plane, texel, light.color.packed_at(x, y, z));
         });
     }
@@ -1063,22 +1246,72 @@ pub(crate) fn border_colors(
     plane
 }
 
+/// Returns the packed sky light colours that the colour slot of sky light
+/// colour of the chunk lit by `light` holds for its own voxels, in the layout
+/// of a slot, with the shell at 0.
+///
+/// An open voxel holds the colour of its sky light, or 0 where it has no sky
+/// light. White packs to 0 as well. A solid voxel holds 0.
+///
+/// Its cost grows with the voxels of the chunk that hold sky light.
+pub(crate) fn sky_color_slot_bytes(light: &ChunkLight) -> Box<[u8]> {
+    let mut bytes = vec![0u8; SLOT_TEXELS * COLOR_TEXEL_BYTES].into_boxed_slice();
+    if light.sky_color == ChunkColor::White {
+        return bytes;
+    }
+    if let Some(open) = open_voxels(light.inputs.opaque()) {
+        let lit = lit_voxels(&light.sky, &open, None);
+        for_each_voxel(&lit, |x, y, z| {
+            let cell = UVec3::new(x as u32 + 1, y as u32 + 1, z as u32 + 1);
+            put_color(
+                &mut bytes,
+                cell_index(cell),
+                light.sky_color.packed_at(x, y, z),
+            );
+            false
+        });
+    }
+    bytes
+}
+
+/// Returns the packed sky light colours that the voxels of a chunk on `face`
+/// hold, as a colour slot of sky light colour holds them. This is the colour
+/// shell plane that goes into the colour slot of sky light colour of the
+/// chunk across `face`.
+pub(crate) fn border_sky_colors(light: &ChunkLight, face: Face) -> Box<ShellPlane> {
+    let mut plane = vec![0; PLANE_TEXELS * COLOR_TEXEL_BYTES].into_boxed_slice();
+    if light.sky_color != ChunkColor::White {
+        for_border_voxels(light, face, Some(&light.sky), |texel, x, y, z| {
+            put_color(&mut plane, texel, light.sky_color.packed_at(x, y, z));
+        });
+    }
+    plane
+}
+
 /// Returns what the faces of a chunk whose voxels are `own` read across
 /// `face` from the neighbour there, which is lit by `neighbour`.
 ///
 /// The faces read the open border voxels of the neighbour that touch one of
 /// the solid voxels of the chunk, with levels in steps of `precision`. With
-/// `colored`, the faces read the light colours of those voxels too.
+/// `colored`, the faces read the light colours of those voxels too. With
+/// `sky_colored`, they read the sky light colours of those voxels.
 pub(crate) fn across(
     own: &LightInputs,
     face: Face,
     neighbour: &ChunkLight,
     precision: LightPrecision,
     colored: bool,
+    sky_colored: bool,
 ) -> FacesSee {
     let mut seen = across_levels(own, face, neighbour, precision);
-    if colored {
-        seen.color = colors_seen(neighbour, &across_voxels(own, face, &neighbour.inputs));
+    if colored || sky_colored {
+        let voxels = across_voxels(own, face, &neighbour.inputs);
+        if colored {
+            seen.color = colors_seen(neighbour, &voxels);
+        }
+        if sky_colored {
+            seen.sky_color = sky_colors_seen(neighbour, &voxels, None);
+        }
     }
     seen
 }
@@ -1086,8 +1319,9 @@ pub(crate) fn across(
 /// Returns the voxels that the faces of a chunk whose voxels are `own` read
 /// from the neighbour across `face`, whose voxels are `neighbour`.
 ///
-/// Those are the open border voxels of the neighbour that touch one of the
-/// solid voxels of the chunk. They come as columns along z like a [`Plane`],
+/// Those are the border voxels of the neighbour outside its opaque voxels,
+/// translucent voxels included, that touch one of the solid voxels of the
+/// chunk, as within a chunk. They come as columns along z like a [`Plane`],
 /// in the coordinates of the neighbour.
 pub(crate) fn across_voxels(
     own: &LightInputs,
@@ -1097,7 +1331,7 @@ pub(crate) fn across_voxels(
     let back = face.opposite();
     let solid = rows(|u, v| {
         let (x, y, z) = face.voxel(u, v);
-        own.occupancy.is_solid(x, y, z)
+        own.solid().holds(x, y, z)
     });
     let mut voxels: Box<Plane> = Box::new([0; CHUNK * CHUNK]);
     if solid.iter().all(|row| *row == 0) {
@@ -1110,7 +1344,7 @@ pub(crate) fn across_voxels(
             let u = cells.trailing_zeros() as usize;
             cells &= cells - 1;
             let (x, y, z) = back.voxel(u, v);
-            if !neighbour.occupancy.is_solid(x, y, z) {
+            if !neighbour.opaque().holds(x, y, z) {
                 voxels[x + y * CHUNK] |= 1 << z;
             }
         }
@@ -1122,13 +1356,13 @@ pub(crate) fn across_voxels(
 /// columns along z like a [`Plane`].
 pub(crate) fn border_voxels(inputs: &LightInputs, face: Face) -> Box<Plane> {
     let mut voxels: Box<Plane> = Box::new([0; CHUNK * CHUNK]);
-    if let Occupancy::Solid = inputs.occupancy {
+    if let Occupancy::Full = inputs.opaque() {
         return voxels;
     }
     for v in 0..CHUNK {
         for u in 0..CHUNK {
             let (x, y, z) = face.voxel(u, v);
-            if !inputs.occupancy.is_solid(x, y, z) {
+            if !inputs.opaque().holds(x, y, z) {
                 voxels[x + y * CHUNK] |= 1 << z;
             }
         }
@@ -1138,8 +1372,12 @@ pub(crate) fn border_voxels(inputs: &LightInputs, face: Face) -> Box<Plane> {
 
 /// Returns what [`across`] returns without light colours: the levels that
 /// the faces of a chunk whose voxels are `own` read across `face` from
-/// `neighbour`. It also notes whether an emissive voxel of the chunk on the
-/// face touches one of the voxels the faces read.
+/// `neighbour`. It also notes a lamp in either of two cases:
+///
+/// - An emissive voxel of the chunk on the face touches one of the voxels
+///   the faces read.
+/// - An emissive translucent voxel of `neighbour` on its face touches a solid
+///   voxel of the chunk, whose faces read its lamp marker in the shell.
 fn across_levels(
     own: &LightInputs,
     face: Face,
@@ -1149,24 +1387,35 @@ fn across_levels(
     let back = face.opposite();
     let solid = rows(|u, v| {
         let (x, y, z) = face.voxel(u, v);
-        own.occupancy.is_solid(x, y, z)
+        own.solid().holds(x, y, z)
     });
     if solid.iter().all(|row| *row == 0) {
         return FacesSee::default();
     }
     let open = rows(|u, v| {
         let (x, y, z) = back.voxel(u, v);
-        !neighbour.inputs.occupancy.is_solid(x, y, z)
+        !neighbour.inputs.opaque().holds(x, y, z)
     });
     let near = spread(solid);
     let mut lamps = [0u32; CHUNK];
     for_lamps_on(&own.emissive, face, |u, v, _| lamps[v] |= 1 << u);
     let near_lamps = spread(lamps);
+    let mut glowing = [0u32; CHUNK];
+    for_lamps_on(&neighbour.inputs.emissive, back, |u, v, lamp| {
+        let (x, y, z) = lamp.at();
+        if !neighbour
+            .inputs
+            .opaque()
+            .holds(x as usize, y as usize, z as usize)
+        {
+            glowing[v] |= 1 << u;
+        }
+    });
 
     let mut seen = FacesSee::default();
     for v in 0..CHUNK {
         let mut cells = open[v] & near[v];
-        seen.lamp |= open[v] & near_lamps[v] != 0;
+        seen.lamp |= open[v] & near_lamps[v] != 0 || glowing[v] & near[v] != 0;
         while cells != 0 {
             let u = cells.trailing_zeros() as usize;
             cells &= cells - 1;
@@ -1190,21 +1439,18 @@ fn across_levels(
 /// open voxels touching a solid voxel of the chunk lit by `light`. Both are
 /// in steps of the precision of the light.
 pub(crate) fn most_common(light: &ChunkLight) -> (u8, u8) {
-    let touching = match &light.inputs.occupancy {
-        Occupancy::Mixed(solid) => Some(touching_open(solid)),
-        _ => None,
-    };
+    let touching = in_front_of_faces(&light.inputs);
     let level = |levels| most_common_over(levels, touching.as_deref(), light.precision);
     (level(&light.sky), level(&light.voxel))
 }
 
-/// The open voxels of a chunk of `occupancy`, as columns along z like a
-/// [`Plane`], or `None` for a chunk with none.
-pub(crate) fn open_voxels(occupancy: &Occupancy) -> Option<Box<Plane>> {
-    match occupancy {
+/// The voxels of a chunk outside `set`, as columns along z like a [`Plane`],
+/// or `None` for a chunk with none.
+pub(crate) fn open_voxels(set: &Occupancy) -> Option<Box<Plane>> {
+    match set {
         Occupancy::Open => Some(Box::new([!0; CHUNK * CHUNK])),
-        Occupancy::Solid => None,
-        Occupancy::Mixed(solid) => Some(Box::new(solid.map(|column| !column))),
+        Occupancy::Full => None,
+        Occupancy::Mixed(held) => Some(Box::new(held.map(|column| !column))),
     }
 }
 
@@ -1213,7 +1459,7 @@ pub(crate) fn open_voxels(occupancy: &Occupancy) -> Option<Box<Plane>> {
 ///
 /// Unlike [`own_faces_see`], it reads open voxels far from any solid too.
 pub(crate) fn open_voxels_see(light: &ChunkLight) -> (Seen, Seen) {
-    let Some(open) = open_voxels(&light.inputs.occupancy) else {
+    let Some(open) = open_voxels(light.inputs.opaque()) else {
         return (Seen::Nothing, Seen::Nothing);
     };
     (seen_over(&light.sky, &open), seen_over(&light.voxel, &open))
@@ -1228,9 +1474,9 @@ pub(crate) fn border_sees(
     face: Face,
     precision: LightPrecision,
 ) -> (Seen, Seen) {
-    let occupancy = &light.inputs.occupancy;
+    let opaque = light.inputs.opaque();
     let (mut sky, mut voxel) = (Seen::Nothing, Seen::Nothing);
-    if let Occupancy::Solid = occupancy {
+    if let Occupancy::Full = opaque {
         return (sky, voxel);
     }
     let level = |levels: &ChunkLevels, (x, y, z)| {
@@ -1240,7 +1486,7 @@ pub(crate) fn border_sees(
         for u in 0..CHUNK {
             let voxel_at = face.voxel(u, v);
             let (x, y, z) = voxel_at;
-            if occupancy.is_solid(x, y, z) {
+            if opaque.holds(x, y, z) {
                 continue;
             }
             sky = sky.join(level(&light.sky, voxel_at));
@@ -1261,7 +1507,7 @@ pub(crate) fn border_sees(
 /// an open chunk lit voxel by voxel gets its own most common level, and not
 /// 0. Its cost grows with the open voxels of the chunk.
 pub(crate) fn most_common_open(light: &ChunkLight) -> (u8, u8) {
-    let open = open_voxels(&light.inputs.occupancy);
+    let open = open_voxels(light.inputs.opaque());
     let level = |levels| most_common_over(levels, open.as_deref(), light.precision);
     (level(&light.sky), level(&light.voxel))
 }
@@ -1274,12 +1520,33 @@ pub(crate) fn most_common_open(light: &ChunkLight) -> (u8, u8) {
 /// Its cost grows with the open voxels of the chunk.
 #[cfg(feature = "sub_grids")]
 pub(crate) fn most_common_open_color(light: &ChunkLight, level: u8) -> u16 {
-    use super::color::WHITE;
-    let Some(open) = open_voxels(&light.inputs.occupancy) else {
+    let Some(open) = open_voxels(light.inputs.opaque()) else {
         return WHITE;
     };
     let mut counts = Vec::new();
     count_colors(light, &open, Some(level), &mut counts);
+    counts
+        .into_iter()
+        .max_by_key(|(color, count)| (*count, std::cmp::Reverse(*color)))
+        .map_or(WHITE, |(color, _)| color)
+}
+
+/// Returns the most common packed sky light colour among the open voxels of
+/// the chunk lit by `light` that hold sky light. Where none holds sky light,
+/// it returns white.
+///
+/// Its cost grows with the open voxels of the chunk where its sky light
+/// colour varies.
+#[cfg(feature = "sub_grids")]
+pub(crate) fn most_common_open_sky_color(light: &ChunkLight) -> u16 {
+    if light.sky_color == ChunkColor::White {
+        return WHITE;
+    }
+    let Some(open) = open_voxels(light.inputs.opaque()) else {
+        return WHITE;
+    };
+    let mut counts = Vec::new();
+    count_sky_colors(light, &open, &mut counts);
     counts
         .into_iter()
         .max_by_key(|(color, count)| (*count, std::cmp::Reverse(*color)))
@@ -1359,6 +1626,7 @@ mod tests {
         let precision = LightPrecision::default();
         let light = |occupancy: Occupancy, sky: u8, voxel: u8| ChunkLight {
             inputs: Arc::new(LightInputs {
+                filters: None,
                 occupancy,
                 emissive: Default::default(),
                 columns: crate::light::sky::ColumnAnswer::none(),
@@ -1367,6 +1635,7 @@ mod tests {
             sky: ChunkLevels::Uniform(sky),
             voxel: ChunkLevels::Uniform(voxel),
             color: ChunkColor::White,
+            sky_color: Default::default(),
             borders: Default::default(),
             precision,
         };
@@ -1374,7 +1643,7 @@ mod tests {
         mixed.set(0, 0, 0, true);
         mixed.normalize();
         for light in [
-            light(Occupancy::Solid, 15, 3),
+            light(Occupancy::Full, 15, 3),
             light(Occupancy::Open, 15, 3),
             light(Occupancy::Open, 9, 0),
             light(mixed, 0, 0),
@@ -1418,6 +1687,7 @@ mod tests {
     fn light(occupancy: Occupancy, sky: ChunkLevels, voxel: u8) -> ChunkLight {
         ChunkLight {
             inputs: Arc::new(LightInputs {
+                filters: None,
                 occupancy,
                 emissive: Default::default(),
                 columns: ColumnAnswer::none(),
@@ -1426,6 +1696,7 @@ mod tests {
             sky,
             voxel: ChunkLevels::Uniform(voxel),
             color: Default::default(),
+            sky_color: Default::default(),
             borders: Default::default(),
             precision: LightPrecision::Steps16,
         }
@@ -1492,6 +1763,7 @@ mod tests {
             .collect();
         ChunkLight {
             inputs: Arc::new(LightInputs {
+                filters: None,
                 occupancy,
                 emissive: emissive.into(),
                 columns: ColumnAnswer::none(),
@@ -1500,6 +1772,7 @@ mod tests {
             sky: ChunkLevels::Planes(sky),
             voxel: ChunkLevels::Planes(voxel),
             color: ChunkColor::Mixed(colors.into()),
+            sky_color: Default::default(),
             borders: Default::default(),
             precision: LightPrecision::Steps16,
         }
@@ -1549,6 +1822,7 @@ mod tests {
                 sky: scattered.sky.clone(),
                 voxel: scattered.voxel.clone(),
                 color,
+                sky_color: Default::default(),
                 borders: Default::default(),
                 precision: scattered.precision,
             };
@@ -1563,7 +1837,7 @@ mod tests {
                         });
                         let expected = if let Some(lamp) = lamp {
                             lamp_color(lamp.material())
-                        } else if light.inputs.occupancy.is_solid(x, y, z)
+                        } else if light.inputs.opaque().holds(x, y, z)
                             || (scatter(x, y, z) >> 8) & 15 == 0
                         {
                             0
@@ -1596,7 +1870,7 @@ mod tests {
                     let h = scatter(x, y, z);
                     let (levels, color) = if let Some(lamp) = lamp {
                         (12 | 15 << 4, lamp_color(lamp.material()))
-                    } else if light.inputs.occupancy.is_solid(x, y, z) {
+                    } else if light.inputs.opaque().holds(x, y, z) {
                         (0, 0)
                     } else {
                         let voxel = (h >> 8) & 15;
@@ -1662,7 +1936,7 @@ mod tests {
 
     #[test]
     fn a_solid_chunk_has_no_open_voxel_to_report() {
-        let light = light(Occupancy::Solid, ChunkLevels::Planes(planes_of(9)), 0);
+        let light = light(Occupancy::Full, ChunkLevels::Planes(planes_of(9)), 0);
         assert_eq!(open_voxels_see(&light), (Seen::Nothing, Seen::Nothing));
     }
 
@@ -1672,5 +1946,93 @@ mod tests {
         assert_eq!(Seen::One(3).join(Seen::One(3)), Seen::One(3));
         assert_eq!(Seen::One(3).join(Seen::One(4)), Seen::Mixed);
         assert_eq!(Seen::<u8>::Mixed.join(Seen::Nothing), Seen::Mixed);
+    }
+
+    /// Returns the light inputs of a level-0 chunk whose padded cells, one
+    /// voxel each, hold what `cell` gives. `WATER` and `CORAL` are
+    /// translucent, and `CORAL` emits light at level 6.
+    fn inputs_of(cell: impl Fn(UVec3) -> crate::voxel::WorldVoxel<u8>) -> LightInputs {
+        use crate::chunk::{ChunkData, FillType, PADDED_CHUNK_SIZE};
+        let side = PADDED_CHUNK_SIZE;
+        let mut voxels = Vec::new();
+        for z in 0..side {
+            for y in 0..side {
+                for x in 0..side {
+                    voxels.push(cell(UVec3::new(x, y, z)));
+                }
+            }
+        }
+        let chunk = ChunkData {
+            voxels: Some(Arc::from(voxels)),
+            fill_type: FillType::Mixed,
+            ..ChunkData::new()
+        };
+        let filters = crate::light::filter::FilterTable::new(vec![
+            (WATER, crate::translucency::LightFilter::dim(0.2)),
+            (CORAL, crate::translucency::LightFilter::dim(0.2)),
+        ]);
+        let emission = crate::light::color::EmissionTable::white(&[(CORAL, 6)]);
+        LightInputs::of(&chunk, &emission, &filters, ColumnAnswer::none()).0
+    }
+
+    const STONE: u8 = 1;
+    const WATER: u8 = 2;
+    const CORAL: u8 = 3;
+
+    #[test]
+    fn faces_read_the_light_colour_of_an_emissive_translucent_voxel_in_a_chunk_with_no_opaque_voxel(
+    ) {
+        use crate::voxel::WorldVoxel;
+        // White light lights the chunk, and its only solid voxel is a coral
+        // glowing red.
+        let inputs = inputs_of(|cell| {
+            if cell == UVec3::splat(16) {
+                WorldVoxel::Solid(CORAL)
+            } else {
+                WorldVoxel::Air
+            }
+        });
+        assert_eq!(inputs.emissive.len(), 1);
+        let light = ChunkLight {
+            inputs: Arc::new(inputs),
+            ..light(Occupancy::Open, ChunkLevels::Uniform(0), 12)
+        };
+        let red = 0x1234;
+        assert_eq!(own_colors_seen(&light, |_| red), Seen::Mixed);
+        assert_eq!(open_colors_seen(&light, |_| red), Seen::Mixed);
+    }
+
+    #[test]
+    fn faces_on_a_chunk_border_read_the_light_of_a_translucent_voxel_across_it() {
+        use crate::voxel::WorldVoxel;
+        // A floor of stone along the top of the chunk, under water that
+        // fills the bottom of the chunk above it.
+        let own = inputs_of(|cell| match cell.y {
+            32 => WorldVoxel::Solid(STONE),
+            33 => WorldVoxel::Solid(WATER),
+            _ => WorldVoxel::Air,
+        });
+        let above = ChunkLight {
+            inputs: Arc::new(inputs_of(|cell| match cell.y {
+                0 => WorldVoxel::Solid(STONE),
+                1..=8 => WorldVoxel::Solid(WATER),
+                _ => WorldVoxel::Air,
+            })),
+            ..light(Occupancy::Open, ChunkLevels::Uniform(12), 0)
+        };
+        let seen = across(
+            &own,
+            Face::PosY,
+            &above,
+            LightPrecision::Steps16,
+            false,
+            false,
+        );
+        assert_eq!(seen.sky, Seen::One(12));
+        let voxels = across_voxels(&own, Face::PosY, &above.inputs);
+        assert_eq!(
+            voxels.iter().map(|column| column.count_ones()).sum::<u32>(),
+            32 * 32
+        );
     }
 }

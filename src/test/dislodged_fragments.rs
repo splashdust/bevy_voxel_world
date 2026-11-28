@@ -33,12 +33,14 @@ fn within((min, max): (IVec3, IVec3), position: IVec3) -> bool {
 ///
 /// With `no_cliff`, the shelf floats with nothing under or beside it. With
 /// `iced`, the shelf's root is ice but for two stone voxels, at its lowest
-/// corners against the cliff.
+/// corners against the cliff. With `translucent_ice`, ice is a blended
+/// translucent material.
 #[derive(Resource, Clone, Default)]
 struct CliffWorld {
     detection: Option<FragmentDetection<u8>>,
     no_cliff: bool,
     iced: bool,
+    translucent_ice: bool,
 }
 
 impl CliffWorld {
@@ -87,6 +89,14 @@ impl VoxelWorldConfig for CliffWorld {
 
     fn detect_dislodged_fragments(&self) -> Option<FragmentDetection<u8>> {
         self.detection.clone()
+    }
+
+    fn translucent_materials(&self) -> Vec<(u8, Translucency)> {
+        if self.translucent_ice {
+            vec![(ICE, Translucency::blended())]
+        } else {
+            Vec::new()
+        }
     }
 }
 
@@ -377,6 +387,22 @@ fn each_check_reads_the_settings_as_they_are_when_it_starts() {
 
     assert_eq!(dislodged.len(), 1, "{dislodged:?}");
     assert_holds_exactly(&dislodged[0], SHELF_TIP);
+}
+
+#[test]
+fn translucent_ice_carries_as_any_solid_does() {
+    let mut app = loaded_fragments_app(CliffWorld {
+        iced: true,
+        translucent_ice: true,
+        ..CliffWorld::detecting()
+    });
+    let stone_root = |z| (IVec3::new(4, 8, z), IVec3::new(5, 9, z + 1));
+
+    dig(&mut app, stone_root(0));
+    dig(&mut app, stone_root(3));
+
+    assert!(settle(&mut app).is_empty());
+    assert!(checks_started(&app) > 0);
 }
 
 #[test]

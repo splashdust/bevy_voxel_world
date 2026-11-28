@@ -1,58 +1,73 @@
 //! What a chunk keeps for the solves of the chunks around it: its occupancy,
 //! its emissive voxels and its column answer.
 
+use std::sync::Arc;
+
 use bevy::prelude::*;
 
 use crate::chunk::{ChunkData, FillType, CHUNK_SIZE_I, CHUNK_SIZE_U, PADDED_CHUNK_SIZE};
+use crate::translucency::LightFilter;
 use crate::voxel::WorldVoxel;
 use crate::voxel_edits::EditBucket;
 
 use super::color::{EmissionTable, Emitter, MAX_EMISSIVE_MATERIALS};
+use super::filter::{rounds, FilterPlanes, FilterTable, LightFilters};
 use super::kernel::Plane;
-use super::sky::{ColumnAnswer, Columns};
+use super::record::{ColumnFilters, FilterCounts};
+use super::sky::{ColumnAnswer, Columns, PerColumn};
 
 const CHUNK: usize = CHUNK_SIZE_U as usize;
 const PADDED: usize = PADDED_CHUNK_SIZE as usize;
 
-/// Which of a chunk's voxels are solid. Only a chunk with both stores them,
-/// 4 KiB as one `u32` column along z at `x + y × 32`, a set bit for a solid.
+/// A set of the voxels of a chunk, one bit each. Only a chunk with voxels
+/// both in and out of the set stores them, 4 KiB as one `u32` column along z
+/// at `x + y × 32`, a set bit for a voxel in the set.
+///
+/// The light occupancy of a chunk, [`LightInputs::occupancy`], holds the
+/// voxels that block light, the opaque ones. Light code reads it through
+/// [`LightInputs::opaque`] where it asks whether a voxel blocks light. It
+/// reads [`LightInputs::solid`] where it asks whether a voxel holds a
+/// material whose faces need light, which counts translucent voxels too. A
+/// voxel outside the set is open.
 #[derive(Clone, Debug)]
 pub(crate) enum Occupancy {
     Open,
-    Solid,
+    Full,
     Mixed(Box<Plane>),
 }
 
 impl Occupancy {
-    /// The column of solid voxels at `x` and `y`, bit `z` for the voxel at `z`.
+    /// The column of voxels in the set at `x` and `y`, bit `z` for the voxel
+    /// at `z`.
     #[inline]
-    pub fn solid_column(&self, x: usize, y: usize) -> u32 {
+    pub fn column(&self, x: usize, y: usize) -> u32 {
         match self {
             Occupancy::Open => 0,
-            Occupancy::Solid => !0,
+            Occupancy::Full => !0,
             Occupancy::Mixed(columns) => columns[x + y * CHUNK],
         }
     }
 
+    /// Whether the voxel at `x`, `y`, `z` is in the set.
     #[inline]
-    pub fn is_solid(&self, x: usize, y: usize, z: usize) -> bool {
-        self.solid_column(x, y) >> z & 1 == 1
+    pub fn holds(&self, x: usize, y: usize, z: usize) -> bool {
+        self.column(x, y) >> z & 1 == 1
     }
 
     pub fn has_open_voxel(&self) -> bool {
-        !matches!(self, Occupancy::Solid)
+        !matches!(self, Occupancy::Full)
     }
 
-    /// Makes the voxel at `x`, `y`, `z` solid or open. Call
+    /// Puts the voxel at `x`, `y`, `z` in the set or takes it out. Call
     /// [`normalize`](Self::normalize) once done setting voxels.
-    pub fn set(&mut self, x: usize, y: usize, z: usize, solid: bool) {
-        if self.is_solid(x, y, z) == solid {
+    pub fn set(&mut self, x: usize, y: usize, z: usize, held: bool) {
+        if self.holds(x, y, z) == held {
             return;
         }
         let columns = match self {
             Occupancy::Mixed(columns) => columns,
             _ => {
-                let fill = if matches!(self, Occupancy::Solid) {
+                let fill = if matches!(self, Occupancy::Full) {
                     !0
                 } else {
                     0
@@ -67,7 +82,16 @@ impl Occupancy {
         columns[x + y * CHUNK] ^= 1 << z;
     }
 
-    /// Stores a chunk whose voxels are all solid or all open as such, after
+    /// Returns the set of the voxels whose bits `plane` sets, stored as
+    /// [`Open`](Self::Open) or [`Full`](Self::Full) where it holds none or
+    /// every one.
+    pub fn of_plane(plane: Box<Plane>) -> Self {
+        let mut set = Occupancy::Mixed(plane);
+        set.normalize();
+        set
+    }
+
+    /// Stores a set holding every voxel or none as such, after
     /// [`set`](Self::set).
     pub fn normalize(&mut self) {
         let Occupancy::Mixed(columns) = self else {
@@ -76,27 +100,40 @@ impl Occupancy {
         if columns.iter().all(|column| *column == 0) {
             *self = Occupancy::Open;
         } else if columns.iter().all(|column| *column == !0) {
-            *self = Occupancy::Solid;
+            *self = Occupancy::Full;
         }
     }
 
-    /// Which of the chunk's columns along y hold a solid voxel, as the sky
-    /// record keeps them.
-    pub fn solid_columns(&self) -> Columns {
+    /// Which of the columns along y of the chunk hold a voxel in the set, as
+    /// the sky record keeps them.
+    pub fn columns_along_y(&self) -> Columns {
         match self {
             Occupancy::Open => [0; CHUNK],
-            Occupancy::Solid => [!0; CHUNK],
+            Occupancy::Full => [!0; CHUNK],
             Occupancy::Mixed(columns) => {
-                let mut solid = [0; CHUNK];
+                let mut held = [0; CHUNK];
                 for row in columns.as_chunks::<CHUNK>().0 {
                     for (x, column) in row.iter().enumerate() {
-                        solid[x] |= column;
+                        held[x] |= column;
                     }
                 }
-                solid
+                held
             }
         }
     }
+}
+
+/// Whether `voxel` blocks light for a reader that doesn't read light
+/// filters, which every solid voxel does.
+///
+/// The inputs of hinted air read voxels this way, so they treat a
+/// translucent voxel as opaque. The inputs of world chunks and of sub-grid
+/// chunks, coarse chunks, walks on request, direct sky, the sky record, sky
+/// probes and the line records of sub-grids read the light filters of the
+/// world instead, through [`FilterTable`].
+#[inline]
+pub(crate) fn is_opaque<I: PartialEq>(voxel: &WorldVoxel<I>) -> bool {
+    voxel.is_solid()
 }
 
 /// An emissive voxel of a chunk, packed into 32 bits: where it is in the
@@ -242,7 +279,14 @@ impl std::ops::Deref for Emissive {
 /// What a chunk's neighbours read of it when they solve.
 #[derive(Debug)]
 pub(crate) struct LightInputs {
+    /// The light occupancy of the chunk: the voxels that block light, which
+    /// is every solid voxel that isn't translucent. Read it through
+    /// [`opaque`](Self::opaque) or [`solid`](Self::solid), by the question
+    /// asked.
     pub occupancy: Occupancy,
+    /// The light filters of the chunk, or `None` where it holds no
+    /// translucent voxel.
+    pub filters: Option<Arc<LightFilters>>,
     pub emissive: Emissive,
     /// Which columns sky light enters at the chunk's top.
     ///
@@ -262,10 +306,15 @@ impl LightInputs {
     /// `columns`. With an empty `emission` list nothing looks for emissive
     /// voxels. Returns whether it looked.
     ///
+    /// A voxel of a material in `filters` is open, and the light filters of
+    /// the chunk hold it. With an empty `filters` table every solid voxel is
+    /// opaque, and the scan reads no material for it.
+    ///
     /// `chunk` must be a level-0 chunk with the default data shape.
     pub fn of<I: Copy + PartialEq>(
         chunk: &ChunkData<I>,
         emission: &EmissionTable<I>,
+        filters: &FilterTable<I>,
         columns: ColumnAnswer,
     ) -> (Self, bool) {
         let scanned = !emission.is_empty();
@@ -274,6 +323,7 @@ impl LightInputs {
                 return (
                     Self {
                         occupancy: Occupancy::Open,
+                        filters: None,
                         emissive: Emissive::default(),
                         columns,
                         ring: false,
@@ -282,11 +332,18 @@ impl LightInputs {
                 )
             }
             (FillType::Uniform(voxel), _) => {
-                let occupancy = if voxel.is_solid() {
-                    Occupancy::Solid
+                let filter = match voxel {
+                    WorldVoxel::Solid(material) => filters.get(*material),
+                    _ => None,
+                };
+                let occupancy = if is_opaque(voxel) && filter.is_none() {
+                    Occupancy::Full
                 } else {
                     Occupancy::Open
                 };
+                let filters = filter.and_then(|filter| {
+                    LightFilters::new(vec![(filter, Occupancy::Full)], &occupancy)
+                });
                 let emissive = match uniform_emission(*voxel, emission) {
                     Some(emitter) => every_voxel(emitter),
                     None => Vec::new(),
@@ -294,6 +351,7 @@ impl LightInputs {
                 return (
                     Self {
                         occupancy,
+                        filters: filters.map(Arc::new),
                         emissive: emissive.into(),
                         columns,
                         ring: voxel.is_solid(),
@@ -304,39 +362,95 @@ impl LightInputs {
             (FillType::Mixed, Some(voxels)) => voxels,
             (FillType::Mixed, None) => unreachable!("a mixed chunk stores its voxels"),
         };
+        if !filters.is_empty() {
+            let inputs = Self::of_filtered(voxels, emission, filters, columns);
+            return (inputs, scanned);
+        }
 
-        let mut solid: Box<Plane> = Box::new([0; CHUNK * CHUNK]);
+        let mut opaque: Box<Plane> = Box::new([0; CHUNK * CHUNK]);
         let mut emissive = Vec::new();
-        let mut solids = 0;
+        let mut opaques = 0;
         for z in 0..CHUNK {
             for y in 0..CHUNK {
                 let start = 1 + (y + 1) * PADDED + (z + 1) * PADDED * PADDED;
                 let row = &voxels[start..start + CHUNK];
-                let solid = &mut solid[y * CHUNK..(y + 1) * CHUNK];
-                for (column, voxel) in solid.iter_mut().zip(row) {
-                    let solid = voxel.is_solid() as u32;
-                    *column |= solid << z;
-                    solids += solid;
+                let opaque = &mut opaque[y * CHUNK..(y + 1) * CHUNK];
+                for (column, voxel) in opaque.iter_mut().zip(row) {
+                    let opaque = is_opaque(voxel) as u32;
+                    *column |= opaque << z;
+                    opaques += opaque;
                 }
                 if scanned {
                     find_emissive(row, emission, y, z, &mut emissive);
                 }
             }
         }
-        let occupancy = match solids as usize {
+        let occupancy = match opaques as usize {
             0 => Occupancy::Open,
-            n if n == CHUNK * CHUNK * CHUNK => Occupancy::Solid,
-            _ => Occupancy::Mixed(solid),
+            n if n == CHUNK * CHUNK * CHUNK => Occupancy::Full,
+            _ => Occupancy::Mixed(opaque),
         };
         (
             Self {
                 occupancy,
+                filters: None,
                 emissive: emissive.into(),
                 columns,
                 ring: true,
             },
             scanned,
         )
+    }
+
+    /// Returns [`of`](Self::of) for the padded `voxels` of a mixed chunk in a
+    /// world with translucent materials. It looks up the material of each
+    /// solid voxel, once along a run of one material, as it looks for
+    /// emissive voxels.
+    fn of_filtered<I: Copy + PartialEq>(
+        voxels: &[WorldVoxel<I>],
+        emission: &EmissionTable<I>,
+        filters: &FilterTable<I>,
+        columns: ColumnAnswer,
+    ) -> Self {
+        let mut opaque: Box<Plane> = Box::new([0; CHUNK * CHUNK]);
+        let mut planes = FilterPlanes::default();
+        let mut emissive = Vec::new();
+        let mut last: Option<(I, Option<LightFilter>)> = None;
+        for z in 0..CHUNK {
+            for y in 0..CHUNK {
+                let start = 1 + (y + 1) * PADDED + (z + 1) * PADDED * PADDED;
+                let row = &voxels[start..start + CHUNK];
+                for (x, voxel) in row.iter().enumerate() {
+                    let WorldVoxel::Solid(material) = *voxel else {
+                        continue;
+                    };
+                    let filter = match last {
+                        Some((seen, filter)) if seen == material => filter,
+                        _ => {
+                            let filter = filters.get(material);
+                            last = Some((material, filter));
+                            filter
+                        }
+                    };
+                    match filter {
+                        Some(filter) => planes.add(x, y, z, filter),
+                        None => opaque[x + y * CHUNK] |= 1 << z,
+                    }
+                }
+                if !emission.is_empty() {
+                    find_emissive(row, emission, y, z, &mut emissive);
+                }
+            }
+        }
+        let occupancy = Occupancy::of_plane(opaque);
+        let filters = planes.finish(&occupancy).map(Arc::new);
+        Self {
+            occupancy,
+            filters,
+            emissive: emissive.into(),
+            columns,
+            ring: true,
+        }
     }
 }
 
@@ -375,7 +489,45 @@ impl LightInputs {
         }
         Self {
             occupancy: self.occupancy.clone(),
+            filters: self.filters.clone(),
             emissive: emissive.into(),
+            columns: self.columns.clone(),
+            ring: self.ring,
+        }
+    }
+
+    /// These inputs with the light filters of `rescan` under the light
+    /// filters `filters`, keeping the occupancy, the emissive voxels and the
+    /// column answer. A change of light filters that keeps every material
+    /// translucent or opaque as it was changes none of those.
+    ///
+    /// Its cost grows with the voxels of the chunk. The chunk at `position`
+    /// must be a level-0 chunk with the default data shape.
+    pub fn refiltered<I: Copy + PartialEq>(
+        &self,
+        position: IVec3,
+        rescan: &Rescan<I>,
+        filters: &FilterTable<I>,
+    ) -> Self {
+        let (scanned, _) = Self::of(
+            &rescan.data,
+            &EmissionTable::<I>::new(&[]),
+            filters,
+            ColumnAnswer::none(),
+        );
+        let mut planes = FilterPlanes::of(scanned.filters.as_deref());
+        if let Some(edits) = &rescan.edits {
+            let min = position * CHUNK_SIZE_I;
+            for (at, voxel) in edits.iter() {
+                let local = (at - min).as_uvec3();
+                let (x, y, z) = (local.x as usize, local.y as usize, local.z as usize);
+                planes.set(x, y, z, filters.filter_of(&voxel));
+            }
+        }
+        Self {
+            occupancy: self.occupancy.clone(),
+            filters: planes.finish(&self.occupancy).map(Arc::new),
+            emissive: self.emissive.clone(),
             columns: self.columns.clone(),
             ring: self.ring,
         }
@@ -385,10 +537,61 @@ impl LightInputs {
     pub fn with_columns(&self, columns: ColumnAnswer) -> Self {
         Self {
             occupancy: self.occupancy.clone(),
+            filters: self.filters.clone(),
             emissive: self.emissive.clone(),
             columns,
             ring: self.ring,
         }
+    }
+
+    /// The voxels of the chunk that block light.
+    #[inline]
+    pub fn opaque(&self) -> &Occupancy {
+        &self.occupancy
+    }
+
+    /// The voxels of the chunk that hold a material, whose faces need light:
+    /// the opaque voxels and the translucent ones.
+    ///
+    /// In a chunk with no translucent voxel this is the same set as
+    /// [`opaque`](Self::opaque).
+    #[inline]
+    pub fn solid(&self) -> &Occupancy {
+        match &self.filters {
+            Some(filters) => filters.solid(),
+            None => &self.occupancy,
+        }
+    }
+
+    /// Returns the light filters in the columns of the chunk, as the sky
+    /// record keeps them, leaving out every column holding an opaque voxel.
+    ///
+    /// Its cost grows with the voxels of the light filters of the chunk. A
+    /// chunk without light filters costs nothing.
+    pub fn column_filters(&self) -> ColumnFilters {
+        let Some(filters) = &self.filters else {
+            return ColumnFilters::None;
+        };
+        let mut counts = FilterCounts::default();
+        for (filter, voxels) in filters.filters() {
+            if matches!(voxels, Occupancy::Full) {
+                for column in 0..CHUNK * CHUNK {
+                    counts.add(column / CHUNK, column % CHUNK, *filter, CHUNK as u8);
+                }
+                continue;
+            }
+            for y in 0..CHUNK {
+                for x in 0..CHUNK {
+                    let mut left = voxels.column(x, y);
+                    while left != 0 {
+                        let z = left.trailing_zeros() as usize;
+                        left &= left - 1;
+                        counts.add(x, z, *filter, 1);
+                    }
+                }
+            }
+        }
+        counts.finish(&self.opaque().columns_along_y())
     }
 
     /// Whether the chunk takes sky fill: it has an open voxel touching a
@@ -399,10 +602,10 @@ impl LightInputs {
     /// A chunk with both open and solid voxels always has one, and a chunk of
     /// air has one exactly when its padding holds a solid.
     pub fn touches_solid(&self) -> bool {
-        match self.occupancy {
+        match self.solid() {
             Occupancy::Mixed(_) => true,
             Occupancy::Open => self.ring,
-            Occupancy::Solid => false,
+            Occupancy::Full => false,
         }
     }
 
@@ -411,42 +614,146 @@ impl LightInputs {
     /// cells know, and the light shown at each of its voxels is the larger
     /// of the two.
     pub fn reads_fill_cells(&self) -> bool {
-        matches!(self.occupancy, Occupancy::Open) && !self.ring
+        matches!(self.solid(), Occupancy::Open) && !self.ring
     }
 
-    /// Whether every open voxel of the chunk has direct sky. False for a
-    /// chunk with no open voxel.
+    /// Whether every open voxel of the chunk has direct sky at full strength.
+    /// False for a chunk with no open voxel.
     pub fn all_open_direct(&self) -> bool {
         let Some(direct) = self.direct_sky() else {
             return false;
         };
         (0..CHUNK * CHUNK).all(|column| {
-            direct[column] == !self.occupancy.solid_column(column % CHUNK, column / CHUNK)
+            direct[column] == !self.opaque().column(column % CHUNK, column / CHUNK)
         })
     }
 
-    /// The chunk's voxels with direct sky, as a [`Plane`]: in each column its
-    /// answer lets sky light into, the open voxels from the chunk's top down
-    /// to the first solid voxel. `None` if no voxel has direct sky.
+    /// The voxels of the chunk with direct sky at full strength, as a
+    /// [`Plane`]: in each column its answer lets sky light into, the voxels
+    /// from the top of the chunk down to the first opaque voxel, while the
+    /// light filters above them drop no colour component. `None` if no voxel
+    /// has direct sky.
     pub fn direct_sky(&self) -> Option<Box<Plane>> {
-        if !self.columns.has_sky() || !self.occupancy.has_open_voxel() {
-            return None;
+        let mut direct =
+            self.falling(0, |drops| drops.iter().any(|drop| *drop > 0.0) as u32);
+        match direct.first() {
+            Some((0, _)) => Some(direct.swap_remove(0).1),
+            Some(_) => Some(Box::new([0; CHUNK * CHUNK])),
+            None => None,
         }
-        let mut plane: Box<Plane> = Box::new([0; CHUNK * CHUNK]);
+    }
+
+    /// The voxels of the chunk with direct sky in colour component
+    /// `component`, as a [`Plane`] for each number of rounds of light of
+    /// `reach` its light filters delay that component by, fewest rounds
+    /// first. Voxels whose filters delay direct sky past the reach, or block
+    /// the component, are left out.
+    ///
+    /// A column sums the drops of every filter it passes, above the chunk
+    /// and down to the voxel, that voxel included, and turns the sum into
+    /// rounds once: see [`rounds`]. Rounding each voxel on its own would
+    /// lose every drop below half a round. For example, water at `dim(0.2)`
+    /// would let direct sky through any depth of it at full strength, where
+    /// 50 voxels of it drop 10 levels.
+    ///
+    /// Where no filter around has a colour, every component drops alike, and
+    /// any component gives the direct sky of the one run of sky light.
+    pub fn direct_sky_by_rounds(
+        &self,
+        reach: u32,
+        component: usize,
+    ) -> Vec<(u32, Box<Plane>)> {
+        self.falling(reach, |drops| rounds(drops[component], reach))
+    }
+
+    /// Returns whether the column answer of the chunk lets in direct sky
+    /// that light filters above the chunk give a colour: see
+    /// [`ColumnAnswer::passes_color`].
+    pub fn takes_colored_sky(&self) -> bool {
+        self.columns.passes_color()
+    }
+
+    /// Returns the voxels of the chunk with direct sky, a [`Plane`] for each
+    /// value up to `last` that `rounds_of` gives the summed drops of red,
+    /// green and blue at a voxel, sorted by that value.
+    fn falling(
+        &self,
+        last: u32,
+        rounds_of: impl Fn([f32; 3]) -> u32,
+    ) -> Vec<(u32, Box<Plane>)> {
+        if !self.columns.has_sky() || !self.opaque().has_open_voxel() {
+            return Vec::new();
+        }
+        let mut planes: Vec<(u32, Box<Plane>)> = Vec::new();
+        if self.filters.is_none() && self.columns.filtered.is_none() {
+            let mut plane: Box<Plane> = Box::new([0; CHUNK * CHUNK]);
+            for x in 0..CHUNK {
+                let mut falling = self.columns.sky[x];
+                for y in (0..CHUNK).rev() {
+                    if falling == 0 {
+                        break;
+                    }
+                    falling &= !self.opaque().column(x, y);
+                    plane[x + y * CHUNK] = falling;
+                }
+            }
+            planes.push((0, plane));
+            return planes;
+        }
+        let filters: Vec<([f32; 3], &Occupancy)> = self
+            .filters
+            .iter()
+            .flat_map(|filters| filters.filters())
+            .map(|(filter, voxels)| (filter.drops(), voxels))
+            .collect();
+        let mut drops: PerColumn<[f32; 3]> = match &self.columns.filtered {
+            Some(filtered) => filtered.drops,
+            None => [[0.0; 3]; CHUNK * CHUNK],
+        };
         for x in 0..CHUNK {
             let mut falling = self.columns.sky[x];
             for y in (0..CHUNK).rev() {
+                falling &= !self.opaque().column(x, y);
                 if falling == 0 {
                     break;
                 }
-                falling &= !self.occupancy.solid_column(x, y);
-                plane[x + y * CHUNK] = falling;
+                for (filter, voxels) in &filters {
+                    let mut held = voxels.column(x, y) & falling;
+                    while held != 0 {
+                        let z = held.trailing_zeros() as usize;
+                        held &= held - 1;
+                        let sums = &mut drops[x * CHUNK + z];
+                        for (sum, drop) in sums.iter_mut().zip(filter) {
+                            *sum += drop;
+                        }
+                    }
+                }
+                let mut left = falling;
+                while left != 0 {
+                    let z = left.trailing_zeros() as usize;
+                    left &= left - 1;
+                    let rounds = rounds_of(drops[x * CHUNK + z]);
+                    if rounds > last {
+                        // The drop only grows further down.
+                        falling &= !(1 << z);
+                        continue;
+                    }
+                    let index = match planes.iter().position(|(held, _)| *held == rounds)
+                    {
+                        Some(index) => index,
+                        None => {
+                            planes.push((rounds, Box::new([0; CHUNK * CHUNK])));
+                            planes.len() - 1
+                        }
+                    };
+                    planes[index].1[x + y * CHUNK] |= 1 << z;
+                }
             }
         }
-        Some(plane)
+        planes.sort_by_key(|(rounds, _)| *rounds);
+        planes
     }
 }
-
 /// The emissive voxels of the level-0 chunk `chunk`, of the default data
 /// shape, under the emissive list `emission`.
 fn scan_emissive<I: Copy + PartialEq>(

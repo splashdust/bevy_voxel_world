@@ -129,7 +129,7 @@ impl VoxelWorldConfig for PillarsWorld {
     }
 
     fn voxel_texture(&self) -> Option<(String, u32)> {
-        Some(("mountain_house_texture.png".into(), 18))
+        Some(("mountain_house_texture.png".into(), 20))
     }
 
     fn light_propagation(&self) -> Option<LightPropagation> {

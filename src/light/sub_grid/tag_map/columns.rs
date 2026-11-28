@@ -1,7 +1,8 @@
-//! The column answers of the hinted air a tag map holds: whether the column
-//! above the middle voxel of each such position is open to the sky, walked
-//! in a task as `light_at` walks it on request (see
-//! [`request`](crate::light::request)).
+//! The column answers of the hinted air a tag map holds: the direct sky that
+//! the column above the middle voxel of each such position leaves it, with
+//! the sky light colour of the light filters on the column, walked in a task
+//! as `light_at` walks it on request (see [`request`](crate::light::request)).
+//! An opaque voxel on the column leaves it no direct sky.
 //!
 //! The walks run under [`JobKind::HintedColumn`](crate::pool_budget::JobKind)
 //! on the threads no other job keeps busy, and while every thread is busy,
@@ -19,6 +20,16 @@ use bevy::tasks::Task;
 use futures_lite::future;
 
 use crate::chunk::CHUNK_SIZE_I;
+use crate::light::config::LightPrecision;
+
+/// The direct sky a walked column leaves its voxel: the sky level, in steps
+/// of `precision`, and the packed sky light colour.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) struct ColumnSky {
+    pub sky: u8,
+    pub color: u16,
+    pub precision: LightPrecision,
+}
 
 /// The voxel whose column the walk of the chunk position `position` reads:
 /// the chunk's middle voxel.
@@ -31,7 +42,7 @@ struct Walk {
     position: IVec3,
     /// The walk cache's generation as the walk started.
     generation: u64,
-    task: Task<bool>,
+    task: Task<ColumnSky>,
 }
 
 /// What hinted air the tag map holds, and how its positions read.
@@ -64,8 +75,8 @@ impl Hinting<'_> {
 /// out. See the module docs.
 #[derive(Default)]
 pub(crate) struct HintedColumns {
-    /// Whether the walked column of each position is open.
-    answers: HashMap<IVec3, bool>,
+    /// The direct sky the walked column of each position leaves it.
+    answers: HashMap<IVec3, ColumnSky>,
     /// Positions waiting for a walk to start.
     wanted: HashSet<IVec3>,
     running: Vec<Walk>,
@@ -76,10 +87,10 @@ pub(crate) struct HintedColumns {
 }
 
 impl HintedColumns {
-    /// Whether the walked column at `position` is open, if a walk has
-    /// answered. With no answer and no walk running, the position waits for
-    /// one.
-    pub fn answer(&mut self, position: IVec3) -> Option<bool> {
+    /// The direct sky the walked column at `position` leaves it, if a walk
+    /// has answered. With no answer and no walk running, the position waits
+    /// for one.
+    pub fn answer(&mut self, position: IVec3) -> Option<ColumnSky> {
         let answer = self.answers.get(&position).copied();
         if answer.is_none() && !self.walking.contains(&position) {
             self.wanted.insert(position);
@@ -114,7 +125,7 @@ impl HintedColumns {
         let mut finished = 0;
         let mut index = 0;
         while index < self.running.len() {
-            let Some(open) =
+            let Some(sky) =
                 future::block_on(future::poll_once(&mut self.running[index].task))
             else {
                 index += 1;
@@ -129,7 +140,7 @@ impl HintedColumns {
             if walk.generation != self.generation {
                 self.wanted.insert(walk.position);
             }
-            if self.answers.insert(walk.position, open) != Some(open) {
+            if self.answers.insert(walk.position, sky) != Some(sky) {
                 changed.push(walk.position);
             }
         }
@@ -147,7 +158,11 @@ impl HintedColumns {
 
     /// Starts walks for up to `count` waiting positions, each in the task
     /// `spawn` makes for it.
-    pub fn start(&mut self, count: usize, mut spawn: impl FnMut(IVec3) -> Task<bool>) {
+    pub fn start(
+        &mut self,
+        count: usize,
+        mut spawn: impl FnMut(IVec3) -> Task<ColumnSky>,
+    ) {
         let started: Vec<IVec3> = self.wanted.iter().take(count).copied().collect();
         for position in started {
             self.wanted.remove(&position);

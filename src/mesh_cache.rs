@@ -6,14 +6,59 @@ use std::{
 use bevy::{platform::collections::HashMap, prelude::*};
 use weak_table::WeakValueHashMap;
 
-use crate::prelude::VoxelWorldConfig;
+use crate::{
+    blended_order::BlendedTriangles, meshing::FaceGroup, prelude::VoxelWorldConfig,
+};
 
-/// This is used to keep a reference to a mesh handle in each chunk entity. This ensures that the WeakMap
-/// we use to look up mesh handles can drop handles that no chunks are using anymore.
+/// The mesh handles of one chunk, one for each face group that has faces.
+///
+/// Every chunk holding the same voxels shares one `GroupMeshes`. Its chunks
+/// draw the same handles in every face group but one: a blended mesh that
+/// resorts, which each chunk copies at its first sort.
+#[derive(Debug)]
+pub(crate) struct GroupMeshes(
+    Vec<(FaceGroup, Handle<Mesh>)>,
+    Option<Arc<BlendedTriangles>>,
+);
+
+impl GroupMeshes {
+    /// Returns the meshes of each group in `meshes`, where `blended` holds the
+    /// triangles of the blended mesh when that mesh resorts.
+    pub fn new(
+        meshes: Vec<(FaceGroup, Handle<Mesh>)>,
+        blended: Option<Arc<BlendedTriangles>>,
+    ) -> Self {
+        Self(meshes, blended)
+    }
+
+    /// Returns the triangles of the blended mesh when that mesh resorts.
+    pub fn blended_triangles(&self) -> Option<&Arc<BlendedTriangles>> {
+        self.1.as_ref()
+    }
+
+    /// Returns each group other than the opaque one with its mesh.
+    pub fn translucent(&self) -> impl Iterator<Item = (FaceGroup, &Handle<Mesh>)> {
+        self.0
+            .iter()
+            .filter(|(group, _)| *group != FaceGroup::OPAQUE)
+            .map(|(group, mesh)| (*group, mesh))
+    }
+
+    /// Returns the mesh of `group`, or `None` when the chunk has no faces in
+    /// it.
+    pub fn get(&self, group: FaceGroup) -> Option<&Handle<Mesh>> {
+        self.0
+            .iter()
+            .find_map(|(held, mesh)| (*held == group).then_some(mesh))
+    }
+}
+
+/// Keeps the meshes of a chunk alive while the chunk entity shows them. The
+/// weak map that looks up cached meshes drops the meshes no chunk holds.
 #[derive(Component)]
-pub(crate) struct MeshRef(pub Arc<Handle<Mesh>>);
+pub(crate) struct MeshRef(pub Arc<GroupMeshes>);
 
-pub(crate) type WeakMeshMap = WeakValueHashMap<u64, Weak<Handle<Mesh>>>;
+pub(crate) type WeakMeshMap = WeakValueHashMap<u64, Weak<GroupMeshes>>;
 
 // TODO: Refactor this out of MeshCache. This is a bit of an afterthough, since user bundles are added via
 // the meshing delegate function, which only runs if there's no chached mesh for the chunk. Hence the need
@@ -50,7 +95,7 @@ impl<C: VoxelWorldConfig> MeshCache<C> {
         }
     }
 
-    pub fn get_mesh_handle(&self, voxels_hash: &u64) -> Option<Arc<Handle<Mesh>>> {
+    pub fn get_mesh_handle(&self, voxels_hash: &u64) -> Option<Arc<GroupMeshes>> {
         #[cfg(feature = "trace")]
         let _span = bevy::log::info_span!("wait_mesh_cache_read").entered();
         self.mesh_handles.read().unwrap().get(voxels_hash)
@@ -80,7 +125,7 @@ impl<C: VoxelWorldConfig> Default for MeshCache<C> {
     }
 }
 
-type MeshHandleRef = Arc<Handle<Mesh>>;
+type MeshHandleRef = Arc<GroupMeshes>;
 
 #[derive(Resource, Deref, DerefMut)]
 pub(crate) struct MeshCacheInsertBuffer<C: VoxelWorldConfig>(

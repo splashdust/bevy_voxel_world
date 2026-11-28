@@ -8,7 +8,7 @@ use std::sync::Arc;
 use bevy::ecs::system::RunSystemOnce;
 use bevy::prelude::*;
 
-use crate::light::color::{pack, tag_cut};
+use crate::light::color::{pack, tag_cut, WHITE};
 use crate::light::route::LightRoute;
 use crate::light::LightSettings;
 use crate::prelude::*;
@@ -306,4 +306,88 @@ fn hinted_air_beyond_the_spawning_distance_answers_open_sky() {
     assert_eq!(answer(&app, FAR_UNDER), Some(OPEN_SKY));
     // A walk would find the island above it.
     assert_eq!(middle_light(&mut app, FAR_UNDER), LightLevels::new(0, 0));
+}
+
+/// Glass that passes only red light, and drops none of it.
+const PURE_RED_GLASS: u8 = 10;
+
+/// Returns [`islands`] with the island at [`ISLAND`] made of
+/// [`PURE_RED_GLASS`].
+fn red_glass_island(p: IVec3) -> WorldVoxel {
+    match islands(p) {
+        WorldVoxel::Solid(_) if p.div_euclid(IVec3::splat(32)) == ISLAND => {
+            WorldVoxel::Solid(PURE_RED_GLASS)
+        }
+        voxel => voxel,
+    }
+}
+
+/// Returns the most common packed sky light colour that `light_at` reads
+/// among the voxels with sky light of the chunk position `chunk`.
+fn most_common_sky_color(app: &mut App, chunk: IVec3) -> u16 {
+    app.world_mut()
+        .run_system_once(move |voxel_world: VoxelWorld<LampWorld>| {
+            let mut counts: HashMap<u16, usize> = HashMap::new();
+            for local in crate::test::light::voxel_light::origin_voxels() {
+                let levels = voxel_world.light_at(chunk * 32 + local).unwrap();
+                if levels.sky > 0.0 {
+                    *counts.entry(pack(levels.sky_color)).or_default() += 1;
+                }
+            }
+            counts
+                .into_iter()
+                .max_by_key(|(color, count)| (*count, std::cmp::Reverse(*color)))
+                .unwrap()
+                .0
+        })
+        .unwrap()
+}
+
+/// The sky light colour the tag map holds at `position`.
+fn sky_color_answer(app: &App, position: IVec3) -> Option<u16> {
+    route(app).tag_map()?.sky_color_answer(position)
+}
+
+#[test]
+fn hinted_air_under_red_glass_carries_a_red_sky_colour_in_its_entry() {
+    let mut app = app(LampWorld {
+        scene: Arc::new(red_glass_island),
+        translucent: vec![(
+            PURE_RED_GLASS,
+            Translucency::blended().with_light_filter(
+                LightFilter::dim(0.0).with_color(Color::linear_rgb(1.0, 0.0, 0.0)),
+            ),
+        )],
+        ..island_world()
+    });
+    settle(&mut app, "the island to stream in");
+    assert!(holds_entry(&app, BELOW_ISLAND));
+    assert!(!holds_entry(&app, UNDER));
+    spawn_body(&mut app, BELOW_ISLAND);
+    spawn_body(&mut app, UNDER);
+    let red = pack(LinearRgba::RED);
+    // Under the light entry, its most common sky light colour, and further
+    // down, the colour of the filters its column walk passes.
+    update_until(&mut app, "the walk under the island", |app| {
+        sky_color_answer(app, UNDER) == Some(red)
+    });
+    assert_eq!(answer(&app, UNDER), Some(OPEN_SKY));
+    let below = sky_color_answer(&app, BELOW_ISLAND);
+    assert_ne!(below, Some(WHITE));
+    assert_eq!(below, Some(most_common_sky_color(&mut app, BELOW_ISLAND)));
+    let read = middle_light(&mut app, UNDER);
+    assert_eq!((read.sky, read.sky_color), (15.0, LinearRgba::RED));
+}
+
+#[test]
+fn a_world_without_a_coloured_filter_holds_white_in_every_entry() {
+    let mut app = island_app();
+    spawn_body(&mut app, BELOW_ISLAND);
+    spawn_body(&mut app, UNDER);
+    update_until(&mut app, "the walk under the island", |app| {
+        answer(app, UNDER) != Some(OPEN_SKY)
+    });
+    for position in [BELOW_ISLAND, UNDER] {
+        assert_eq!(sky_color_answer(&app, position), Some(WHITE), "{position}");
+    }
 }

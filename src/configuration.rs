@@ -1,12 +1,13 @@
 use std::hash::Hash;
 use std::sync::Arc;
 
-use crate::chunk::{ChunkData, ChunkKey, VoxelArray, PADDED_CHUNK_SIZE};
+use crate::chunk::{ChunkData, ChunkKey, PADDED_CHUNK_SIZE};
 #[cfg(feature = "dislodged_fragments")]
 use crate::dislodged_fragments::FragmentDetection;
 #[cfg(feature = "light_propagation")]
 use crate::light::config::{Emission, LightPropagation};
-use crate::meshing::{generate_chunk_mesh_for_shape, scale_texture_coordinates};
+use crate::meshing::{generate_chunk_mesh, ChunkMeshes, MeshingInput};
+use crate::translucency::{Translucency, TranslucentLook};
 use crate::voxel::WorldVoxel;
 use bevy::prelude::*;
 
@@ -25,8 +26,23 @@ pub type VoxelLookupFn<I = u8> =
 pub type LodLevel = u8;
 /// Makes the voxel lookup function for one chunk.
 ///
-/// It is given the chunk's position in level-0 chunks, its LOD level, and its
-/// previous data if the chunk was generated before.
+/// It is given the position of the chunk in level-0 chunks, its LOD level,
+/// and the previous data of the chunk if it was generated before.
+///
+/// # Above level 0
+///
+/// At LOD level `L`, the voxel a lookup returns stands for a cell `1 << L`
+/// voxels wide, for meshing and for light. So a pane of glass or a canopy
+/// one voxel thick shows far away only where a lookup lands on it. A
+/// generator that wants thin glass and canopies to last far away thickens
+/// them at the levels it is given. A cell of a translucent material dims
+/// light as much as the voxels it stands for.
+///
+/// The padding of a chunk is the ring of voxels just outside it, which the
+/// mesher reads to decide the faces at its border. A face of a translucent
+/// voxel beside `Unset` shows, so padding left `Unset` gives a translucent
+/// voxel at the border its outer face, as a skirt. A generator that wants no
+/// skirt returns the translucent voxel in the padding too.
 pub type VoxelLookupDelegate<I = u8> =
     Box<dyn Fn(IVec3, LodLevel, Option<ChunkData<I>>) -> VoxelLookupFn<I> + Send + Sync>;
 
@@ -42,11 +58,12 @@ pub const fn padded_chunk_shape_uniform(edge: u32) -> UVec3 {
     UVec3::splat(edge + 2)
 }
 
-pub type ChunkMeshingFn<I, UB> = Box<
-    dyn FnMut(VoxelArray<I>, UVec3, UVec3, TextureIndexMapperFn<I>) -> (Mesh, Option<UB>)
-        + Send
-        + Sync,
->;
+/// Meshes one chunk, returning its meshes and an optional bundle to insert on
+/// the chunk entity.
+///
+/// See [`VoxelWorldConfig::chunk_meshing_delegate`].
+pub type ChunkMeshingFn<I, UB> =
+    Box<dyn FnMut(MeshingInput<I>) -> (ChunkMeshes, Option<UB>) + Send + Sync>;
 pub type ChunkMeshingDelegate<I, UB> = Option<
     Box<
         dyn Fn(
@@ -108,9 +125,16 @@ pub trait VoxelWorldConfig: Resource + Default + Clone {
     /// so it's a good idea to keep it small.
     type MaterialIndex: Copy + Hash + PartialEq + Eq + Default + Send + Sync;
 
-    /// This type is used to insert a custom component bundle in generated chunks during meshing.
-    /// It is part of the return type of the chunk_meshing_delegate function.
-    /// If you are not using this feature, you can set this to `()`.
+    /// A bundle of components that the meshing delegate gives a chunk as it
+    /// meshes it, from the return value of `chunk_meshing_delegate`. Set it
+    /// to `()` if you don't use it.
+    ///
+    /// The bundle goes on the chunk entity alone. The faces of translucent
+    /// materials draw from child entities of the chunk, which don't carry
+    /// it. A component that the drawing of those faces must see too, such as
+    /// `RenderLayers`, reaches the children when the bundle holds it as
+    /// `Propagate(RenderLayers::layer(1))` and the app adds
+    /// `HierarchyPropagatePlugin::<RenderLayers>`.
     type ChunkUserBundle: Bundle + Clone;
 
     /// Maximum distance in chunks to spawn chunks, depending on the [`ChunkSpawnStrategy`]
@@ -147,10 +171,15 @@ pub trait VoxelWorldConfig: Resource + Default + Clone {
 
     /// Number of rays to cast when spawning chunks.
     ///
-    /// A ray passes through generated chunks that are not completely solid, and
+    /// A ray passes through generated chunks that are not completely opaque, and
     /// through missing chunks whose [fill hint](Self::chunk_fill_hint) says they
-    /// are empty. It spawns the first chunks past them. So chunks spawn from the
+    /// are air. It spawns the first chunks past them. So chunks spawn from the
     /// camera outwards as the chunks in front of them are generated.
+    ///
+    /// Voxels of a material that
+    /// [`translucent_materials`](Self::translucent_materials) declares don't
+    /// stop a ray, so the chunks behind glass and the floor of a deep lake
+    /// spawn. No setting makes a ray stop at them.
     ///
     /// Higher values will result in more chunks being spawned per frame, but
     /// will also increase cpu load.
@@ -166,14 +195,19 @@ pub trait VoxelWorldConfig: Resource + Default + Clone {
     /// optional speed-up: the world works fully without them, and a hint never
     /// fills a chunk's data.
     ///
-    /// Spawning rays pass through missing chunks hinted empty and stop at
-    /// missing chunks hinted solid, and spawn neither. A world that hints where
-    /// it is empty and where it is solid therefore streams only the chunks in
+    /// Spawning rays pass through missing chunks hinted air and stop at missing
+    /// chunks hinted opaque, and spawn neither. A world that hints where it is
+    /// air and where it is opaque therefore streams only the chunks in
     /// between. Its rays reach those chunks, up to the spawning distance, in one
     /// frame instead of finding them chunk by chunk. Where no chunk covers a
     /// voxel, [`get_voxel`](crate::prelude::VoxelWorld::get_voxel) and
     /// [`raycast`](crate::prelude::VoxelWorld::raycast) answer from the hint of
     /// the voxel's level-0 chunk.
+    ///
+    /// A chunk hinted to be one translucent material throughout still spawns
+    /// and generates, since it has faces to draw. Spawning rays pass through it
+    /// as through air, before and after it spawns, so every chunk of a hinted
+    /// lake spawns along with the floor below it.
     ///
     /// Chunks within `min_despawn_distance` of a camera spawn whatever their
     /// hint, and are generated through the voxel lookup delegate like any other.
@@ -182,8 +216,9 @@ pub trait VoxelWorldConfig: Resource + Default + Clone {
     /// the chunk or in the level-0 chunks its padding samples, is treated as
     /// `Unknown`, since the hint doesn't know about voxel edits.
     ///
-    /// This is called for every missing chunk a spawning ray passes through.
-    /// With [`ChunkSpawnStrategy::Close`] it is also called each frame for every
+    /// This is called for every missing chunk a spawning ray passes through. In
+    /// a world with translucent materials, it is also called for every chunk a
+    /// ray reaches that is spawned but not yet published. With [`ChunkSpawnStrategy::Close`] it is also called each frame for every
     /// hinted chunk within the spawning distance, since the flood fill continues
     /// past hinted chunks without spawning them. Keep it cheap: a few
     /// comparisons on the key, not a noise sample.
@@ -229,29 +264,35 @@ pub trait VoxelWorldConfig: Resource + Default + Clone {
         Box::new(|_, _, _| Box::new(|_, _| WorldVoxel::Unset))
     }
 
-    /// A function that returns a function that computes the mesh for a chunk
+    /// Makes the meshing function of one chunk, for a mesher of your own.
     ///
-    /// The delegate will be called every time a new chunk needs to be computed. The delegate should
-    /// return a function that returns a Mesh. This function needs to be thread-safe, since chunk computation
-    /// happens on a separate thread.
+    /// The delegate is called with the position of the chunk in level-0
+    /// chunks, its LOD level, its data and mesh shapes, and its previous data
+    /// if the chunk was generated before. The function it returns runs on a
+    /// thread of the task pool, so it may take as long as it needs.
     ///
-    /// The input to the function is the voxel array for the chunk, the position of the chunk and the texture
-    /// index mapper function.
+    /// The function gets a [`MeshingInput`] and returns [`ChunkMeshes`], with
+    /// an optional bundle to insert on the chunk entity. A mesher whose faces
+    /// are all opaque returns `(mesh.into(), None)`. A mesher that adds to the
+    /// built-in mesher calls
+    /// [`generate_chunk_mesh`](crate::custom_meshing::generate_chunk_mesh) with
+    /// the input. The faces a mesher shows should follow the face rules in
+    /// [`MeshingInput::materials`], so that they agree with the rest of the
+    /// world.
     ///
-    /// The delegate builds the mesh as for a level-0 chunk, with the corner of
-    /// the chunk's first voxel at (1, 1, 1), just inside the padding. The mesh
-    /// of a chunk above level 0 is then scaled up to the chunk's extent.
+    /// The function builds the mesh as for a level-0 chunk, with the corner of
+    /// the first voxel of the chunk at (1, 1, 1), just inside the padding. The
+    /// crate scales the mesh of a chunk above level 0 up to the extent of the
+    /// chunk. Only positions are scaled, and other attributes are left as
+    /// built. A mesher whose texture coordinates advance by one per voxel
+    /// should scale them by `1 << lod_level` itself, as `generate_chunk_mesh`
+    /// does, so that the texture stays the same size at every level.
     ///
-    /// Only positions are scaled; other attributes are left as built. A delegate
-    /// whose texture coordinates advance by one per voxel, as the default
-    /// mesher's do, should scale them by `1 << lod_level` itself, so the texture
-    /// stays the same size at every level.
-    ///
-    /// With the `sub_grids` feature it meshes sub-grids' chunks too. A
-    /// sub-grid's chunk is at level 0, and the delegate gets its position on
-    /// the sub-grid's own grid and isn't told which grid it is on, so a
-    /// chunk holding the same voxels meshes the same in any grid, and the
-    /// grids share its mesh.
+    /// With the `sub_grids` feature, the delegate meshes the chunks of
+    /// sub-grids too. The chunk of a sub-grid is at level 0. The delegate gets
+    /// its position on the grid of the sub-grid, and isn't told which grid it
+    /// is on. A chunk holding the same voxels then meshes the same in any
+    /// grid, and the grids share its mesh.
     fn chunk_meshing_delegate(
         &self,
     ) -> ChunkMeshingDelegate<Self::MaterialIndex, Self::ChunkUserBundle> {
@@ -286,7 +327,7 @@ pub trait VoxelWorldConfig: Resource + Default + Clone {
     /// When a position's level changes, the chunks at the new level spawn first,
     /// and the old ones retire once the new ones cover them. The levels overlap
     /// briefly instead of leaving a hole. A new chunk hidden from every camera
-    /// behind solid chunks isn't waited for, since it may never spawn. Chunks
+    /// behind opaque chunks isn't waited for, since it may never spawn. Chunks
     /// generate largest on screen first, so far coarse chunks fill in alongside
     /// near fine ones.
     ///
@@ -320,6 +361,11 @@ pub trait VoxelWorldConfig: Resource + Default + Clone {
 
     /// The padded shape that chunks at the given LOD level are meshed at. The
     /// default is the padded `CHUNK_SIZE` cube at every level.
+    ///
+    /// The built-in mesher meshes at most a padded 64 voxels along each axis.
+    /// It resamples a larger shape down to 64, and the world warns once,
+    /// naming the level. A larger shape needs a
+    /// [`chunk_meshing_delegate`](Self::chunk_meshing_delegate) of your own.
     fn chunk_meshing_shape(&self, _lod_level: LodLevel) -> UVec3 {
         UVec3::splat(PADDED_CHUNK_SIZE)
     }
@@ -394,6 +440,60 @@ pub trait VoxelWorldConfig: Resource + Default + Clone {
         Vec::new()
     }
 
+    /// The materials whose voxels let light and sight through, and how each one
+    /// draws. Empty by default, and then every solid voxel is opaque and the
+    /// world does no work for translucency.
+    ///
+    /// A translucent voxel shows the faces of the voxels beside it, as air does,
+    /// and its own faces draw with the alpha of its texture: see [`Translucency`]
+    /// for the kinds and for which faces show. Spawning rays pass translucent
+    /// voxels, so chunks seen through glass or water spawn. In every other way a
+    /// translucent voxel is solid. Ray casts hit it, unless the filter of the ray
+    /// cast skips its material, and edits, edit deltas, fill hints and dislodged
+    /// fragments treat it as any solid voxel.
+    ///
+    /// A material listed twice takes its first entry. A material can be emissive
+    /// and translucent at once, such as a glowing crystal. The light it gives off
+    /// leaves it unfiltered, and light from elsewhere passing through it takes its
+    /// light filter.
+    ///
+    /// Only a world with light propagation reads light filters. Any other world
+    /// draws translucent faces as declared and ignores the filters.
+    ///
+    /// # Changes
+    ///
+    /// The list is read again each time the config changes, and each change
+    /// redoes only what it needs:
+    ///
+    /// - A change of light filter alone relights every chunk that holds a solid
+    ///   voxel, as a change of sky reach does. Sky light also forgets the light
+    ///   filters it remembers of chunk positions that aren't loaded, and reads
+    ///   those positions again as it needs them.
+    /// - A change of how a material draws, such as cutout to blended, its inner
+    ///   faces or its ambient occlusion, meshes the chunks again from the voxels
+    ///   and light they already have.
+    /// - Making a material translucent or opaque generates the chunks that hold a
+    ///   solid voxel again, which also meshes and relights them.
+    ///
+    /// Each change works through the chunks nearest the camera first, and each
+    /// chunk shows its old look until its new one lands. So the time a change
+    /// takes to land everywhere grows with the number of loaded chunks.
+    ///
+    /// The first time a running world switches between light filters that are all
+    /// colourless and light filters with a colour, its chunk shaders compile for
+    /// the new case, and that frame waits for them.
+    fn translucent_materials(&self) -> Vec<(Self::MaterialIndex, Translucency)> {
+        Vec::new()
+    }
+
+    /// How the translucent faces of the world draw. The defaults suit most worlds.
+    ///
+    /// Read again each time the config changes. See [`TranslucentLook`] for what
+    /// each setting does, and what a change of it redoes.
+    fn translucent_look(&self) -> TranslucentLook {
+        TranslucentLook::default()
+    }
+
     /// The world's settings for finding dislodged fragments, or `None` for
     /// no detection, the default.
     ///
@@ -427,43 +527,16 @@ pub trait VoxelWorldConfig: Resource + Default + Clone {
     }
 }
 
-pub fn default_chunk_meshing_delegate<I: PartialEq + Copy, UB: Bundle>(
-    pos: IVec3,
-    lod_level: LodLevel,
-    data_shape: UVec3,
-    mesh_shape: UVec3,
+/// Makes the meshing function of the built-in mesher, which meshes with
+/// [`generate_chunk_mesh`].
+pub fn default_chunk_meshing_delegate<I: Copy + Eq + std::hash::Hash, UB: Bundle>(
+    _pos: IVec3,
+    _lod_level: LodLevel,
+    _data_shape: UVec3,
+    _mesh_shape: UVec3,
     _previous_data: Option<ChunkData<I>>,
 ) -> ChunkMeshingFn<I, UB> {
-    Box::new(
-        move |voxels: VoxelArray<I>,
-              data_shape_in: UVec3,
-              mesh_shape_in: UVec3,
-              texture_index_mapper: TextureIndexMapperFn<I>| {
-            let data_shape = if data_shape_in == UVec3::ZERO {
-                data_shape
-            } else {
-                data_shape_in
-            };
-            let mesh_shape = if mesh_shape_in == UVec3::ZERO {
-                mesh_shape
-            } else {
-                mesh_shape_in
-            };
-
-            let voxels_slice: Arc<[WorldVoxel<I>]> = voxels.clone();
-            let mut mesh = generate_chunk_mesh_for_shape(
-                voxels_slice,
-                pos,
-                data_shape,
-                mesh_shape,
-                texture_index_mapper,
-            );
-            // The texture coordinates advance by one per voxel. The mesh of a
-            // chunk above level 0 is scaled up to its extent, so scale them too.
-            scale_texture_coordinates(&mut mesh, (1 << lod_level) as f32);
-            (mesh, None)
-        },
-    )
+    Box::new(|input| (generate_chunk_mesh(&input), None))
 }
 
 /// A predefined world config that can be used instead of creating your own

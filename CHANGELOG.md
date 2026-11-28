@@ -27,8 +27,34 @@ The computational cost of coloured light grows mainly with these factors:
 - The number of colours within propagation reach of each chunk (solving)
 - The number of chunks where colours mix (memory)
 
+### Translucent materials
+
+A world can now declare some of its materials translucent, so the faces behind them show. It lists them from the new `VoxelWorldConfig::translucent_materials` hook, each with a `Translucency`:
+
+- `Translucency::cutout()` for materials whose faces are fully opaque or fully clear at each point of the texture, like leaves and grates.
+- `Translucency::blended()` for materials whose faces let part of what's behind them show through, like glass.
+- `Translucency::multiplied()` for blended materials whose faces tint what's behind, for example stained glass.
+
+In a world with `light_propagation`, a translucent material has a `LightFilter`, which dims the light passing through it, and can give that light a colour.
+
+The cost of translucency grows with these factors:
+
+- The number of chunks that hold translucent voxels (meshing and drawing)
+- The number of chunks around the camera that hold blended faces, under `BlendedOrder::Sorted` (sorting as the camera moves)
+- The number of light filters within light reach of each chunk, and whether they have a colour (solving)
+- The number of loaded chunks, when the declaration changes (remeshing or relighting)
+
+### One built-in mesher
+
+The binary mesher is now the only built-in mesher, and block-mesh is no longer a dependency, so a game build no longer pulls in `ilattice`, `ndcopy` and a second `glam`. Every world whose meshing shape is at most a padded 64 voxels along each axis meshes and draws as before, with the same meshes.
+
+A custom mesher now gets one `MeshingInput` and returns `ChunkMeshes`: see "Migrating from 0.19.3" below.
+
 ### Other changes
 
+- A chunk meshing shape over a padded 64 voxels along an axis is resampled down to 64 by the built-in mesher, and the world warns once, naming the LOD level. A larger shape needs a custom mesher. Before, such shapes were meshed with block-mesh.
+- `ChunkPublished` no longer fires for a remesh, which meshes the published voxels of a chunk again after a change of how a material draws, and publishes no voxel data. It still fires after every chunk task that publishes voxel data. `ChunkWillRemesh` fires before every chunk task, a remesh included.
+- Streaming stops only at opaque voxels. The occupancy that spawning rays and fill hints read now tells open, mixed and opaque chunks apart, so rays pass through translucent voxels, and a chunk hinted as one translucent material spawns.
 - Voxel gizmos now draw in `PostUpdate`, after transform propagation, so a gizmo on a sub-grid stays on its voxel as the sub-grid moves.
 
 ### Bug fixes
@@ -39,7 +65,7 @@ The computational cost of coloured light grows mainly with these factors:
 
 ### Migrating from 0.19.3
 
-No Rust signature changed. Only the cases below break.
+Only the cases below break.
 
 #### 1. A custom vertex shader in an unlit world must write `local_position` and `local_normal`
 
@@ -65,7 +91,7 @@ out.world_grid_position = out.world_position.xyz;
 
 #### 3. `LightPropagation` and `LightLook` have new fields
 
-`LightPropagation` gains `skip_unreached_colors`, and with `sub_grids` also `sub_grid_sky`. `LightLook` gains `tinted_glow`. A `LightPropagation` or `LightLook` written out in full needs them, or `..default()`:
+`LightPropagation` gains `skip_unreached_colors`, and with `sub_grids` also `sub_grid_sky`. `LightLook` gains `tinted_glow` and `tinted_reflections`. A `LightPropagation` or `LightLook` written out in full needs them, or `..default()`:
 
 ```rust
 // now
@@ -85,6 +111,51 @@ let around = voxel_falloff(levels.voxel);
 
 // now: an f32 level, times its light colour
 let around = voxel_falloff(levels.voxel) * levels.voxel_color;
+```
+
+#### 5. A meshing function takes `MeshingInput` and returns `ChunkMeshes`
+
+`ChunkMeshingFn` takes one `MeshingInput` in place of four arguments, and returns `ChunkMeshes` in place of a `Mesh`. `MeshingInput` holds the voxels, the data and mesh shapes, the LOD level, the texture index mapper, and the face rules of the world in `MeshingMaterials`. A mesher whose faces are all opaque changes by one line:
+
+```rust
+// 0.19.3
+Box::new(|voxels, data_shape, mesh_shape, texture_index_mapper| {
+    (my_mesh(&voxels, &texture_index_mapper), None)
+})
+
+// now
+Box::new(|input: MeshingInput<u8>| {
+    (my_mesh(&input.voxels, &input.texture_index_mapper).into(), None)
+})
+```
+
+#### 6. `generate_chunk_mesh` takes `&MeshingInput`
+
+`generate_chunk_mesh` takes the input of the meshing function and returns `ChunkMeshes`. It resamples to the mesh shape, so `generate_chunk_mesh_for_shape` is gone. It also scales its texture coordinates by the LOD level, so a mesher that called `scale_texture_coordinates` after it must stop, or the texture shrinks on coarse chunks. `mesh_from_quads` is gone with block-mesh. `generate_chunk_mesh` and `default_chunk_meshing_delegate` now need a material index that is `Copy + Eq + Hash`, which every `MaterialIndex` already is.
+
+```rust
+// 0.19.3
+let mut mesh = generate_chunk_mesh_for_shape(voxels, pos, data_shape, mesh_shape, mapper);
+scale_texture_coordinates(&mut mesh, (1 << lod_level) as f32);
+
+// now
+let meshes = generate_chunk_mesh(&input);
+```
+
+#### 7. `WorldVoxel` no longer implements the traits of block-mesh
+
+`WorldVoxel` no longer implements `Voxel` and `MergeVoxel` of block-mesh, which is no longer a dependency. A game that meshes with block-mesh depends on it itself, wraps `WorldVoxel` in a type of its own, and implements the traits for that type. The `custom_meshing` example shows the wrapper, `BlockVoxel`.
+
+#### 8. The `LightLevels` of the shader gains `sky_color`
+
+A custom shader that builds a `LightLevels` must pass `sky_color` as its last field: the colour sky light took from light filters, white without `SKY_COLOR`. A shader that only reads `LightLevels` doesn't change, and one that doesn't use Bevy PBR shows sky light as `sky_brightness(levels.sky) * levels.sky_color`. The shader functions `read_front`, `smoothed_read` and `eight_read` take a `sky_colors` argument, and the shader `LightLook` gains `tinted_reflections` as its last field, which breaks only a shader that declares its own copy of it.
+
+```wesl
+// before
+LightLevels(sky, voxel, own_voxel, voxel_color, own_voxel_color)
+
+// now
+LightLevels(sky, voxel, own_voxel, voxel_color, own_voxel_color, vec3<f32>(1.0))
 ```
 
 ## 0.19.3

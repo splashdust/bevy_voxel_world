@@ -7,8 +7,10 @@
 // output the local position and local normal of each face in every world,
 // and the tag of the chunk under the `VOXEL_LIGHT` shader def. A fragment
 // shader reads the light of a face with `sample_face_light`, and applies it
-// to the PBR input with `apply_voxel_light`, the one place light meets the
-// PBR calculation. A shader without PBR can use `sky_brightness` and
+// to the PBR input with `apply_voxel_light` before the lighting of Bevy. It
+// then calls `finish_voxel_light` on the colour that `apply_pbr_lighting`
+// returns. Those two calls are the only places light meets the PBR
+// calculation. A shader without PBR can use `sky_brightness` and
 // `voxel_brightness` instead.
 //
 // Light is read from the position and normal of a face alone, so it reaches
@@ -47,30 +49,51 @@
 //
 // Bit 30 marks the chunk of a sub-grid, with or without a slot. A tag with a
 // slot sets bit 29 when the entry of the slot in the colour texture holds a
-// light colour other than white, or names a colour slot. A tag with no slot
-// holds its light colour in bits 16-29. Every read of a field masks the field
-// to its width, so a tag reads the same slot, LOD level and levels whatever
-// its colour bits and sub-grid bit hold.
+// light colour other than white, or names a colour slot. It sets bit 28 when
+// the sky entry of the slot holds a sky light colour other than white, or
+// names a colour slot of sky light colour. A tag with no slot holds its light
+// colour in bits 16-29, and always shows white sky light. Every read of a
+// field masks the field to its width, so a tag reads the same slot, LOD level
+// and levels whatever its colour bits and sub-grid bit hold.
 //
-// A world with an emissive material whose light colour isn't white sets the
-// `LIGHT_COLOR` shader def, and its material holds the colour texture of the
-// world at binding 203. The colour texture holds one `R16Uint` texel per
-// slot, the entry of that slot, at the place of the slot in the grid of
-// slots. Past the entries along z lie the colour slots. An entry holds the
-// packed light colour of its chunk, or names the colour slot of the chunk. A
-// colour slot holds a packed light colour per cell, laid out as a slot is.
+// A world with an emissive material whose light colour isn't white, or with
+// a light filter of some colour, sets the `LIGHT_COLOR` shader def, and its
+// material holds the colour texture of the world at binding 203. The colour
+// texture holds one `R16Uint` texel per slot, the entry of that slot, at the
+// place of the slot in the grid of slots. Past those entries along z lies a
+// second block of entries laid out the same way, the sky entries. Past both
+// blocks lie the colour slots. An entry holds the packed light colour of its
+// chunk, or names the colour slot of the chunk. A sky entry holds the packed
+// sky light colour of its chunk, or names the colour slot of sky light colour
+// of the chunk. A colour slot holds a packed light colour or sky light colour
+// per cell, laid out as a slot is.
 //
-// Only under `LIGHT_COLOR` does the shader read colours, in `color_entry` and
-// `cell_color`, and mix them, in `mix_color` and `blend_color`. Without it
-// every colour is white, so the shader of a white world reads and mixes no
-// colours. In a coloured world, the extra cost of a face depends on its
-// chunk:
+// Only under `LIGHT_COLOR` does the shader read light colours, in
+// `color_entry` and `cell_color`, and mix them, in `mix_color` and
+// `blend_color`. Without it every light colour is white, so the shader of a
+// white world reads and mixes no colours. In a coloured world, the extra cost
+// of a face depends on its chunk:
 //
 // - A chunk with no slot, or with a slot and a tag that says white, costs a
 //   little arithmetic on its tag.
 // - A chunk whose entry holds its light colour costs one more texture read.
 // - A chunk with a colour slot costs that read, and one more read for each
 //   cell whose voxel light the face reads.
+//
+// Sky light colour is read only under the `SKY_COLOR` shader def, which a
+// world with a light filter of some colour sets beside `LIGHT_COLOR`. A world
+// with coloured lamps and no such filter doesn't set it, so its faces pay no
+// bit test for sky light colour. Under `SKY_COLOR`, a face of a chunk whose
+// tag sets bit 28 costs one more texture read, and with a colour slot of sky
+// light colour one more read for each cell whose sky light it reads. Sky
+// light colour multiplies only what sky light lights, and never mixes with
+// the light colour of voxel light: see `apply_voxel_light`.
+//
+// Under `SKY_COLOR`, a view with an environment map also tints the
+// reflections of the environment map by the sky light colour, while the
+// `tinted_reflections` of the look is on. Each fragment of a face whose sky
+// light colour isn't white samples the environment map once more for it:
+// see `tint_reflections`.
 //
 // With the `sub_grids` feature of the crate, a lit world sets the `SUB_GRIDS`
 // shader def, and its material holds the tag map of the world at binding
@@ -113,6 +136,14 @@ import bevy_pbr::render::{
     pbr_lighting::{LAYER_BASE, LAYER_CLEARCOAT},
 };
 
+@if(SKY_COLOR && ENVIRONMENT_MAP && !PREPASS_PIPELINE)
+import bevy_pbr::{
+    light_probe::environment_map,
+    render::clustered_forward as clustering,
+};
+@if(SKY_COLOR && ENVIRONMENT_MAP && !PREPASS_PIPELINE && STANDARD_MATERIAL_ANISOTROPY)
+import bevy_pbr::render::pbr_functions::bend_normal_for_anisotropy;
+
 // How light looks, from the world's `LightLook`. Each table is the brightness
 // of levels 0 to 15, with level 0 at 0.
 struct LightLook {
@@ -135,6 +166,9 @@ struct LightLook {
     // 1 when the faces of an emissive voxel glow tinted by its light colour:
     // see `glow_color`.
     tinted_glow: u32,
+    // 1 when the reflections of an environment map take the sky light colour
+    // of a face: see `tint_reflections`.
+    tinted_reflections: u32,
 }
 
 @group(constants::MATERIAL_BIND_GROUP) @binding(200)
@@ -143,7 +177,7 @@ var light_texture: texture_3d<u32>;
 @group(constants::MATERIAL_BIND_GROUP) @binding(201)
 var<uniform> light_look: LightLook;
 
-// The world's tag map, under `SUB_GRIDS`: see `tag_map_tag`.
+// The tag map of the world, under `SUB_GRIDS`: see `tag_map_entry`.
 @if(SUB_GRIDS)
 @group(constants::MATERIAL_BIND_GROUP) @binding(202)
 var tag_map: texture_2d<u32>;
@@ -154,6 +188,14 @@ var tag_map: texture_2d<u32>;
 @group(constants::MATERIAL_BIND_GROUP) @binding(203)
 var light_colors: texture_3d<u32>;
 
+// The sky light colour of the face that `apply_voxel_light` lit last, under
+// `SKY_COLOR`, which `tint_reflections` reads. It passes from one call to the
+// other this way so that `finish_voxel_light` takes the same arguments as
+// `remove_unshadowed_sun`. The ratio of the occlusion terms can't stand in for
+// it, since Bevy lowers the two terms by different amounts under SSAO.
+@if(SKY_COLOR)
+var<private> face_sky_color: vec3<f32> = vec3<f32>(1.0);
+
 const HAS_SLOT: u32 = 0x80000000u;
 const SLOT_SIDE: u32 = 34u;
 
@@ -163,6 +205,10 @@ const SUB_GRID: u32 = 0x40000000u;
 // Bit 29 of a tag with a slot: the entry of the slot holds a light colour
 // other than white, or names a colour slot.
 const COLORED: u32 = 0x20000000u;
+
+// Bit 28 of a tag with a slot: the sky entry of the slot holds a sky light
+// colour other than white, or names a colour slot of sky light colour.
+const SKY_COLORED: u32 = 0x10000000u;
 
 // The lowest of the tag bits that hold the light colour of a chunk with no
 // slot.
@@ -190,12 +236,20 @@ const SUN_TABLE: u32 = 2u;
 // behind the face, or 0 if the voxel behind it isn't emissive.
 // `own_voxel_color` is the light colour of that emissive voxel. Without
 // `LIGHT_COLOR`, both colours are white.
+//
+// `sky_color` is the colour the sky light took from the light filters it
+// passed, with its brightest component 1. It is white without `SKY_COLOR`.
+// The colour of the sky itself comes from the ambient light, environment map
+// and directional lights of the scene. A shader that doesn't use Bevy PBR
+// lights a face by sky light as
+// `sky_brightness(levels.sky) * levels.sky_color`.
 struct LightLevels {
     sky: f32,
     voxel: f32,
     own_voxel: f32,
     voxel_color: vec3<f32>,
     own_voxel_color: vec3<f32>,
+    sky_color: vec3<f32>,
 }
 
 // Returns the light colour that `packed` holds, packed as `light::color` in
@@ -276,16 +330,44 @@ fn cell_colors(tag: u32) -> CellColors {
     @if(LIGHT_COLOR) {
         if (tag & HAS_SLOT) != 0u && (tag & COLORED) != 0u {
             let entry = color_entry(tag);
-            if (entry >> 14u) == 3u {
-                let slots = textureDimensions(light_texture) / SLOT_SIDE;
-                let origin = color_slot_place(entry & 0x3FFFu) * SLOT_SIDE
-                    + vec3<u32>(0u, 0u, slots.z);
-                return CellColors(vec3<i32>(origin), 1u, vec3<f32>(1.0));
-            }
-            return CellColors(vec3<i32>(0), 0u, unpack_color(entry, 7u, 127.0));
+            return entry_colors(entry);
         }
     }
     return CellColors(vec3<i32>(0), 0u, chunk_color(tag));
+}
+
+// Returns where the colours of the cells of a slot come from, for a slot
+// whose entry or sky entry holds `entry`. An entry with the spare value 3 in
+// its top bits names a colour slot, which lies past both blocks of entries
+// along z. Any other entry holds the one colour of every cell.
+@if(LIGHT_COLOR)
+fn entry_colors(entry: u32) -> CellColors {
+    if (entry >> 14u) == 3u {
+        let slots = textureDimensions(light_texture) / SLOT_SIDE;
+        let origin = color_slot_place(entry & 0x3FFFu) * SLOT_SIDE
+            + vec3<u32>(0u, 0u, 2u * slots.z);
+        return CellColors(vec3<i32>(origin), 1u, vec3<f32>(1.0));
+    }
+    return CellColors(vec3<i32>(0), 0u, unpack_color(entry, 7u, 127.0));
+}
+
+// Returns where the sky light colours of the cells of the slot that `tag`
+// names come from. Only a chunk whose tag sets bit 28 reads its sky entry,
+// the texel of the second block of entries at the place of its slot. Every
+// other chunk, and every chunk without `SKY_COLOR`, shows white sky light.
+fn sky_cell_colors(tag: u32) -> CellColors {
+    @if(SKY_COLOR) {
+        if (tag & HAS_SLOT) != 0u && (tag & SKY_COLORED) != 0u {
+            let slots = textureDimensions(light_texture) / SLOT_SIDE;
+            let slot = vec3<u32>(slot_origin(tag)) / SLOT_SIDE;
+            let at = min(
+                slot + vec3<u32>(0u, 0u, slots.z),
+                textureDimensions(light_colors) - vec3<u32>(1u),
+            );
+            return entry_colors(textureLoad(light_colors, at, 0).r);
+        }
+    }
+    return CellColors(vec3<i32>(0), 0u, vec3<f32>(1.0));
 }
 
 // Returns where the colour slot `index` lies among the colour slots of the
@@ -419,12 +501,13 @@ fn load_cell(origin: vec3<i32>, cell: vec3<i32>) -> vec3<f32> {
 }
 
 // The light in front of a face. `sky` and `voxel` are levels from 0 to 15.
-// `color` is the light colour of the voxel light, with its brightest
-// component 1.
+// `color` is the light colour of the voxel light, and `sky_color` the sky
+// light colour of the sky light, each with its brightest component 1.
 struct FrontLight {
     sky: f32,
     voxel: f32,
     color: vec3<f32>,
+    sky_color: vec3<f32>,
 }
 
 // Returns the blend weights of the cell in front of a face and of its
@@ -435,7 +518,8 @@ struct FrontLight {
 //
 // A level of zero reads as a wall and weighs 0. The diagonal also weighs 0
 // when both cells beside it are zero, so no light passes through a corner
-// between two solids.
+// between two opaque voxels. A translucent voxel holds the light leaving it,
+// so its cell counts as air does.
 fn blend_weights(levels: vec4<f32>, du: f32, dv: f32) -> vec4<f32> {
     let w_front = step(0.01, levels.x) * (1.0 - du) * (1.0 - dv);
     let w_u = step(0.01, levels.y) * du * (1.0 - dv);
@@ -463,10 +547,13 @@ fn blend(levels: vec4<f32>, weights: vec4<f32>) -> f32 {
 // front of a face on the grid, blended over the voxel there and its three
 // nearest neighbours in the plane of the face. In a chunk with a colour slot,
 // the light colour blends over the cells whose voxel light counts, each
-// weighing its blend weight times its `mixing_weight`.
+// weighing its blend weight times its `mixing_weight`. With a colour slot of
+// sky light colour, the sky light colour blends the same way over the cells
+// whose sky light counts.
 fn smoothed_read(
     origin: vec3<i32>,
     colors: CellColors,
+    sky_colors: CellColors,
     front: vec3<f32>,
     axis: vec3<f32>,
 ) -> FrontLight {
@@ -495,24 +582,46 @@ fn smoothed_read(
     let sky = vec4<f32>(l0.x, l1.x, l2.x, l3.x);
     let voxel = vec4<f32>(l0.y, l1.y, l2.y, l3.y);
     let voxel_weights = blend_weights(voxel, du, dv);
+    let sky_weights = blend_weights(sky, du, dv);
     var color = colors.color;
     @if(LIGHT_COLOR) {
         if colors.slotted == 1u {
-            var mix = ColorMix(vec3<f32>(0.0), vec3<f32>(0.0));
-            for (var i = 0u; i < 4u; i++) {
-                if voxel_weights[i] > 0.0 {
-                    let cell_light = cell_color(colors, cells[i]);
-                    mix = blend_color(mix, cell_light, voxel[i], voxel_weights[i]);
-                }
-            }
-            color = mixed_color(mix);
+            color = blend_four_colors(colors, cells, voxel, voxel_weights);
+        }
+    }
+    var sky_color = sky_colors.color;
+    @if(SKY_COLOR) {
+        if sky_colors.slotted == 1u {
+            sky_color = blend_four_colors(sky_colors, cells, sky, sky_weights);
         }
     }
     return FrontLight(
-        blend(sky, blend_weights(sky, du, dv)),
+        blend(sky, sky_weights),
         blend(voxel, voxel_weights),
         color,
+        sky_color,
     );
+}
+
+// Returns the colour that the four `cells` of a smoothed read blend to, from
+// the colour slot `colors` names. Each cell whose weight in `weights` is
+// above 0 weighs that weight times its `mixing_weight` at its level in
+// `levels`.
+@if(LIGHT_COLOR)
+fn blend_four_colors(
+    colors: CellColors,
+    cells: array<vec3<i32>, 4>,
+    levels: vec4<f32>,
+    weights: vec4<f32>,
+) -> vec3<f32> {
+    var at = cells;
+    var mix = ColorMix(vec3<f32>(0.0), vec3<f32>(0.0));
+    for (var i = 0u; i < 4u; i++) {
+        if weights[i] > 0.0 {
+            mix = blend_color(mix, cell_color(colors, at[i]), levels[i], weights[i]);
+        }
+    }
+    return mixed_color(mix);
 }
 
 // Returns which of the 8 voxels of a 2x2x2 block in `mask` are joined to
@@ -627,7 +736,12 @@ fn blend_eight_colors(
 
 // The sky and voxel light at `front`, read from the 8 voxels around it,
 // weighted by their distance from it, for a face off the grid.
-fn eight_read(origin: vec3<i32>, colors: CellColors, front: vec3<f32>) -> FrontLight {
+fn eight_read(
+    origin: vec3<i32>,
+    colors: CellColors,
+    sky_colors: CellColors,
+    front: vec3<f32>,
+) -> FrontLight {
     let q = front - vec3<f32>(0.5);
     let base = floor(q);
     var t = q - base;
@@ -655,16 +769,24 @@ fn eight_read(origin: vec3<i32>, colors: CellColors, front: vec3<f32>) -> FrontL
         }
     }
     let voxel_counted = counted_voxels(voxel, weights, nearest);
+    let sky_counted = counted_voxels(sky, weights, nearest);
     var color = colors.color;
     @if(LIGHT_COLOR) {
         if colors.slotted == 1u {
             color = blend_eight_colors(colors, vec3<i32>(base), voxel, weights, voxel_counted);
         }
     }
+    var sky_color = sky_colors.color;
+    @if(SKY_COLOR) {
+        if sky_colors.slotted == 1u {
+            sky_color = blend_eight_colors(sky_colors, vec3<i32>(base), sky, weights, sky_counted);
+        }
+    }
     return FrontLight(
-        blend_eight(sky, weights, counted_voxels(sky, weights, nearest)),
+        blend_eight(sky, weights, sky_counted),
         blend_eight(voxel, weights, voxel_counted),
         color,
+        sky_color,
     );
 }
 
@@ -677,7 +799,7 @@ fn tag_levels(tag: u32) -> LightLevels {
         sky = f32(tag & 255u) / 17.0;
         voxel = f32((tag >> 8u) & 255u) / 17.0;
     }
-    return LightLevels(sky, voxel, 0.0, chunk_color(tag), vec3<f32>(1.0));
+    return LightLevels(sky, voxel, 0.0, chunk_color(tag), vec3<f32>(1.0), vec3<f32>(1.0));
 }
 
 // How many voxels wide the cells of the slot `tag` names are: `1 << L` for a
@@ -698,8 +820,8 @@ fn unit_normal(normal: vec3<f32>) -> vec3<f32> {
 // A face on the grid has its normal on an axis and its position on a plane
 // between cells. It reads the cell in front of it, at `local + n / 2`, and
 // with smoothed light also the three nearest neighbours of that cell in the
-// plane of the face. Any other face, such as a slope, may cut into a solid
-// voxel, so the cell at `local + n / 2` may be solid. Such a face reads the 8
+// plane of the face. Any other face, such as a slope, may cut into an opaque
+// voxel, so the cell at `local + n / 2` may be opaque. Such a face reads the 8
 // cells around that point instead, leaving out those with no light and those
 // not joined to the nearest of the 8. On a cube face that would read the same
 // as the read on the grid, which costs less.
@@ -707,10 +829,12 @@ fn unit_normal(normal: vec3<f32>) -> vec3<f32> {
 // The light colour comes from `colors`. A chunk with a colour slot blends the
 // colours of the cells whose voxel light it reads, and with stepped light
 // takes the colour of the nearest one. Any other chunk reads no colours, and
-// its one light colour holds for every face.
+// its one light colour holds for every face. The sky light colour comes from
+// `sky_colors` by the same rule, over the cells whose sky light it reads.
 fn read_front(
     origin: vec3<i32>,
     colors: CellColors,
+    sky_colors: CellColors,
     local: vec3<f32>,
     n: vec3<f32>,
 ) -> FrontLight {
@@ -720,9 +844,9 @@ fn read_front(
     let on_grid = max(axis.x, max(axis.y, axis.z)) >= 0.999
         && abs(along - round(along)) <= 0.01;
     if !on_grid {
-        return eight_read(origin, colors, front);
+        return eight_read(origin, colors, sky_colors, front);
     } else if light_look.smoothed == 1u {
-        return smoothed_read(origin, colors, front, axis);
+        return smoothed_read(origin, colors, sky_colors, front, axis);
     }
     let cell = vec3<i32>(floor(front));
     let levels = load_cell(origin, cell);
@@ -732,7 +856,13 @@ fn read_front(
             color = cell_color(colors, cell);
         }
     }
-    return FrontLight(levels.x, levels.y, color);
+    var sky_color = sky_colors.color;
+    @if(SKY_COLOR) {
+        if sky_colors.slotted == 1u && levels.x > 0.0 {
+            sky_color = cell_color(sky_colors, cell);
+        }
+    }
+    return FrontLight(levels.x, levels.y, color, sky_color);
 }
 
 // Returns the light a chunk face sees, from the tag of the chunk and the
@@ -761,14 +891,14 @@ fn sample_light(tag: u32, chunk_local: vec3<f32>, normal: vec3<f32>) -> LightLev
     let n = unit_normal(normal);
     let behind_cell = vec3<i32>(floor(local - n * 0.5));
     let behind = load_cell(origin, behind_cell);
-    let front = read_front(origin, colors, local, n);
+    let front = read_front(origin, colors, sky_cell_colors(tag), local, n);
     var own_color = colors.color;
     @if(LIGHT_COLOR) {
         if colors.slotted == 1u && behind.z > 0.0 && light_look.tinted_glow == 1u {
             own_color = cell_color(colors, behind_cell);
         }
     }
-    return LightLevels(front.sky, front.voxel, behind.z, front.color, own_color);
+    return LightLevels(front.sky, front.voxel, behind.z, front.color, own_color, front.sky_color);
 }
 
 // The tag map's hash of the level-0 world chunk position `position`, the
@@ -785,32 +915,44 @@ fn tag_map_hash(position: vec3<i32>) -> u32 {
     return hash;
 }
 
+// The first two words of the tag map entry holding `position`, as the crate
+// packs them. The low 21 bits of x, y and z follow each other from bit 0 of
+// the first word up to bit 30 of the second.
+fn tag_map_key(position: vec3<i32>) -> vec2<u32> {
+    let p = bitcast<vec3<u32>>(position) & vec3(0x1FFFFFu);
+    return vec2(p.x | (p.y << 21u), (p.y >> 11u) | (p.z << 10u));
+}
+
 // The tag the tag map holds for the level-0 world chunk at `position`, or
-// `EMPTY` if it holds none.
+// `EMPTY` if it holds none, then the packed sky light colour it holds beside
+// the tag, which only a tag with no slot shows.
 //
-// It follows the crate's lookup exactly: from the hash masked by the
-// capacity, a power of two, step to the next entry, wrapping at the end,
-// until the position or an empty entry. Entry `i` is texel
+// It follows the lookup of the crate exactly. It hashes the position wrapped into
+// the 21 bits per axis of an entry, and masks the hash by the capacity, a
+// power of two. From there it steps to the next entry, wrapping at the end,
+// until it finds the position or an empty entry. Entry `i` is texel
 // `(i % width, i / width)`.
 @if(SUB_GRIDS)
-fn tag_map_tag(position: vec3<i32>) -> u32 {
+fn tag_map_entry(position: vec3<i32>) -> vec2<u32> {
     let size = textureDimensions(tag_map);
     let capacity = size.x * size.y;
     let mask = capacity - 1u;
-    let key = bitcast<vec3<u32>>(position);
-    var index = tag_map_hash(position) & mask;
+    let key = tag_map_key(position);
+    // Shifting up and back down extends the sign of the low 21 bits.
+    let wrapped = (position << vec3(11u)) >> vec3(11u);
+    var index = tag_map_hash(wrapped) & mask;
     // The table always keeps empty entries, so the bound is never reached.
     for (var probed = 0u; probed < capacity; probed++) {
         let entry = textureLoad(tag_map, vec2<u32>(index % size.x, index / size.x), 0);
         if entry.w == EMPTY {
             break;
         }
-        if all(entry.xyz == key) {
-            return entry.w;
+        if all(entry.xy == key) {
+            return entry.wz;
         }
         index = (index + 1u) & mask;
     }
-    return EMPTY;
+    return vec2<u32>(EMPTY, 0u);
 }
 
 // The world's light at a face of a sub-grid, from the face's position and
@@ -823,20 +965,28 @@ fn tag_map_tag(position: vec3<i32>) -> u32 {
 // the point half a voxel in front of the face, whose voxel is the nearest of
 // the cells read, and reads every cell from that chunk's slot, whose shell
 // holds its neighbours' cells. A chunk above LOD level 0 reads its cells, `1 << L`
-// voxels wide, from its own minimum corner. A position the tag map doesn't
-// hold reads open sky with no lamps. A face never glows from the world's
-// lamps.
+// voxels wide, from its own minimum corner. A tag with no slot reads its
+// levels from the tag, and under `SKY_COLOR` its sky light colour from the
+// entry. A position the tag map doesn't hold reads open sky with no lamps. A face never glows from the lamps of
+// the world.
 @if(SUB_GRIDS)
 fn world_light(world_position: vec3<f32>, world_normal: vec3<f32>) -> LightLevels {
     let n = unit_normal(world_normal);
     let nearest = vec3<i32>(floor(world_position + n * 0.5));
     let chunk = nearest >> vec3<u32>(CHUNK_SHIFT);
-    let tag = tag_map_tag(chunk);
+    let entry = tag_map_entry(chunk);
+    let tag = entry.x;
     if tag == EMPTY {
-        return LightLevels(15.0, 0.0, 0.0, vec3<f32>(1.0), vec3<f32>(1.0));
+        return LightLevels(15.0, 0.0, 0.0, vec3<f32>(1.0), vec3<f32>(1.0), vec3<f32>(1.0));
     }
     if (tag & HAS_SLOT) == 0u {
-        return tag_levels(tag);
+        var levels = tag_levels(tag);
+        @if(SKY_COLOR) {
+            if levels.sky > 0.0 {
+                levels.sky_color = unpack_color(entry.y, 7u, 127.0);
+            }
+        }
+        return levels;
     }
     // A coarse chunk's minimum corner is a multiple of its extent in
     // level-0 chunks, `1 << L`.
@@ -844,8 +994,8 @@ fn world_light(world_position: vec3<f32>, world_normal: vec3<f32>) -> LightLevel
     let corner = (chunk >> level) << level;
     let offset = world_position - vec3<f32>(corner) * f32(1u << CHUNK_SHIFT);
     let local = offset / cell_width(tag) + vec3<f32>(1.0);
-    let front = read_front(slot_origin(tag), cell_colors(tag), local, n);
-    return LightLevels(front.sky, front.voxel, 0.0, front.color, vec3<f32>(1.0));
+    let front = read_front(slot_origin(tag), cell_colors(tag), sky_cell_colors(tag), local, n);
+    return LightLevels(front.sky, front.voxel, 0.0, front.color, vec3<f32>(1.0), front.sky_color);
 }
 
 // Returns the light that any chunk face shows, on a world chunk or on a
@@ -863,9 +1013,14 @@ fn world_light(world_position: vec3<f32>, world_normal: vec3<f32>) -> LightLevel
 // is set, the voxel light of the world is capped the same way, so the lamps
 // of the world don't shine through the walls of a closed cabin. The face then
 // shows the larger of that voxel light and the voxel light of the sub-grid.
-// Its light colour is the colour the two mix to, each weighing its
-// `mixing_weight` at its level. The glow of the face comes from the sub-grid
-// alone.
+// Under `SKY_COLOR`, the capped voxel light of the world is also tinted by
+// the sky light colour of the sub-grid, since it reaches the face through
+// the same glass. The tint lowers that light by `log₀.₇` of the brightest
+// component of the product, the part of it the glass passes, as `light_at`
+// does on the CPU. The light colour of the face is the colour the two mix to,
+// each weighing its `mixing_weight` at its level. The sky light colour of the
+// face is the product of the two sky light colours. The glow of the face comes
+// from the sub-grid alone.
 fn sample_face_light(
     tag: u32,
     local_position: vec3<f32>,
@@ -878,14 +1033,26 @@ fn sample_face_light(
         if (tag & SUB_GRID) != 0u {
             let world = world_light(world_position, world_normal);
             var world_voxel = world.voxel;
+            var world_color = world.voxel_color;
             if light_look.enclosure_caps_voxel == 1u {
                 world_voxel = min(world_voxel, own.sky);
+                @if(SKY_COLOR) {
+                    world_color *= own.sky_color;
+                    // Light of a colour the sky light of the sub-grid
+                    // passes none of stays out.
+                    let passed = max(world_color.x, max(world_color.y, world_color.z));
+                    if passed <= 0.0 {
+                        world_voxel = 0.0;
+                    } else {
+                        world_voxel = max(world_voxel - log(passed) / log(0.7), 0.0);
+                    }
+                }
             }
-            var color = world.voxel_color;
+            var color = world_color;
             @if(LIGHT_COLOR) {
                 var mix = ColorMix(vec3<f32>(0.0), vec3<f32>(0.0));
                 if world_voxel > 0.0 {
-                    mix = mix_color(mix, world.voxel_color, world_voxel, 1.0);
+                    mix = mix_color(mix, world_color, world_voxel, 1.0);
                 }
                 if own.voxel > 0.0 {
                     mix = mix_color(mix, own.voxel_color, own.voxel, 1.0);
@@ -898,6 +1065,7 @@ fn sample_face_light(
                 own.own_voxel,
                 color,
                 own.own_voxel_color,
+                world.sky_color * own.sky_color,
             );
         }
     }
@@ -969,9 +1137,18 @@ fn voxel_brightness(levels: LightLevels) -> vec3<f32> {
 //
 // Sky light scales the ambient light and environment map of Bevy through the
 // occlusion terms, and the directional lights of Bevy through
-// `directional_shadow_factor`. Bevy applies that factor only to a directional
-// light with a shadow map, so a shader calling this must also call
-// `remove_unshadowed_sun` on the colour that the lighting of Bevy returns.
+// `directional_shadow_factor`. Under `SKY_COLOR`, the sky light colour also
+// colours `diffuse_occlusion`, so ambient and environment diffuse light take
+// the colour of the light filters the sky light passed. Specular occlusion
+// and the sun stay scalars from the sky level. The light colour of voxel
+// light tints voxel light alone, so the two colours never mix into one.
+//
+// A shader calling this must call `finish_voxel_light` on the colour that
+// the lighting of Bevy returns. Bevy applies `directional_shadow_factor` only
+// to a directional light with a shadow map, and `finish_voxel_light` removes
+// the rest of the sun. It also gives the reflections of an environment map
+// the sky light colour, which a scalar `specular_occlusion` can't carry.
+//
 // Voxel light, in its light colour, and the glow of an emissive voxel add
 // through the emissive output, in the forward pass only, so no other pass
 // counts them twice. The glow takes the light colour of the emissive voxel
@@ -993,6 +1170,10 @@ fn apply_voxel_light(pbr_input: ptr<function, PbrInput>, levels: LightLevels, fa
     }
     let sky = sky_brightness(levels.sky);
     (*pbr_input).diffuse_occlusion *= sky * ao;
+    @if(SKY_COLOR) {
+        (*pbr_input).diffuse_occlusion *= levels.sky_color;
+        face_sky_color = levels.sky_color;
+    }
     (*pbr_input).specular_occlusion *= sky * ao;
     (*pbr_input).directional_shadow_factor *= sun_brightness(levels.sky);
 
@@ -1015,31 +1196,36 @@ fn apply_voxel_light(pbr_input: ptr<function, PbrInput>, levels: LightLevels, fa
     }
 }
 
-// Removes from `color`, the colour Bevy's lighting returned for `pbr_input`,
-// the part of each directional light that `directional_shadow_factor` should
-// have dimmed and Bevy didn't. Call it on the result of `apply_pbr_lighting`
+// Finishes the light of a face on `color`, the colour that the lighting of
+// Bevy returned for `pbr_input`. Call it on the result of `apply_pbr_lighting`
 // after `apply_voxel_light`.
 //
-// It exists because Bevy multiplies a directional light by
-// `directional_shadow_factor` only for a light with a shadow map, on a mesh
-// that receives shadows. Without it, a sun with no shadow map would light
-// sealed caves that the sun gate keeps dark. For each other directional light
-// it subtracts `(1 - factor) × exposure × directional_light(..)`, the light
-// Bevy added and the factor would have taken away.
+// It does two things:
 //
-// It rebuilds Bevy's lighting input as `apply_pbr_lighting` in Bevy's
-// `pbr_functions` builds it, so it has to follow that function through Bevy
-// upgrades. A one-line fix upstream, applying the factor to every directional
-// light, would retire it.
+// - It removes the part of each directional light that the sun gate should
+//   have dimmed and Bevy didn't: see `remove_unshadowed_sun`.
+// - Under `SKY_COLOR`, with an environment map, it gives the reflections of
+//   the environment map the sky light colour of the face: see
+//   `tint_reflections`.
+//
+// Every change to the light of a face after the lighting of Bevy lands here,
+// so a custom shader that calls it needs no edit when one is added. A shader
+// that still calls `remove_unshadowed_sun` compiles, and draws white
+// reflections under coloured glass.
 @if(!PREPASS_PIPELINE)
-fn remove_unshadowed_sun(pbr_input: PbrInput, color: vec4<f32>) -> vec4<f32> {
-    let factor = pbr_input.directional_shadow_factor;
-    let n_directional_lights = view_bindings::lights.n_directional_lights;
-    if factor >= 1.0 || n_directional_lights == 0u {
-        return color;
+fn finish_voxel_light(pbr_input: PbrInput, color: vec4<f32>) -> vec4<f32> {
+    var finished = remove_unshadowed_sun(pbr_input, color);
+    @if(SKY_COLOR && ENVIRONMENT_MAP) {
+        finished = tint_reflections(pbr_input, finished);
     }
-    let receives_shadows = (pbr_input.flags & MESH_FLAGS_SHADOW_RECEIVER_BIT) != 0u;
+    return finished;
+}
 
+// Returns the lighting input that `apply_pbr_lighting` in the `pbr_functions`
+// of Bevy builds for `pbr_input`, so that a term of the lighting of Bevy can
+// be computed again. It has to follow that function through Bevy upgrades.
+@if(!PREPASS_PIPELINE)
+fn bevy_lighting_input(pbr_input: PbrInput) -> lighting::LightingInput {
     let material = pbr_input.material;
     let base_color = material.base_color.rgb;
     let perceptual_roughness = material.perceptual_roughness;
@@ -1080,6 +1266,34 @@ fn remove_unshadowed_sun(pbr_input: PbrInput, color: vec4<f32>) -> vec4<f32> {
         input.Ta = pbr_input.anisotropy_T;
         input.Ba = pbr_input.anisotropy_B;
     }
+    return input;
+}
+
+// Removes from `color`, the colour that the lighting of Bevy returned for
+// `pbr_input`, the part of each directional light that
+// `directional_shadow_factor` should have dimmed and Bevy didn't.
+// `finish_voxel_light` calls it, and a shader written before
+// `finish_voxel_light` existed may still call it in its place.
+//
+// It exists because Bevy multiplies a directional light by
+// `directional_shadow_factor` only for a light with a shadow map, on a mesh
+// that receives shadows. Without it, a sun with no shadow map would light
+// sealed caves that the sun gate keeps dark. For each other directional light
+// it subtracts `(1 - factor) × exposure × directional_light(..)`, the light
+// Bevy added and the factor would have taken away.
+//
+// It computes the directional lights again from `bevy_lighting_input`. A
+// one-line fix upstream, applying the factor to every directional light,
+// would retire it.
+@if(!PREPASS_PIPELINE)
+fn remove_unshadowed_sun(pbr_input: PbrInput, color: vec4<f32>) -> vec4<f32> {
+    let factor = pbr_input.directional_shadow_factor;
+    let n_directional_lights = view_bindings::lights.n_directional_lights;
+    if factor >= 1.0 || n_directional_lights == 0u {
+        return color;
+    }
+    let receives_shadows = (pbr_input.flags & MESH_FLAGS_SHADOW_RECEIVER_BIT) != 0u;
+    var input = bevy_lighting_input(pbr_input);
 
     var added = vec3<f32>(0.0);
     for (var i: u32 = 0u; i < n_directional_lights; i = i + 1u) {
@@ -1097,5 +1311,66 @@ fn remove_unshadowed_sun(pbr_input: PbrInput, color: vec4<f32>) -> vec4<f32> {
         added += lighting::directional_light(i, &input, enable_diffuse);
     }
     let removed = (1.0 - factor) * view_bindings::view.exposure * added;
+    return vec4<f32>(max(color.rgb - removed, vec3<f32>(0.0)), color.a);
+}
+
+// Gives the reflections of the environment map in `color` the sky light
+// colour of the face, as its diffuse light has, when the
+// `tinted_reflections` of the look is on.
+//
+// Bevy scales the reflections of an environment map by `specular_occlusion`,
+// a scalar, so they stay white under coloured glass. This function computes
+// those reflections again, as `apply_pbr_lighting` in the `pbr_functions` of
+// Bevy does, and takes away the part the sky light colour would have
+// removed: `exposure × specular × specular_occlusion × (1 - sky_color)`.
+// Bevy leaves the reflections to its screen-space reflections on a material
+// whose roughness they cover, and those aren't tinted.
+//
+// It returns early, at the cost of a few comparisons, on a face whose sky
+// light colour is white and when the setting is off. Otherwise it costs one
+// sample of the environment map, or one per reflection probe the face lies
+// in. It has to follow the environment map code of Bevy through upgrades. A
+// `vec3` `specular_occlusion` upstream would retire it, since
+// `apply_voxel_light` could then colour reflections as it colours diffuse
+// light.
+@if(SKY_COLOR && ENVIRONMENT_MAP && !PREPASS_PIPELINE)
+fn tint_reflections(pbr_input: PbrInput, color: vec4<f32>) -> vec4<f32> {
+    let tint = face_sky_color;
+    if light_look.tinted_reflections == 0u || all(tint >= vec3<f32>(0.9999)) {
+        return color;
+    }
+    @if(SCREEN_SPACE_REFLECTIONS) {
+        let roughness = pbr_input.material.perceptual_roughness;
+        let settings = view_bindings::ssr_settings;
+        if roughness <= settings.max_perceptual_roughness
+            && roughness >= settings.min_perceptual_roughness {
+            return color;
+        }
+    }
+    var input = bevy_lighting_input(pbr_input);
+    @if(STANDARD_MATERIAL_ANISOTROPY) {
+        bend_normal_for_anisotropy(&input);
+    }
+    let view = view_bindings::view;
+    let view_z = dot(
+        vec4<f32>(
+            view.view_from_world[0].z,
+            view.view_from_world[1].z,
+            view.view_from_world[2].z,
+            view.view_from_world[3].z,
+        ),
+        pbr_input.world_position,
+    );
+    let cluster_index = clustering::view_fragment_cluster_index(
+        pbr_input.frag_coord.xy,
+        view_z,
+        pbr_input.is_orthographic,
+    );
+    var ranges = clustering::unpack_clusterable_object_index_ranges(cluster_index);
+    // With `found_diffuse_indirect` set, Bevy skips the diffuse sample, which
+    // the tint doesn't need.
+    let light = environment_map::environment_map_light(&input, &ranges, true);
+    let removed =
+        view.exposure * light.specular * pbr_input.specular_occlusion * (1.0 - tint);
     return vec4<f32>(max(color.rgb - removed, vec3<f32>(0.0)), color.a);
 }

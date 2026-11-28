@@ -95,7 +95,7 @@ const SPARSE_BELOW: usize = DENSE_AT / 2;
 /// Marking voxel by voxel finds exactly the chunks whose padding reaches a
 /// changed voxel, but its cost grows with the voxels. The box costs the same
 /// however many voxels it holds, and can mark a neighbouring chunk that none
-/// of the voxels reach, which then remeshes for nothing.
+/// of the voxels reach, which then updates for nothing.
 const BOXED_AT: usize = 64;
 
 /// The voxel edits of one level-0 chunk, with its edit sequence.
@@ -1360,7 +1360,7 @@ impl<C, I: Copy + PartialEq> VoxelEdits<C, I> {
     ///
     /// An edit that sets a voxel to the voxel already committed there changes
     /// nothing. So setting the same voxel every frame, or setting a voxel and
-    /// then back, doesn't remesh its chunk.
+    /// then back, doesn't update its chunk.
     ///
     /// A chunk's committed edits are copied only when a running chunk task
     /// still holds them, and the edits that replace them only when a reader
@@ -1942,6 +1942,15 @@ enum Buckets<I> {
 }
 
 impl<I: Copy + PartialEq> ChunkEdits<I> {
+    /// Returns no edits, for a task that reads no voxel edits because it
+    /// meshes the published voxels of the level-0 chunk at `chunk_pos` again.
+    pub fn none(chunk_pos: IVec3) -> Self {
+        Self {
+            chunk_pos,
+            buckets: Buckets::Around(std::array::from_fn(|_| None)),
+        }
+    }
+
     pub fn is_empty(&self) -> bool {
         match &self.buckets {
             Buckets::Around(around) => around.iter().all(Option::is_none),

@@ -12,8 +12,8 @@
 //!
 //! # Why a solve reads only voxels
 //!
-//! The light of a chunk is a pure function of the occupancy, direct sky and
-//! emissive voxels of the 3×3×3 chunks around it. A solve reads them into a
+//! The light of a chunk is a pure function of the occupancy, light filters,
+//! direct sky and emissive voxels of the 3×3×3 chunks around it. A solve reads them into a
 //! light box for sky light and one for voxel light, each reaching the light
 //! reach of that light past each face of the chunk. It never reads the light
 //! of a neighbour. So the order chunks arrive in can't change the light of a
@@ -49,6 +49,12 @@
 //!
 //! Where no emissive voxel joins, voxel light isn't spread at all. This check,
 //! the cull, costs a few additions per emissive voxel in the light box.
+//!
+//! The cull and the reach run below only decide whether to do work, so they
+//! count a translucent voxel as open with no delay. Near light filters they
+//! can keep an emissive voxel or a light colour whose light the filters hold
+//! back, and the run then finds that it lights nothing. The runs themselves
+//! delay light at every filter: see [`kernel`](super::kernel).
 //!
 //! # Light colours
 //!
@@ -109,22 +115,30 @@ use std::time::Duration;
 use bevy::platform::time::Instant;
 use bevy::prelude::*;
 
-use super::color::{unpack, ChunkColor, EmissionTable, Emitter, RunMixer, WHITE};
+use super::color::{
+    unpack, ChunkColor, ComponentMixer, EmissionTable, Emitter, RunMixer,
+    COMPONENT_COLORS, WHITE,
+};
 use super::config::LightPrecision;
 use super::config::LightShape;
 use super::faces::{could_reach_sooner, run_hashes, BorderLevels, Face, FaceHashes};
 use super::fill::seed::{CellsAround, FillSeeds, Seeding};
 use super::fill::{FillCells, CELL};
+use super::filter::{hand_off_rounds, FilterTable, Pass};
 use super::inputs::{EmissiveVoxel, LightInputs, Occupancy, Rescan};
-use super::kernel::{LightBox, Plane, Row, Seed, TwoWords, MAX_ONE_WORD_REACH};
+use super::kernel::{
+    LightBox, Plane, Row, Seed, TwoWords, Waiting, HAND_OFF, MAX_ONE_WORD_REACH,
+};
 use super::levels::{LevelScale, LightLevels};
 use super::sky::{ColumnAnswer, SkyFound, SkyWalk, WalkCounters};
 use super::slot::{
-    own_faces_see, slot_bytes, ChunkBorders, FacesSee, OwnColors, SlotParts,
+    own_faces_see, sky_color_slot_bytes, slot_bytes, ChunkBorders, FacesSee, OwnColors,
+    SlotParts,
 };
 use super::view::{world_position, LightView, Missing, Snapshot};
 use crate::chunk::{ChunkData, CHUNK_SIZE_I, CHUNK_SIZE_U};
 use crate::grid::{GridId, GridKey};
+use crate::translucency::LightFilter;
 use crate::voxel::WorldVoxel;
 
 const CHUNK: usize = CHUNK_SIZE_U as usize;
@@ -162,6 +176,10 @@ pub(crate) struct ChunkLight {
     pub voxel: ChunkLevels,
     /// The light colour of its voxel light.
     pub color: ChunkColor,
+    /// The colour its sky light took from the light filters it passed:
+    /// [`ChunkColor::White`] unless its light box ran three component runs
+    /// of sky light.
+    pub sky_color: ChunkColor,
     /// The levels of each light colour on the faces where light of two or
     /// more light colours lights the voxels of the chunk. The arrival
     /// comparison, [`could_reach_sooner`], reads them.
@@ -179,6 +197,7 @@ impl ChunkLight {
             && self.sky == other.sky
             && self.voxel == other.voxel
             && self.color == other.color
+            && self.sky_color == other.sky_color
     }
 
     /// Whether `other` is the [same light](Self::same_light) with the same
@@ -194,20 +213,29 @@ impl ChunkLight {
     }
 
     /// Returns the light at the voxel `local` of the chunk, which holds
-    /// `voxel`. A solid voxel holds no light, except an emissive one, which
-    /// holds its own level and light colour.
+    /// `voxel`:
+    ///
+    /// - An emissive voxel holds its own level and light colour, and no sky
+    ///   light, whether it is opaque or translucent. That is what the cell of
+    ///   an emissive voxel shows faces in its slot: see
+    ///   [`put_lamp`](super::slot::put_lamp).
+    /// - Any other opaque voxel holds no light.
+    /// - A translucent voxel, of a material in `filters`, holds the light
+    ///   leaving it, as an open voxel does.
     pub fn levels_at<I: Copy + PartialEq>(
         &self,
         local: UVec3,
         voxel: WorldVoxel<I>,
         emission: &EmissionTable<I>,
+        filters: &FilterTable<I>,
     ) -> LightLevels {
-        match voxel {
-            WorldVoxel::Solid(material) => emitted(emission, emission.get(material)),
-            _ => {
-                self.open_levels_at(local.x as usize, local.y as usize, local.z as usize)
+        if let WorldVoxel::Solid(material) = voxel {
+            let emitter = emission.get(material);
+            if emitter.is_some() || filters.get(material).is_none() {
+                return emitted(emission, emitter);
             }
         }
+        self.open_levels_at(local.x as usize, local.y as usize, local.z as usize)
     }
 
     /// Returns the light at the open voxel `x`, `y`, `z` of the chunk.
@@ -218,12 +246,13 @@ impl ChunkLight {
             self.precision,
         )
         .with_voxel_color(self.color.at(x, y, z))
+        .with_sky_color(self.sky_color.at(x, y, z))
     }
 }
 
-/// Returns the light that a solid voxel holds when its material gives off
-/// `emitter`, with the light colour that `emission` names for it. A solid
-/// voxel that isn't emissive, with no `emitter`, holds no light.
+/// Returns the light that an emissive voxel holds when its material gives
+/// off `emitter`, with the light colour that `emission` names for it. A
+/// voxel with no `emitter` is opaque and holds no light.
 pub(crate) fn emitted<I: Copy + PartialEq>(
     emission: &EmissionTable<I>,
     emitter: Option<Emitter>,
@@ -248,6 +277,9 @@ pub(crate) struct LightTaskSettings<I> {
     pub routed: bool,
     /// Each emissive material, its level and its light colour.
     pub emission: EmissionTable<I>,
+    /// The light filter of each translucent material, which world chunks
+    /// read as they build their inputs.
+    pub filters: FilterTable<I>,
     pub counters: Arc<LightCounters>,
     /// Counts the world's changes to these settings, so light solved under
     /// older settings can be told apart as it lands.
@@ -257,6 +289,9 @@ pub(crate) struct LightTaskSettings<I> {
     /// The `generation` of the last change to the emissive list. A chunk's
     /// emissive voxels found before it are stale.
     pub emission_generation: u64,
+    /// The `generation` of the last change to the light filters of the
+    /// world. The light filters a chunk task found before it are stale.
+    pub filter_generation: u64,
     /// Counts the changes to the emissive list of the world that changed only
     /// light colours and left every level alone.
     pub color_generation: u64,
@@ -283,9 +318,16 @@ pub(crate) struct LightCounters {
     pub solves: AtomicU64,
     /// Runs of voxel light of one light colour each, in solves where the
     /// chunks around the chunk note emissive materials of two or more light
-    /// colours. A solve with one light colour runs as in a white world, and
-    /// isn't counted.
+    /// colours, or hold a light filter with a colour. A solve with one light
+    /// colour and no such filter runs as in a white world, and isn't counted.
     pub color_runs: AtomicU64,
+    /// Of those, the component runs that light was handed on to at a light
+    /// filter with a colour.
+    pub component_runs: AtomicU64,
+    /// Runs of sky light of one colour component each, three in every solve
+    /// whose light box holds a light filter with a colour or takes direct
+    /// sky through one. A solve that runs sky light once isn't counted.
+    pub sky_component_runs: AtomicU64,
     /// Runs of [`colors_reaching`], each on a light box that still held
     /// [`REACH_RUN_COLORS`] or more light colours after the cull, with
     /// `skip_unreached_colors` on.
@@ -382,15 +424,41 @@ pub(crate) type DirectCells = [Option<Box<Plane>>; 27];
 
 /// Where a solve finds the voxels of its box that have direct sky.
 pub(crate) enum DirectSky {
-    /// In each chunk's column answer: in each column the answer lets sky
-    /// light into, the open voxels from the chunk's top down to the first
-    /// solid voxel. Sky light only enters going down the grid's -Y.
+    /// In the column answer of each chunk: in each column the answer lets
+    /// sky light into, the voxels from the top of the chunk down to the first
+    /// opaque voxel. Light filters on the way delay it by the rounds their
+    /// summed drops make. Sky light only enters going down the -Y of the
+    /// grid.
     Columns,
     /// In these cells, worked out before the solve, which can give a voxel
-    /// direct sky from any side. Every cell set must be open. A column answer
-    /// adds nothing to them.
-    Cells(Box<DirectCells>),
+    /// direct sky from any side: the cells at full strength, and the cells
+    /// that light filters delay, by the rounds of their delay, fewest first.
+    /// Every cell set must be open. A column answer adds nothing to them.
+    Cells(Box<DirectCells>, Vec<(u32, Box<DirectCells>)>),
+    /// Cells as [`Cells`](Self::Cells) gives them, one set for each colour
+    /// component, red, green and blue, where some voxel takes direct sky
+    /// through light filters with a colour. Each component drops by its own
+    /// drops, so sky light runs once for each.
+    #[cfg(feature = "sub_grids")]
+    Components(Box<[CellSky; 3]>),
 }
+
+impl DirectSky {
+    /// Whether some voxel takes this direct sky through a light filter with a
+    /// colour, in cells.
+    fn takes_colored_cells(&self) -> bool {
+        #[cfg(feature = "sub_grids")]
+        if let DirectSky::Components(_) = self {
+            return true;
+        }
+        false
+    }
+}
+
+/// The direct sky of [`DirectSky::Cells`]: the cells at full strength, and
+/// the cells that light filters delay, by the rounds of their delay.
+#[cfg(feature = "sub_grids")]
+pub(crate) type CellSky = (Box<DirectCells>, Vec<(u32, Box<DirectCells>)>);
 
 /// How a solve of the chunk at `key` reads its box: how it reads positions
 /// holding nothing, and whether it takes sky fill.
@@ -413,28 +481,34 @@ fn reading(key: GridKey) -> (Missing, bool) {
 /// from its enclosure where the snapshot holds its grid's line record: see
 /// the `enclosure` module. Otherwise every open voxel of its own
 /// has direct sky, so its own sky is the top level everywhere.
-fn direct_sky(key: GridKey, snapshot: &Snapshot, inputs: &LightInputs) -> DirectSky {
+fn direct_sky(
+    key: GridKey,
+    snapshot: &Snapshot,
+    inputs: &LightInputs,
+    reach: u32,
+) -> DirectSky {
     if key.is_world() {
         return DirectSky::Columns;
     }
     #[cfg(feature = "sub_grids")]
     if let Some(lines) = &snapshot.lines {
-        return DirectSky::Cells(super::sub_grid::enclosure::direct_cells(
+        return super::sub_grid::enclosure::direct_cells(
             &snapshot.neighbours,
             inputs,
             key.position(),
             lines,
-        ));
+            reach,
+        );
     }
     #[cfg(not(feature = "sub_grids"))]
-    let _ = snapshot;
+    let _ = (snapshot, reach);
     let mut own: Box<Plane> = Box::new([0; CHUNK * CHUNK]);
     for (index, column) in own.iter_mut().enumerate() {
-        *column = !inputs.occupancy.solid_column(index % CHUNK, index / CHUNK);
+        *column = !inputs.opaque().column(index % CHUNK, index / CHUNK);
     }
     let mut cells: Box<DirectCells> = Box::new(std::array::from_fn(|_| None));
     cells[neighbour_index(IVec3::ZERO)] = Some(own);
-    DirectSky::Cells(cells)
+    DirectSky::Cells(cells, Vec::new())
 }
 
 pub(crate) fn neighbour_index(offset: IVec3) -> usize {
@@ -520,7 +594,8 @@ impl<I: Copy + PartialEq> LightTask<I> {
         let (columns, found) = match self.walk {
             Some(walk) => {
                 let started = Instant::now();
-                let (columns, found) = walk.answer(chunk, &settings.counters.walks);
+                let (columns, found) =
+                    walk.answer(chunk, &settings.filters, &settings.counters.walks);
                 settings
                     .counters
                     .column_nanos
@@ -529,7 +604,8 @@ impl<I: Copy + PartialEq> LightTask<I> {
             }
             None => (ColumnAnswer::none(), None),
         };
-        let (inputs, scanned) = LightInputs::of(chunk, &settings.emission, columns);
+        let (inputs, scanned) =
+            LightInputs::of(chunk, &settings.emission, &settings.filters, columns);
         if scanned {
             settings
                 .counters
@@ -671,10 +747,10 @@ fn direct_sky_if_lit<I>(
     snapshot: &Snapshot,
     inputs: &LightInputs,
 ) -> DirectSky {
-    if settings.sky_scale.is_none() {
+    let Some(scale) = &settings.sky_scale else {
         return DirectSky::Columns;
-    }
-    direct_sky(key, snapshot, inputs)
+    };
+    direct_sky(key, snapshot, inputs, scale.reach())
 }
 
 /// The sky fill seeds of the chunk at `key` with `inputs`, for a chunk
@@ -732,7 +808,7 @@ fn solve<I>(
     snapshot.neighbours[neighbour_index(IVec3::ZERO)] = Some(inputs.clone());
     let started = Instant::now();
     let fill_seeds = seeding.as_ref().map(|seeding| seeding.hash);
-    let (sky, sky_faces) = match &settings.sky_scale {
+    let (sky, sky_faces, sky_color) = match &settings.sky_scale {
         Some(scale) => solve_sky(
             &snapshot.neighbours,
             snapshot.missing,
@@ -742,7 +818,11 @@ fn solve<I>(
             seeding.as_ref(),
             &settings.counters,
         ),
-        None => (ChunkLevels::Uniform(0), FaceHashes::uniform(0)),
+        None => (
+            ChunkLevels::Uniform(0),
+            FaceHashes::uniform(0),
+            ChunkColor::White,
+        ),
     };
     let colors = settings.emission.is_colored().then_some(&settings.emission);
     let (voxel, voxel_faces, color, borders) = if colors.is_some() {
@@ -785,6 +865,7 @@ fn solve<I>(
         sky,
         voxel,
         color,
+        sky_color,
         borders,
         precision: settings.precision,
     });
@@ -850,6 +931,9 @@ fn slot_parts<I>(
     SlotParts {
         bytes: own.needs_slot().then(|| slot_bytes(light)),
         own_colors: colors.map(|colors| OwnColors::of(light, colors)),
+        sky_color_bytes: own
+            .needs_sky_color_slot()
+            .then(|| sky_color_slot_bytes(light)),
         borders: Some(ChunkBorders::of(light, colors)),
     }
 }
@@ -873,7 +957,7 @@ pub(crate) fn solve_voxel(
 ) -> (ChunkLevels, [u64; 6]) {
     let centre = centre(neighbours);
     let unlit = (ChunkLevels::Uniform(0), FaceHashes::uniform(0));
-    if !centre.occupancy.has_open_voxel() {
+    if !centre.opaque().has_open_voxel() {
         return unlit;
     }
     let seeds = seeds(neighbours, scale, shape, |_| true);
@@ -888,7 +972,7 @@ pub(crate) fn solve_voxel(
         return unlit;
     }
     let (planes, faces) = spread(neighbours, missing, scale, shape, &seeds, None, None);
-    (chunk_levels(planes, &centre.occupancy), faces)
+    (chunk_levels(planes, centre.opaque()), faces)
 }
 
 /// Solves voxel light for the chunk at the centre of `neighbours`, as
@@ -900,21 +984,32 @@ pub(crate) fn solve_voxel(
 /// that the chunks of `neighbours` note, without reading their emissive
 /// voxels:
 ///
-/// - With one light colour or none, it solves in one run, as in a white world.
-/// - With more, it runs once per light colour, from the emissive voxels of
+/// - With one light colour or none, and no light filter with a colour in its
+///   light box, it solves in one run, as in a white world.
+/// - Otherwise it runs once per light colour, from the emissive voxels of
 ///   that light colour alone, and drops the runs that light no voxel of the
 ///   chunk. The level of a voxel is the highest level the runs give it, which
 ///   is the level one run of all the emissive voxels would give. The light
 ///   colour of a voxel mixes the light colours of the runs at their levels:
 ///   see [`RunMixer`].
 ///
+/// A run that meets a light filter with a colour may hand off there, and the
+/// component runs then carry its light on: see [`color`](super::color). The
+/// three component runs come after every colour run, and only those that
+/// something handed on to run at all. The emissive voxels of a light colour
+/// of one pure component run in its component run, which they would match
+/// anyway. So a light box of K light colours pays at most K + 3 runs.
+///
 /// With `skip_unreached`, a light box that still holds [`REACH_RUN_COLORS`]
 /// or more light colours after the cull first runs [`colors_reaching`]. Only
 /// the light colours it finds then run. Every run it skips would have been
-/// dropped, so skipping changes nothing the solve returns.
+/// dropped, so skipping changes nothing the solve returns. The reach run
+/// counts every light filter as open with no delay. So it also keeps every
+/// light colour whose hand-offs could light the chunk, since light handed on
+/// at a filter is never earlier than light passing the filter as air.
 ///
 /// The face hashes mix the hashes of every run, each keyed by its light
-/// colour: see [`run_hashes`].
+/// colour, and each component run by its component: see [`run_hashes`].
 pub(crate) fn solve_voxel_colors<I>(
     neighbours: &Neighbourhood,
     missing: Missing,
@@ -925,7 +1020,13 @@ pub(crate) fn solve_voxel_colors<I>(
     counters: &LightCounters,
 ) -> (ChunkLevels, [u64; 6], ChunkColor, BorderLevels) {
     let colors = light_colors(neighbours, emission);
-    if colors.len() <= 1 {
+    let colored_filters = neighbours.iter().flatten().any(|inputs| {
+        inputs
+            .filters
+            .as_ref()
+            .is_some_and(|filters| filters.any_colored())
+    });
+    if colors.len() <= 1 && !colored_filters {
         let (voxel, faces) = solve_voxel(neighbours, missing, scale, shape, counters);
         let color = colors.first().copied().unwrap_or(WHITE);
         let faces = run_hashes([(color, faces)]);
@@ -942,7 +1043,7 @@ pub(crate) fn solve_voxel_colors<I>(
         BorderLevels::default(),
     );
     let centre = centre(neighbours);
-    if !centre.occupancy.has_open_voxel() {
+    if !centre.opaque().has_open_voxel() {
         return unlit;
     }
     let (mut colors, mut seeded): (Vec<u16>, Vec<Vec<Seed>>) = colors
@@ -971,31 +1072,72 @@ pub(crate) fn solve_voxel_colors<I>(
         let mut reaches = reaching.iter();
         seeded.retain(|_| *reaches.next().expect("a colour"));
     }
+    let reach = scale.reach();
+    let component_colors = COMPONENT_COLORS;
+    // The seeds of each component run, and the voxels where it joins.
+    let mut components: [(Vec<Seed>, Vec<Arrival>); 3] = Default::default();
     let mut runs = Vec::new();
-    for (color, seeds) in colors.into_iter().zip(seeded) {
-        let (planes, faces) =
-            spread(neighbours, missing, scale, shape, &seeds, None, None);
+    let mut run = |color: u16, light: [f32; 3], seeds: &[Seed], arrivals: &[Arrival]| {
+        let pass = |filter: &LightFilter| Pass::of_run(filter, light, reach);
+        let filtering = Filtering {
+            pass: &pass,
+            arrivals,
+        };
+        let (planes, faces, hand_offs) = spread_through(
+            neighbours, missing, scale, shape, seeds, None, None, &filtering,
+        );
         counters.color_runs.fetch_add(1, Ordering::Relaxed);
-        if lights_any(&planes, &centre.occupancy) {
+        if lights_any(&planes, centre.opaque()) {
             runs.push(Run {
                 color,
                 planes,
                 faces,
             });
         }
+        hand_offs
+    };
+    for (color, seeds) in colors.into_iter().zip(seeded) {
+        if let Some(c) = component_colors
+            .iter()
+            .position(|component| *component == color)
+        {
+            components[c].0 = seeds;
+            continue;
+        }
+        let light = unpack(color).to_f32_array_no_alpha();
+        for (round, filter, row, z) in run(color, light, &seeds, &[]) {
+            let after = hand_off_rounds(&filter, light, reach, 1);
+            for ((_, arrivals), after) in components.iter_mut().zip(after) {
+                if let Some(after) = after {
+                    arrivals.push((round + after, row, z));
+                }
+            }
+        }
+    }
+    for (c, (seeds, arrivals)) in components.iter().enumerate() {
+        if seeds.is_empty() && arrivals.is_empty() {
+            continue;
+        }
+        let mut light = [0.0; 3];
+        light[c] = 1.0;
+        if !arrivals.is_empty() {
+            counters.component_runs.fetch_add(1, Ordering::Relaxed);
+        }
+        let hand_offs = run(component_colors[c], light, seeds, arrivals);
+        debug_assert!(hand_offs.is_empty(), "a component run never hands off");
     }
     match runs.len() {
         0 => unlit,
         1 => {
             let run = runs.pop().expect("one run");
             (
-                chunk_levels(run.planes, &centre.occupancy),
+                chunk_levels(run.planes, centre.opaque()),
                 run_hashes([(run.color, run.faces)]),
                 ChunkColor::of(run.color),
                 BorderLevels::default(),
             )
         }
-        _ => mixed(&runs, &centre.occupancy, scale.precision()),
+        _ => mixed(&runs, centre.opaque(), scale.precision()),
     }
 }
 
@@ -1031,10 +1173,10 @@ fn light_colors<I>(neighbours: &Neighbourhood, emission: &EmissionTable<I>) -> V
 }
 
 /// Whether `planes` light any open voxel of the chunk.
-fn lights_any(planes: &[Plane], occupancy: &Occupancy) -> bool {
+fn lights_any(planes: &[Plane], opaque: &Occupancy) -> bool {
     planes.iter().any(|plane| {
         plane.iter().enumerate().any(|(column, bits)| {
-            bits & !occupancy.solid_column(column % CHUNK, column / CHUNK) != 0
+            bits & !opaque.column(column % CHUNK, column / CHUNK) != 0
         })
     })
 }
@@ -1052,7 +1194,7 @@ fn lights_any(planes: &[Plane], occupancy: &Occupancy) -> bool {
 /// ends up with the same light colour.
 fn mixed(
     runs: &[Run],
-    occupancy: &Occupancy,
+    opaque: &Occupancy,
     precision: LightPrecision,
 ) -> (ChunkLevels, [u64; 6], ChunkColor, BorderLevels) {
     let levels: Vec<Vec<u8>> = runs.iter().map(|run| voxel_levels(&run.planes)).collect();
@@ -1062,7 +1204,7 @@ fn mixed(
     let mut planes = empty_planes(precision);
     let (mut one, mut uniform) = (None, true);
     for column in 0..CHUNK * CHUNK {
-        let mut open = !occupancy.solid_column(column % CHUNK, column / CHUNK);
+        let mut open = !opaque.column(column % CHUNK, column / CHUNK);
         while open != 0 {
             let z = open.trailing_zeros() as usize;
             open &= open - 1;
@@ -1083,14 +1225,14 @@ fn mixed(
         runs.iter()
             .zip(&levels)
             .map(|(run, levels)| (run.color, &levels[..])),
-        occupancy,
+        opaque,
         precision,
     );
     let color = match one {
         Some(one) if uniform => ChunkColor::of(one),
         _ => ChunkColor::Mixed(packed.into()),
     };
-    (chunk_levels(planes, occupancy), faces, color, borders)
+    (chunk_levels(planes, opaque), faces, color, borders)
 }
 
 /// Returns the level in `planes` of each voxel of the chunk, at
@@ -1125,10 +1267,20 @@ fn read_cells(cells: &FillCells, position: IVec3) -> CellsAround {
 /// `direct` gives direct sky and, for a chunk that takes sky fill, the sky
 /// fill seeds `fill` found from the cells around it, and the voxels of the
 /// cells sky fill counts as direct sky. Returns it with its face hashes,
-/// indexed by [`Face`].
+/// indexed by [`Face`], and the colour it took from the light filters it
+/// passed.
 ///
 /// Direct sky holds the top level and doesn't fade. A chunk whose open voxels
 /// all have direct sky needs no spreading, and takes no sky fill.
+///
+/// Sky light runs once, meeting every light filter by its dim, unless sky
+/// light can meet a filter with a colour. It tells this by predicting: the
+/// light box holds such a filter, or takes direct sky through one from the
+/// column answers. Then it runs three times, once for each colour component,
+/// and the colour of each voxel mixes the three: see
+/// [`color`](super::color). The chunks of sub-grids, which take direct sky
+/// in cells, also run three times where a voxel takes direct sky through a
+/// filter with a colour, as `DirectSky::Components` gives it.
 pub(crate) fn solve_sky(
     neighbours: &Neighbourhood,
     missing: Missing,
@@ -1137,19 +1289,111 @@ pub(crate) fn solve_sky(
     shape: LightShape,
     fill: Option<&Seeding>,
     counters: &LightCounters,
+) -> (ChunkLevels, [u64; 6], ChunkColor) {
+    let centre = centre(neighbours);
+    if !centre.opaque().has_open_voxel() {
+        return (
+            ChunkLevels::Uniform(0),
+            FaceHashes::uniform(0),
+            ChunkColor::White,
+        );
+    }
+    let colored = direct.takes_colored_cells()
+        || neighbours.iter().flatten().any(|inputs| {
+            inputs
+                .filters
+                .as_ref()
+                .is_some_and(|filters| filters.any_colored())
+                || matches!(direct, DirectSky::Columns) && inputs.takes_colored_sky()
+        });
+    let run = |component| {
+        sky_run(
+            neighbours, missing, &direct, scale, shape, fill, counters, component,
+        )
+    };
+    if !colored {
+        let (levels, faces) = run(None);
+        return (levels, faces, ChunkColor::White);
+    }
+    counters.sky_component_runs.fetch_add(3, Ordering::Relaxed);
+    let runs = [0, 1, 2].map(|component| run(Some(component)));
+    let faces = run_hashes(
+        COMPONENT_COLORS
+            .into_iter()
+            .zip(&runs)
+            .map(|(color, (_, faces))| (color, *faces)),
+    );
+    let (levels, color) = mixed_components(
+        &runs.map(|(levels, _)| levels),
+        centre.opaque(),
+        scale.precision(),
+    );
+    (levels, faces, color)
+}
+
+/// Runs sky light once over the light box of the chunk at the centre of
+/// `neighbours`, as [`solve_sky`] describes, and returns its levels and face
+/// hashes.
+///
+/// With a `component`, it runs the component run of that colour component:
+/// direct sky joins by the drops of that component in its columns, and every
+/// light filter delays it by the drop of that component, or closes where the
+/// filter blocks it. With none, it runs the one run of a light box where sky
+/// light meets no filter with a colour, which meets every filter by its dim.
+#[allow(clippy::too_many_arguments)]
+fn sky_run(
+    neighbours: &Neighbourhood,
+    missing: Missing,
+    direct: &DirectSky,
+    scale: &LevelScale,
+    shape: LightShape,
+    fill: Option<&Seeding>,
+    counters: &LightCounters,
+    component: Option<usize>,
 ) -> (ChunkLevels, [u64; 6]) {
     let centre = centre(neighbours);
-    let unlit = (ChunkLevels::Uniform(0), FaceHashes::uniform(0));
-    if !centre.occupancy.has_open_voxel() {
-        return unlit;
-    }
+    let reach = scale.reach();
+    // Direct sky that light filters delay joins the light at the end of the
+    // round of its delay, a box of cells for each number of rounds.
+    let mut later: Vec<(u32, Box<DirectCells>)> = Vec::new();
     let mut direct: DirectCells = match direct {
-        DirectSky::Columns => std::array::from_fn(|index| {
-            neighbours[index]
-                .as_ref()
-                .and_then(|inputs| inputs.direct_sky())
-        }),
-        DirectSky::Cells(cells) => *cells,
+        DirectSky::Columns => {
+            let mut direct: DirectCells = std::array::from_fn(|_| None);
+            for (index, inputs) in neighbours.iter().enumerate() {
+                let Some(inputs) = inputs else {
+                    continue;
+                };
+                // Without a colour near, every component drops alike.
+                let by = component.unwrap_or(0);
+                for (rounds, plane) in inputs.direct_sky_by_rounds(reach, by) {
+                    if rounds == 0 {
+                        direct[index] = Some(plane);
+                        continue;
+                    }
+                    let at = match later.iter().position(|(held, _)| *held == rounds) {
+                        Some(at) => at,
+                        None => {
+                            later.push((rounds, Box::new(std::array::from_fn(|_| None))));
+                            later.len() - 1
+                        }
+                    };
+                    later[at].1[index] = Some(plane);
+                }
+            }
+            later.sort_by_key(|(rounds, _)| *rounds);
+            direct
+        }
+        DirectSky::Cells(cells, joining) => {
+            later = joining.clone();
+            (**cells).clone()
+        }
+        // `solve_sky` runs every component of these.
+        #[cfg(feature = "sub_grids")]
+        DirectSky::Components(components) => {
+            let (cells, joining) = &components[component.unwrap_or(0)];
+            later = joining.clone();
+            (**cells).clone()
+        }
     };
     if let Some(seeding) = fill {
         add_sunlit(&mut direct, neighbours, &seeding.sunlit);
@@ -1157,10 +1401,7 @@ pub(crate) fn solve_sky(
     let own = direct[neighbour_index(IVec3::ZERO)].as_deref();
     if let Some(own) = own {
         let all_direct = (0..CHUNK * CHUNK).all(|column| {
-            own[column]
-                == !centre
-                    .occupancy
-                    .solid_column(column % CHUNK, column / CHUNK)
+            own[column] == !centre.opaque().column(column % CHUNK, column / CHUNK)
         });
         if all_direct {
             let top = scale.precision().top();
@@ -1168,17 +1409,26 @@ pub(crate) fn solve_sky(
         }
     }
     let seeds = fill.and_then(|seeding| Some((seeding.seeds.as_ref()?, seeding.took)));
-    if direct.iter().all(Option::is_none) && seeds.is_none() {
-        return unlit;
+    if direct.iter().all(Option::is_none) && later.is_empty() && seeds.is_none() {
+        return (ChunkLevels::Uniform(0), FaceHashes::uniform(0));
     }
-    let (mut planes, faces) = spread(
+    let pass = |filter: &LightFilter| match component {
+        Some(component) => Pass::of_component(filter, component, reach),
+        None => Pass::by_dim(filter, reach),
+    };
+    let filtering = Filtering {
+        pass: &pass,
+        arrivals: &[],
+    };
+    let (mut planes, faces, _) = spread_through(
         neighbours,
         missing,
         scale,
         shape,
         &[],
-        Some(&direct),
+        Some((&direct, &later)),
         seeds.map(|(seeds, took)| (seeds, took, counters)),
+        &filtering,
     );
     if let Some(own) = own {
         for plane in planes.iter_mut() {
@@ -1187,7 +1437,70 @@ pub(crate) fn solve_sky(
             }
         }
     }
-    (chunk_levels(planes, &centre.occupancy), faces)
+    (chunk_levels(planes, centre.opaque()), faces)
+}
+
+/// Returns the levels and sky light colour of a chunk whose open voxels the
+/// three component runs `runs`, of red, green and blue, light, with levels
+/// in steps of `precision`.
+///
+/// The level of a voxel is the highest of the three, and its colour the
+/// three mixed by the fixed mixing curve, through a [`ComponentMixer`]. The
+/// chunk holds one colour where every lit voxel mixes to the same.
+fn mixed_components(
+    runs: &[ChunkLevels; 3],
+    opaque: &Occupancy,
+    precision: LightPrecision,
+) -> (ChunkLevels, ChunkColor) {
+    if let [ChunkLevels::Uniform(red), ChunkLevels::Uniform(green), ChunkLevels::Uniform(blue)] =
+        runs
+    {
+        let (top, color) = ComponentMixer::new(precision).mix([*red, *green, *blue]);
+        let color = if top == 0 {
+            ChunkColor::White
+        } else {
+            ChunkColor::of(color)
+        };
+        return (ChunkLevels::Uniform(top), color);
+    }
+    let levels: Vec<Vec<u8>> = runs.iter().map(levels_by_voxel).collect();
+    let mixer = ComponentMixer::new(precision);
+    let mut packed = vec![WHITE; CHUNK * CHUNK * CHUNK];
+    let mut planes = empty_planes(precision);
+    let (mut one, mut uniform) = (None, true);
+    for column in 0..CHUNK * CHUNK {
+        let mut open = !opaque.column(column % CHUNK, column / CHUNK);
+        while open != 0 {
+            let z = open.trailing_zeros() as usize;
+            open &= open - 1;
+            let index = column + z * CHUNK * CHUNK;
+            let (top, color) =
+                mixer.mix([levels[0][index], levels[1][index], levels[2][index]]);
+            if top == 0 {
+                continue;
+            }
+            packed[index] = color;
+            uniform &= *one.get_or_insert(color) == color;
+            for (bit, plane) in planes.iter_mut().enumerate() {
+                plane[column] |= ((top >> bit & 1) as u32) << z;
+            }
+        }
+    }
+    let color = match one {
+        None => ChunkColor::White,
+        Some(one) if uniform => ChunkColor::of(one),
+        _ => ChunkColor::Mixed(packed.into()),
+    };
+    (chunk_levels(planes, opaque), color)
+}
+
+/// Returns the level of each voxel of the chunk in `levels`, at
+/// [`voxel_index`](super::color::voxel_index).
+fn levels_by_voxel(levels: &ChunkLevels) -> Vec<u8> {
+    match levels {
+        ChunkLevels::Uniform(level) => vec![*level; CHUNK * CHUNK * CHUNK],
+        ChunkLevels::Planes(planes) => voxel_levels(planes),
+    }
 }
 
 /// Adds to `direct` the voxels of the cells `sunlit` holds for each position
@@ -1219,55 +1532,129 @@ fn centre(neighbours: &Neighbourhood) -> &LightInputs {
         .expect("the chunk's own inputs")
 }
 
-fn chunk_levels(planes: Box<[Plane]>, occupancy: &Occupancy) -> ChunkLevels {
-    one_level(&planes, occupancy)
-        .map_or(ChunkLevels::Planes(planes), ChunkLevels::Uniform)
+fn chunk_levels(planes: Box<[Plane]>, opaque: &Occupancy) -> ChunkLevels {
+    one_level(&planes, opaque).map_or(ChunkLevels::Planes(planes), ChunkLevels::Uniform)
 }
 
 /// Sky fill's seeds for a solve, the time finding them took, and where to
 /// count the time seeding took.
 type Filling<'a> = (&'a FillSeeds, Duration, &'a LightCounters);
 
+/// Voxels a solve starts lit: those lit from the start, a plane per chunk of
+/// the neighbourhood, and boxes of planes of voxels lit at the end of a
+/// round, by that round.
+type Lit<'a> = (&'a DirectCells, &'a [(u32, Box<DirectCells>)]);
+
 /// Spreads light through the box around the chunk at the centre of
 /// `neighbours`, from `seeds`, from the voxels set in `lit`, a plane per
-/// chunk of the neighbourhood, and from sky fill's seeds in `fill`. The
+/// chunk of the neighbourhood, and from the seeds of sky fill in `fill`. The
 /// positions of `neighbours` that hold nothing read as `missing` says.
-/// Returns the chunk's levels and face hashes.
+/// Light meets every light filter by its dim alone. Returns the levels
+/// and face hashes of the chunk.
+///
+/// A voxel `lit` sets at the end of a round joins the light then, as the
+/// seeds of sky fill do, even where it holds a light filter. It holds the level
+/// of that round.
 fn spread(
     neighbours: &Neighbourhood,
     missing: Missing,
     scale: &LevelScale,
     shape: LightShape,
     seeds: &[Seed],
-    lit: Option<&DirectCells>,
+    lit: Option<Lit<'_>>,
     fill: Option<Filling<'_>>,
 ) -> (Box<[Plane]>, [u64; 6]) {
+    let reach = scale.reach();
+    let by_dim = |filter: &LightFilter| Pass::by_dim(filter, reach);
+    let filtering = Filtering {
+        pass: &by_dim,
+        arrivals: &[],
+    };
+    let (planes, faces, _) = spread_through(
+        neighbours, missing, scale, shape, seeds, lit, fill, &filtering,
+    );
+    (planes, faces)
+}
+
+/// How one run meets the light filters of its light box.
+struct Filtering<'a> {
+    /// How the run meets each light filter.
+    pass: &'a dyn Fn(&LightFilter) -> Pass,
+    /// The voxels that join the light at the end of a round whether or not
+    /// light reaches them, each as the round, the index of its row in the box
+    /// and its bit along the row.
+    arrivals: &'a [Arrival],
+}
+
+/// A voxel of a light box that joins the light at the end of a round: the
+/// round, the index of its row in the box and its bit along the row.
+type Arrival = (u32, u32, u32);
+
+/// A voxel of a light box where a run handed off, as the step first touched
+/// it: the round, the light filter of the voxel, the index of its row in the
+/// box and its bit along the row.
+type HandOff = (u32, LightFilter, u32, u32);
+
+/// Spreads light as [`spread`] does, meeting each light filter as
+/// `filtering` says and joining its arrivals. Returns the levels and face
+/// hashes of the chunk, and the voxels where the run handed off.
+#[allow(clippy::too_many_arguments)]
+fn spread_through(
+    neighbours: &Neighbourhood,
+    missing: Missing,
+    scale: &LevelScale,
+    shape: LightShape,
+    seeds: &[Seed],
+    lit: Option<Lit<'_>>,
+    fill: Option<Filling<'_>>,
+    filtering: &Filtering<'_>,
+) -> (Box<[Plane]>, [u64; 6], Vec<HandOff>) {
     let around = (neighbours, missing);
+    let run = (seeds, lit, fill, filtering);
     if scale.reach() <= MAX_ONE_WORD_REACH {
-        spread_in(&ONE_WORD_BOX, around, scale, shape, seeds, lit, fill)
+        spread_in(&ONE_WORD_BOX, around, scale, shape, run)
     } else {
-        spread_in(&TWO_WORD_BOX, around, scale, shape, seeds, lit, fill)
+        spread_in(&TWO_WORD_BOX, around, scale, shape, run)
     }
 }
+
+/// The sources of one run and how it meets light filters.
+type RunSources<'a> = (
+    &'a [Seed],
+    Option<Lit<'a>>,
+    Option<Filling<'a>>,
+    &'a Filtering<'a>,
+);
 
 fn spread_in<R: Row>(
     cached: &'static LocalKey<RefCell<Option<LightBox<R>>>>,
     (neighbours, missing): (&Neighbourhood, Missing),
     scale: &LevelScale,
     shape: LightShape,
-    seeds: &[Seed],
-    lit: Option<&DirectCells>,
-    fill: Option<Filling<'_>>,
-) -> (Box<[Plane]>, [u64; 6]) {
+    (seeds, lit, fill, filtering): RunSources<'_>,
+) -> (Box<[Plane]>, [u64; 6], Vec<HandOff>) {
     cached.with_borrow_mut(|light_box| {
         let light_box = open_box(light_box, (neighbours, missing), scale);
         let reach = light_box.reach();
+        let (lit, later) = match lit {
+            Some((lit, later)) => (Some(lit), later),
+            None => (None, &[][..]),
+        };
         if let Some(lit) = lit {
             fill_rows(light_box.lit_rows_mut(), reach, |index, x, y| {
                 Some(lit[index].as_ref()?[x + y * CHUNK])
             });
         }
-        let fill_rows = match fill {
+        // Sky fill sees no light filter, so its seeds run with every filter
+        // voxel closed. Filters that delay light by no rounds open again
+        // after that, and the others stay closed for the waiting list.
+        let filters = filter_rows::<R>(neighbours, reach, filtering.pass);
+        for (_, rows) in &filters {
+            for (open, filter) in light_box.open_rows_mut().iter_mut().zip(rows) {
+                *open &= !*filter;
+            }
+        }
+        let mut joining = match fill {
             Some((seeds, finding, counters)) => {
                 let started = Instant::now();
                 let rows = seeds.rows(light_box.open_rows_mut(), reach);
@@ -1280,19 +1667,191 @@ fn spread_in<R: Row>(
             }
             None => Vec::new(),
         };
+        if !later.is_empty() {
+            let side = CHUNK + 2 * reach;
+            for (rounds, cells) in later {
+                let mut rows = vec![R::ZERO; side * side];
+                fill_rows(&mut rows, reach, |index, x, y| {
+                    Some(cells[index].as_ref()?[x + y * CHUNK])
+                });
+                joining.push((*rounds as usize, rows));
+            }
+            joining.sort_by_key(|(round, _)| *round);
+        }
+        let mut waiting = Waiting::default();
+        let mut handing = Vec::new();
+        // Only voxel light seeds emissive voxels, and only sky light starts
+        // lit, so a sky run passes an emissive filter voxel as any other.
+        let glowing = (lit.is_none()
+            && filters
+                .iter()
+                .any(|(meets, _)| *meets == Meets::Pass(Pass::Delay(0))))
+        .then(|| glowing_rows::<R>(neighbours, reach))
+        .flatten();
+        for (meets, mut rows) in filters {
+            let delay = match meets {
+                Meets::Pass(Pass::Delay(0)) => {
+                    // An emissive filter voxel stays closed and waits even
+                    // with no delay, since a seed opens its voxel for its own
+                    // round only. An open one would close for good after
+                    // that round.
+                    for (row, (open, filter)) in light_box
+                        .open_rows_mut()
+                        .iter_mut()
+                        .zip(&mut rows)
+                        .enumerate()
+                    {
+                        let glow =
+                            glowing.as_ref().map_or(R::ZERO, |glowing| glowing[row]);
+                        *open |= *filter & !glow;
+                        *filter &= glow;
+                    }
+                    0
+                }
+                Meets::Pass(Pass::Delay(delay)) => delay,
+                Meets::HandOff(filter) => {
+                    handing.push(filter);
+                    HAND_OFF + handing.len() as u32 - 1
+                }
+                // A closed filter stays closed, and nothing watches it.
+                Meets::Pass(_) => continue,
+            };
+            let held = rows.into_iter().enumerate();
+            waiting.watch.extend(
+                held.filter(|(_, bits)| *bits != R::ZERO)
+                    .map(|(row, bits)| (row as u32, delay, bits)),
+            );
+        }
+        waiting.arrivals.extend(
+            filtering
+                .arrivals
+                .iter()
+                .map(|&(round, row, z)| (round, row, R::ONE << z as usize)),
+        );
         let mut planes = empty_planes(scale.precision());
         let mut faces = [0; 6];
-        light_box.spread(
+        if waiting.watch.is_empty() && waiting.arrivals.is_empty() {
+            light_box.spread(
+                seeds,
+                lit.is_some(),
+                &joining,
+                shape,
+                scale,
+                &mut planes,
+                &mut faces,
+            );
+            return (planes, faces, Vec::new());
+        }
+        light_box.spread_filtered(
             seeds,
             lit.is_some(),
-            &fill_rows,
+            &joining,
             shape,
             scale,
             &mut planes,
             &mut faces,
+            &mut waiting,
         );
-        (planes, faces)
+        let mut hand_offs = Vec::new();
+        for &(round, filter, row, bits) in &waiting.hand_offs {
+            for z in bits_of(bits) {
+                hand_offs.push((round, handing[filter as usize], row, z));
+            }
+        }
+        (planes, faces, hand_offs)
     })
+}
+
+/// Returns the index of each bit set in `row`.
+fn bits_of<R: Row>(row: R) -> impl Iterator<Item = u32> {
+    (0..R::BITS as u32 / 32).flat_map(move |word| {
+        let mut bits = (row >> (word as usize * 32)).low_u32();
+        std::iter::from_fn(move || {
+            (bits != 0).then(|| {
+                let z = bits.trailing_zeros();
+                bits &= bits - 1;
+                word * 32 + z
+            })
+        })
+    })
+}
+
+/// How a run meets the voxels of one group of light filter rows.
+#[derive(Clone, Copy, PartialEq)]
+enum Meets {
+    /// As a delay, or closed. Filters that meet a run alike share a group.
+    Pass(Pass),
+    /// As a hand-off at this filter. Each filter where a run hands off has a
+    /// group of its own, since what it hands on depends on its colour.
+    HandOff(LightFilter),
+}
+
+/// Returns the voxels of the light filters of the chunks of `neighbours` as
+/// rows of a box of light of `reach`, grouped by how a run meets them, as
+/// `pass` says. A box with no filter returns none.
+fn filter_rows<R: Row>(
+    neighbours: &Neighbourhood,
+    reach: usize,
+    pass: &dyn Fn(&LightFilter) -> Pass,
+) -> Vec<(Meets, Vec<R>)> {
+    let meets = |filter: &LightFilter| match pass(filter) {
+        Pass::HandOff => Meets::HandOff(*filter),
+        pass => Meets::Pass(pass),
+    };
+    let mut groups: Vec<Meets> = Vec::new();
+    for inputs in neighbours.iter().flatten() {
+        for (filter, _) in inputs.filters.iter().flat_map(|filters| filters.filters()) {
+            if !groups.contains(&meets(filter)) {
+                groups.push(meets(filter));
+            }
+        }
+    }
+    let side = CHUNK + 2 * reach;
+    groups
+        .into_iter()
+        .map(|group| {
+            let mut rows = vec![R::ZERO; side * side];
+            fill_rows(&mut rows, reach, |index, x, y| {
+                let filters = neighbours[index].as_ref()?.filters.as_ref()?;
+                Some(
+                    filters
+                        .filters()
+                        .iter()
+                        .filter(|(filter, _)| meets(filter) == group)
+                        .fold(0, |held, (_, voxels)| held | voxels.column(x, y)),
+                )
+            });
+            (group, rows)
+        })
+        .collect()
+}
+
+/// Returns the emissive translucent voxels of the chunks of `neighbours` as
+/// rows of a box of light of `reach`, or `None` where the box holds none.
+/// It reads every emissive voxel of the chunks that hold a light filter.
+fn glowing_rows<R: Row>(neighbours: &Neighbourhood, reach: usize) -> Option<Vec<R>> {
+    let planes: [Option<Box<Plane>>; 27] = std::array::from_fn(|index| {
+        let inputs = neighbours[index].as_ref()?;
+        inputs.filters.as_ref()?;
+        let mut plane: Option<Box<Plane>> = None;
+        for voxel in &inputs.emissive {
+            let (x, y, z) = (voxel.x() as usize, voxel.y() as usize, voxel.z() as usize);
+            if !inputs.opaque().holds(x, y, z) {
+                plane.get_or_insert_with(|| Box::new([0; CHUNK * CHUNK]))
+                    [x + y * CHUNK] |= 1 << z;
+            }
+        }
+        plane
+    });
+    if planes.iter().all(Option::is_none) {
+        return None;
+    }
+    let side = CHUNK + 2 * reach;
+    let mut rows = vec![R::ZERO; side * side];
+    fill_rows(&mut rows, reach, |index, x, y| {
+        Some(planes[index].as_ref()?[x + y * CHUNK])
+    });
+    Some(rows)
 }
 
 /// Returns the box of the thread in `cached` for light at the reach of
@@ -1314,7 +1873,7 @@ fn open_box<'a, R: Row>(
     let reach = light_box.reach();
     fill_rows(light_box.open_rows_mut(), reach, |index, x, y| {
         match (&neighbours[index], missing) {
-            (Some(inputs), _) => Some(!inputs.occupancy.solid_column(x, y)),
+            (Some(inputs), _) => Some(!inputs.opaque().column(x, y)),
             (None, Missing::Solid) => None,
             (None, Missing::Air) => Some(!0),
         }
@@ -1500,11 +2059,11 @@ pub(crate) fn empty_planes(precision: LightPrecision) -> Box<[Plane]> {
 }
 
 /// The level every open voxel of the chunk holds, if they all hold the same.
-fn one_level(planes: &[Plane], occupancy: &Occupancy) -> Option<u8> {
+fn one_level(planes: &[Plane], opaque: &Occupancy) -> Option<u8> {
     let mut level = None;
     for y in 0..CHUNK {
         for x in 0..CHUNK {
-            let open = !occupancy.solid_column(x, y);
+            let open = !opaque.column(x, y);
             if open == 0 {
                 continue;
             }
@@ -1532,13 +2091,14 @@ fn one_level(planes: &[Plane], occupancy: &Occupancy) -> Option<u8> {
 mod tests {
     use super::*;
     use crate::light::fill::CellFill;
+    use crate::light::filter::LightFilters;
     use crate::light::inputs::EmissiveVoxel;
     use crate::light::view::{in_world, Missing};
     use crate::prelude::Emission;
 
     /// A chunk whose voxels are all solid except `open`.
     fn solid_except(open: impl IntoIterator<Item = (usize, usize, usize)>) -> Occupancy {
-        let mut occupancy = Occupancy::Solid;
+        let mut occupancy = Occupancy::Full;
         for (x, y, z) in open {
             occupancy.set(x, y, z, false);
         }
@@ -1552,6 +2112,7 @@ mod tests {
         columns: ColumnAnswer,
     ) -> Arc<LightInputs> {
         Arc::new(LightInputs {
+            filters: None,
             occupancy,
             emissive: emissive.into(),
             columns,
@@ -1576,7 +2137,87 @@ mod tests {
         ColumnAnswer {
             sky: [!0; CHUNK],
             provisional: [0; CHUNK],
+            filtered: None,
         }
+    }
+
+    /// The sky component runs that solving sky light for the chunk at the
+    /// centre of `neighbours` runs, with its sky light colour.
+    fn sky_component_runs(neighbours: &Neighbourhood) -> (u64, ChunkColor) {
+        let counters = LightCounters::default();
+        let (_, _, color) = solve_sky(
+            neighbours,
+            Missing::Solid,
+            DirectSky::Columns,
+            &scale(),
+            LightShape::Round,
+            None,
+            &counters,
+        );
+        (counters.sky_component_runs.load(Ordering::Relaxed), color)
+    }
+
+    /// Returns a column answer of sky in every column, through `filter` in
+    /// each, `count` voxels deep, above the chunk.
+    fn columns_through(filter: LightFilter, count: f32) -> ColumnAnswer {
+        ColumnAnswer {
+            filtered: Some(Box::new(crate::light::sky::Filtered {
+                columns: [!0; CHUNK],
+                drops: [filter.drops().map(|drop| count * drop); CHUNK * CHUNK],
+            })),
+            ..sky_columns()
+        }
+    }
+
+    #[test]
+    fn sky_light_runs_three_times_only_where_its_box_holds_a_coloured_filter_or_takes_sky_through_one(
+    ) {
+        let red = LightFilter::dim(0.0).with_color(Color::srgb(1.0, 0.5, 0.5));
+        let leaves = LightFilter::dim(1.0);
+        // Air with a floor of stone at y = 0, under open sky.
+        let floor = || {
+            let mut occupancy = Occupancy::Open;
+            for x in 0..CHUNK {
+                for z in 0..CHUNK {
+                    occupancy.set(x, 0, z, true);
+                }
+            }
+            occupancy.normalize();
+            occupancy
+        };
+        let plain = inputs(floor(), Vec::new(), sky_columns());
+
+        let (runs, color) = sky_component_runs(&around(&[(IVec3::ZERO, plain.clone())]));
+        assert_eq!((runs, color), (0, ChunkColor::White));
+
+        // A column answer through leaves has no colour.
+        let under_leaves = inputs(floor(), Vec::new(), columns_through(leaves, 3.0));
+        let (runs, color) = sky_component_runs(&around(&[(IVec3::ZERO, under_leaves)]));
+        assert_eq!((runs, color), (0, ChunkColor::White));
+
+        // A neighbour holding red glass puts a coloured filter in the box.
+        let glass = Arc::new(LightInputs {
+            filters: LightFilters::new(vec![(red, Occupancy::Full)], &Occupancy::Open)
+                .map(Arc::new),
+            occupancy: Occupancy::Open,
+            emissive: Vec::new().into(),
+            columns: sky_columns(),
+            ring: true,
+        });
+        let beside = around(&[(IVec3::ZERO, plain), (IVec3::X, glass)]);
+        assert_eq!(sky_component_runs(&beside).0, 3);
+
+        // A chunk under red glass takes coloured columns with no filter in
+        // its own box.
+        let under_red = inputs(floor(), Vec::new(), columns_through(red, 1.0));
+        let (runs, color) = sky_component_runs(&around(&[(IVec3::ZERO, under_red)]));
+        assert_eq!(runs, 3);
+        let ChunkColor::One(packed) = color else {
+            panic!("{color:?}")
+        };
+        let read = unpack(packed);
+        assert_eq!(read.red, 1.0);
+        assert!(read.green < 0.5 && read.green == read.blue, "{read:?}");
     }
 
     #[test]
@@ -1694,7 +2335,7 @@ mod tests {
             let from_cells = solve_sky(
                 &unanswered,
                 Missing::Solid,
-                DirectSky::Cells(Box::new(cells.clone())),
+                DirectSky::Cells(Box::new(cells.clone()), Vec::new()),
                 &scale(),
                 shape,
                 None,
@@ -1727,10 +2368,10 @@ mod tests {
         cells[neighbour_index(IVec3::ZERO)] = Some(mouth);
         let counters = LightCounters::default();
 
-        let (sky, _) = solve_sky(
+        let (sky, _, _) = solve_sky(
             &neighbours,
             Missing::Solid,
-            DirectSky::Cells(Box::new(cells)),
+            DirectSky::Cells(Box::new(cells), Vec::new()),
             &scale(),
             LightShape::Diamond,
             None,
@@ -1741,7 +2382,7 @@ mod tests {
             let expected = if steps > 14 { 0 } else { 15 - steps as u8 };
             assert_eq!(sky.at(31 - steps, 10, 10), expected, "{steps} steps in");
         }
-        let (columns, _) = solve_sky(
+        let (columns, _, _) = solve_sky(
             &neighbours,
             Missing::Solid,
             DirectSky::Columns,
@@ -1761,10 +2402,12 @@ mod tests {
             shape: LightShape::Round,
             routed: false,
             emission: EmissionTable::default(),
+            filters: FilterTable::default(),
             counters: Arc::new(LightCounters::default()),
             generation: 0,
             sky_generation: 0,
             emission_generation: 0,
+            filter_generation: 0,
             color_generation: 0,
             recolored: Arc::from([]),
             fill: Some(fill),

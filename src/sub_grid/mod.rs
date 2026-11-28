@@ -63,12 +63,21 @@
 //!
 //! Each chunk is a child of the sub-grid entity, placed by its chunk key as
 //! the chunks of the world are placed under the root of the world, so it
-//! moves with the sub-grid. The crate copies no component from the sub-grid
-//! to its chunks. `Visibility` inherits through the hierarchy. A game gives
-//! the chunks `RenderLayers` or `NotShadowCaster` by putting a Bevy
-//! `Propagate` of the component on the sub-grid. A sub-grid spawned under the
-//! root of the world picks up a layer the root propagates, until the game
-//! gives the sub-grid another parent.
+//! moves with the sub-grid. The translucent faces of a chunk draw from
+//! children of the chunk, as in the world, so they sit two levels below the
+//! sub-grid. The crate copies no component from the sub-grid to its chunks.
+//! `Visibility` inherits through the hierarchy.
+//!
+//! A game gives the chunks and their children `RenderLayers` or
+//! `NotShadowCaster` by putting a Bevy `Propagate` of the component on the
+//! sub-grid. The `Propagate` does nothing until the game adds a
+//! `HierarchyPropagatePlugin` for the component, such as
+//! `HierarchyPropagatePlugin::<NotShadowCaster>`, since Bevy adds none
+//! itself. The children that draw blended and multiplied faces keep the
+//! `NotShadowCaster` the crate gives them when the `Propagate` is removed.
+//!
+//! A sub-grid spawned under the root of the world picks up a layer the root
+//! propagates, until the game gives the sub-grid another parent.
 //!
 //! The meshing delegate and the texture index mapper get the position of a
 //! sub-grid chunk on the grid of the sub-grid, and aren't told which grid it
@@ -867,15 +876,27 @@ impl<'a, C: VoxelWorldConfig> GridVoxels<'a, C> {
     /// An emissive voxel on a sub-grid lights only the sub-grid. The light of
     /// the world never shows it.
     ///
+    /// The sky light colour is the product of the sky light colour of the
+    /// world there and the sky light colour of the sub-grid, component by
+    /// component. So a red windscreen under a blue window of the world shows
+    /// light that passed both, which is darker than either colour alone.
+    ///
     /// Under [`SubGridSky::Enclosed`](crate::prelude::SubGridSky::Enclosed),
     /// the enclosure of the sub-grid caps the light of the world at an open
     /// voxel. It caps the sky light, and with sky light on it caps the voxel
     /// light too. So the inside of a closed cabin reads no sky, and the
     /// emissive voxels of the world don't light it through its walls. Where
+    /// enclosure caps the voxel light of the world, it also tints that light
+    /// by the sky light colour of the sub-grid. So a lamp of the world beside
+    /// a car with a red windscreen lights the cabin red. The tint darkens the
+    /// light by the part of it the windscreen passes: green light behind
+    /// glass passing a tenth of green reads about 6.5 levels lower, since
+    /// each level is 0.7 times as bright as the one above it. Where
     /// the sub-grid has no chunk, such as deep inside a hangar, the voxel is
     /// open where a line from it along an axis of the sub-grid leaves the
-    /// sub-grid. Elsewhere it is closed in, which reads darker than the truth
-    /// within sky light reach of an opening.
+    /// sub-grid without meeting any of its voxels, glass included. Elsewhere
+    /// it is closed in, which reads darker than the truth within sky light
+    /// reach of an opening or behind glass.
     ///
     /// Returns `None` when the world has no light propagation, or where
     /// `VoxelWorld::light_at` says nothing of the world voxel.
@@ -911,31 +932,62 @@ impl<'a, C: VoxelWorldConfig> GridVoxels<'a, C> {
                     } else {
                         LinearRgba::WHITE
                     },
+                    sky_color: LinearRgba::WHITE,
                 });
             }
             return Some(world);
         };
+        // Translucent voxels are open, so enclosure caps them as it caps air,
+        // as the shader does for every face.
         let capped = config.sub_grid_sky == crate::light::config::SubGridSky::Enclosed
-            && !self.get_voxel(position).is_solid();
-        let world_voxel = if capped && caps_voxel {
-            world.voxel.min(own.sky)
+            && !light
+                .settings
+                .task
+                .filters
+                .is_opaque(&self.get_voxel(position));
+        let tints = capped && caps_voxel;
+        let (world_voxel, world_color) = if tints {
+            let tinted = multiply(world.voxel_color, own.sky_color);
+            // The brightest component of the product is the part of the
+            // light the sky of the sub-grid passes, which drops its level by
+            // `log₀.₇` of that part. Light of a colour it passes none of
+            // stays out.
+            let passed = tinted.red.max(tinted.green).max(tinted.blue);
+            let voxel = if passed > 0.0 {
+                (world.voxel.min(own.sky) - passed.log(0.7)).max(0.0)
+            } else {
+                0.0
+            };
+            (voxel, tinted)
         } else {
-            world.voxel
+            (world.voxel, world.voxel_color)
         };
         let voxel_color = crate::light::color::mix([
-            (world.voxel_color, world_voxel),
+            (world_color, world_voxel),
             (own.voxel_color, own.voxel),
         ]);
+        let sky = if capped {
+            world.sky.min(own.sky)
+        } else {
+            world.sky
+        };
         Some(crate::light::LightLevels {
-            sky: if capped {
-                world.sky.min(own.sky)
-            } else {
-                world.sky
-            },
+            sky,
             voxel: world_voxel.max(own.voxel),
             voxel_color,
+            sky_color: if sky > 0.0 {
+                multiply(world.sky_color, own.sky_color)
+            } else {
+                LinearRgba::WHITE
+            },
         })
     }
+}
+
+/// The product of the colours `a` and `b`, component by component.
+#[cfg(feature = "light_propagation")]
+fn multiply(a: LinearRgba, b: LinearRgba) -> LinearRgba {
+    LinearRgba::rgb(a.red * b.red, a.green * b.green, a.blue * b.blue)
 }
 
 /// Edits one grid of the voxel world `C`, from [`VoxelWorld::grid_mut`]. It

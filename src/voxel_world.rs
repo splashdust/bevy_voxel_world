@@ -186,13 +186,24 @@ pub type ChunkWillSpawn<C> = ChunkEvent<C, WillSpawn>;
 pub struct WillSpawn;
 impl ChunkEventType for WillSpawn {}
 
-/// Fired every time a chunk's voxel data is published, after which it is
-/// readable through `VoxelWorld`: on its first publish and after every remesh.
+/// Fired every time the voxel data of a chunk is published, after which it is
+/// readable through `VoxelWorld`.
+///
+/// It fires after every chunk task that publishes voxel data: the first one
+/// of the chunk, the ones after voxel edits, and the ones that regenerate the
+/// chunk. A remesh publishes only new meshes, so it doesn't fire after one. A
+/// system that reads voxel data can wait for this message, and one that
+/// cares about how the chunk looks can read [`ChunkWillRemesh`] too.
 pub type ChunkPublished<C> = ChunkEvent<C, Published>;
 pub struct Published;
 impl ChunkEventType for Published {}
 
-/// Fired when a chunk is about to be remeshed.
+/// Fired when a chunk task is about to start for a chunk.
+///
+/// It fires before every chunk task, including a remesh, which meshes the
+/// published voxels of a chunk again after a change of how a material draws.
+/// Only a task that publishes voxel data is followed by [`ChunkPublished`],
+/// so a remesh is a `ChunkWillRemesh` with no `ChunkPublished` after it.
 pub type ChunkWillRemesh<C> = ChunkEvent<C, WillRemesh>;
 pub struct WillRemesh;
 impl ChunkEventType for WillRemesh {}
@@ -593,12 +604,20 @@ impl<C: VoxelWorldConfig> VoxelWorld<'_, '_, C> {
     /// with the light colour of its voxel light.
     ///
     /// It reads the light that has landed for the finest published chunk
-    /// holding the voxel. In a level-0 chunk, a solid voxel reads 0, and an
-    /// emissive voxel reads its own level and light colour. An open voxel reads
-    /// the light that reached it. Light beside a chunk that isn't loaded can
-    /// read darker than the truth, never brighter. The light of a chunk can
-    /// change after the chunk appears, as chunks arriving around it relight
-    /// it. [`VoxelWorld::light_is_settled`] says when that has finished.
+    /// holding the voxel. In a level-0 chunk, a voxel reads by what it holds:
+    ///
+    /// - An emissive voxel reads its own level and light colour as voxel
+    ///   light, and sky light 0. That holds for a translucent one too, such as
+    ///   a glowing crystal, though light passes through it.
+    /// - Air reads the light that reached it.
+    /// - Any other translucent voxel reads the light leaving it, after its
+    ///   light filter.
+    /// - Any other solid voxel reads 0.
+    ///
+    /// Light beside a chunk that isn't loaded can read darker than the truth,
+    /// never brighter. The light of a chunk can change after the chunk
+    /// appears, as chunks arriving around it relight it.
+    /// [`VoxelWorld::light_is_settled`] says when that has finished.
     ///
     /// A chunk above LOD level 0, or a level-0 chunk with a non-default
     /// [`chunk_data_shape`](VoxelWorldConfig::chunk_data_shape), reads what it
@@ -756,7 +775,7 @@ impl<C: VoxelWorldConfig> VoxelWorld<'_, '_, C> {
 
     /// Set the voxel at the given position. It replaces the generated voxel there
     /// until it is cleared or forgotten, and `get_voxel` returns it right away. Setting a
-    /// voxel doesn't spawn a chunk: a spawned chunk that contains it remeshes to show
+    /// voxel doesn't spawn a chunk: a spawned chunk that contains it updates to show
     /// it, and a chunk spawned later shows it from the start. When the same position
     /// is set more than once, the last voxel set wins.
     pub fn set_voxel(&mut self, position: IVec3, voxel: WorldVoxel<C::MaterialIndex>) {

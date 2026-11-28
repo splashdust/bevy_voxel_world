@@ -2,20 +2,27 @@
 /// Voxel World internals
 /// This module contains the internal systems and resources used to implement bevy_voxel_world.
 ///
-use bevy::{ecs::system::SystemParam, prelude::*};
-use std::marker::PhantomData;
+use bevy::{
+    app::PropagateOver, ecs::system::SystemParam, light::NotShadowCaster, mesh::MeshTag,
+    prelude::*,
+};
+use std::{marker::PhantomData, sync::Arc};
 
 use crate::{
+    blended_order::{FirstSort, Resorts},
     chunk::*,
     chunk_lifecycle::{ChunkIndex, ChunkRequests, SpawnRequest},
     chunk_map::*,
     configuration::{LodLevel, VoxelWorldConfig},
     edits::{EditDelta, EditsCommitted},
     grid::{GridId, GridKey},
+    material_table::WorldMaterials,
     mesh_cache::*,
+    meshing::FaceGroup,
     plugin::WorldMaterial,
     pool_budget::PoolBudget,
     streaming_policy::{self, CameraSnapshot, ChunkLookup, Occupancy},
+    translucency::TranslucentLook,
     voxel_edits::{CommittedEdits, VoxelEdits},
     voxel_material::LoadingTexture,
     voxel_world::VoxelWorldCamera,
@@ -81,6 +88,44 @@ pub struct CameraInfo<'w, 's, C: VoxelWorldConfig>(
 #[derive(Component)]
 pub(crate) struct NeedsMaterial<C>(PhantomData<C>);
 
+/// The child entities of a chunk that draw its face groups of translucent
+/// faces, each with its group, in the order of the groups.
+///
+/// Only a chunk with translucent faces has it. A chunk has one child for
+/// each of its groups, so under `BlendedOrder::Fixed` one for each blended
+/// material it holds. Each child sits at the origin of the chunk and inherits
+/// its visibility, so it moves and hides with the chunk. The children despawn
+/// with the chunk.
+#[derive(Component, Clone, PartialEq, Debug)]
+pub(crate) struct GroupChildren(Vec<(FaceGroup, Entity)>);
+
+impl GroupChildren {
+    /// Returns the child that draws the faces of `group`, if the chunk has
+    /// faces in it.
+    pub(crate) fn of(&self, group: FaceGroup) -> Option<Entity> {
+        self.0
+            .iter()
+            .find_map(|&(held, child)| (held == group).then_some(child))
+    }
+}
+
+/// Returns whether the child that draws `group` casts no shadow under
+/// `look`: blended and multiplied faces cast none unless
+/// [`TranslucentLook::blended_shadows`] lets them.
+fn casts_no_shadow(group: FaceGroup, look: &TranslucentLook) -> bool {
+    !look.blended_shadows && (group.is_blended() || group == FaceGroup::MULTIPLIED)
+}
+
+/// What a child that casts no shadow carries.
+///
+/// `PropagateOver` keeps a `Propagate<NotShadowCaster>` on an ancestor, such
+/// as a sub-grid, from touching the `NotShadowCaster` of the child. Without
+/// it, removing that `Propagate` would remove `NotShadowCaster` from every
+/// entity it reached, and the glass would start casting a full shadow.
+fn no_shadow() -> (NotShadowCaster, PropagateOver<NotShadowCaster>) {
+    (NotShadowCaster, PropagateOver::default())
+}
+
 impl<C> NeedsMaterial<C> {
     pub fn new() -> Self {
         Self(PhantomData)
@@ -145,6 +190,7 @@ where
         chunks: Query<&Chunk<C>>,
         world_root: Query<Entity, With<WorldRoot<C>>>,
         configuration: Res<C>,
+        materials: Res<WorldMaterials<C>>,
         camera_info: CameraInfo<C>,
     ) {
         #[cfg(feature = "trace")]
@@ -183,6 +229,7 @@ where
         // checks run measurably slower in the scattered order.
         let plan = streaming_policy::plan(
             configuration.as_ref(),
+            &materials.table,
             &cameras,
             chunks
                 .iter()
@@ -280,32 +327,201 @@ where
         requests.edited.extend(sets);
     }
 
-    /// Shows the meshes of chunks once this world's material is ready.
+    /// Shows the meshes of chunks once the material of this world is ready.
     ///
-    /// Chunks get the handle in `WorldMaterial<C, M>`, and the components its
-    /// `insert_chunk_components` inserts. A world with the default material
-    /// waits for its voxel texture to load.
+    /// A chunk entity gets the opaque mesh, the handle in `WorldMaterial<C,
+    /// M>`, and the components its `insert_chunk_components` inserts. Each
+    /// other face group with faces gets a child entity carrying its mesh and
+    /// the variant of the material for that group:
+    ///
+    /// - a child appears when its group gains faces, and goes when the group
+    ///   loses them;
+    /// - a child of blended or multiplied faces casts no shadow, unless the
+    ///   look of the world sets `blended_shadows`;
+    /// - a chunk with no opaque faces carries no `Mesh3d`, but still the
+    ///   material and components, which its children read the tag from, and
+    ///   `Visibility`, which its children inherit;
+    /// - a chunk hidden since the last frame loses every child at once,
+    ///   without waiting for the material;
+    /// - a blended child whose mesh resorts carries [`Resorts`], starting from
+    ///   the [`FirstSort`] the chunk task left on the chunk.
+    ///
+    /// A world with the default material waits for its voxel texture to load.
+    #[allow(clippy::type_complexity)]
     pub(crate) fn assign_material<M: Material>(
         mut commands: Commands,
-        mut needs_material: Query<(Entity, &MeshRef, &Transform), With<NeedsMaterial<C>>>,
-        world_material: Res<WorldMaterial<C, M>>,
+        needs_material: Query<
+            (
+                Entity,
+                &Chunk<C>,
+                &MeshRef,
+                &Transform,
+                Option<&GroupChildren>,
+                Option<&FirstSort>,
+            ),
+            With<NeedsMaterial<C>>,
+        >,
+        hidden: Query<(Entity, &GroupChildren), (With<Chunk<C>>, Without<MeshRef>)>,
+        mut world_material: ResMut<WorldMaterial<C, M>>,
+        mut materials: Option<ResMut<Assets<M>>>,
         loading_texture: Option<Res<LoadingTexture<C>>>,
+        world_materials: Res<WorldMaterials<C>>,
     ) {
-        let Some(material_handle) = &world_material.handle else {
+        for (entity, children) in &hidden {
+            for &(_, child) in &children.0 {
+                commands.entity(child).try_despawn();
+            }
+            commands.entity(entity).remove::<GroupChildren>();
+        }
+
+        let Some(material_handle) = world_material.handle.clone() else {
             return;
         };
         if loading_texture.is_some_and(|texture| !texture.is_loaded) {
             return;
         }
 
-        for (entity, mesh_ref, transform) in needs_material.iter_mut() {
+        for (entity, chunk, mesh_ref, transform, children, first_sort) in
+            needs_material.iter()
+        {
+            let meshes = &mesh_ref.0;
+            // The material of each group with faces. A variant of a material
+            // added by hand waits until that material has loaded, and the
+            // chunk tries again next frame.
+            let mut drawn = Vec::new();
+            for (group, mesh) in meshes.translucent() {
+                let material = world_material.of_group(group, materials.as_deref_mut());
+                drawn.push((group, mesh.clone(), material));
+            }
+            if drawn.iter().any(|(_, _, material)| material.is_none()) {
+                continue;
+            }
+            drawn.sort_by_key(|(group, _, _)| *group);
+
+            // `Mesh3d` brings `Visibility`, but a chunk with no opaque faces
+            // has no `Mesh3d`. Without `Visibility` the chunk would break the
+            // chain its children inherit visibility through. It comes before
+            // the children spawn, since Bevy checks the parent of a child as
+            // the child gets its own. A chunk with no child needs none, so a
+            // world with no translucent material queues no command for it.
+            if !drawn.is_empty() {
+                commands.entity(entity).insert_if_new(Visibility::default());
+            }
+            let had = children.map_or(&[][..], |children| &children.0[..]);
+            let mut kept = Vec::with_capacity(drawn.len());
+            for (group, mesh, material) in drawn {
+                let drawn = (Mesh3d(mesh), MeshMaterial3d(material.unwrap()));
+                let child = match had.iter().find(|(held, _)| *held == group) {
+                    Some(&(_, child)) => {
+                        commands.entity(child).insert(drawn);
+                        child
+                    }
+                    None => {
+                        let mut child =
+                            commands.spawn((drawn, Transform::IDENTITY, ChildOf(entity)));
+                        if casts_no_shadow(group, &world_materials.look) {
+                            child.insert(no_shadow());
+                        }
+                        child.id()
+                    }
+                };
+                kept.push((group, child));
+                let resorts = (group == FaceGroup::BLENDED)
+                    .then(|| meshes.blended_triangles())
+                    .flatten();
+                match resorts {
+                    Some(triangles) => commands.entity(child).insert(Resorts::<C>::new(
+                        Arc::clone(triangles),
+                        chunk.key.voxel_extent(),
+                        first_sort,
+                    )),
+                    None => commands.entity(child).remove::<Resorts<C>>(),
+                };
+            }
+            for (group, child) in had {
+                if !kept.iter().any(|(held, _)| held == group) {
+                    commands.entity(*child).try_despawn();
+                }
+            }
+
             let mut chunk = commands.entity(entity);
+            if first_sort.is_some() {
+                chunk.remove::<FirstSort>();
+            }
+            match meshes.get(FaceGroup::OPAQUE) {
+                Some(mesh) => chunk.insert(Mesh3d(mesh.clone())),
+                None => chunk.remove::<Mesh3d>(),
+            };
             chunk
-                .insert(Mesh3d((*mesh_ref.0).clone()))
                 .insert(MeshMaterial3d(material_handle.clone()))
                 .insert(*transform)
                 .remove::<NeedsMaterial<C>>();
+            if kept != had {
+                if kept.is_empty() {
+                    chunk.remove::<GroupChildren>();
+                } else {
+                    chunk.insert(GroupChildren(kept));
+                }
+            }
             (world_material.insert_chunk_components)(&mut chunk);
+        }
+    }
+
+    /// Gives the children that draw blended and multiplied faces
+    /// `NotShadowCaster`, or takes it away, after a change of
+    /// [`TranslucentLook::blended_shadows`].
+    ///
+    /// It runs only in frames where the materials of the world changed, and
+    /// then visits every child. A child that carries
+    /// `PropagateOver<NotShadowCaster>` is one the crate keeps from casting.
+    /// Only such a child loses `NotShadowCaster` here, so a `NotShadowCaster`
+    /// that a game propagates from an ancestor stays in place.
+    pub(crate) fn follow_blended_shadows(
+        mut commands: Commands,
+        world_materials: Res<WorldMaterials<C>>,
+        chunks: Query<&GroupChildren, With<Chunk<C>>>,
+        shadowless: Query<(), With<PropagateOver<NotShadowCaster>>>,
+    ) {
+        for children in &chunks {
+            for &(group, child) in &children.0 {
+                let wanted = casts_no_shadow(group, &world_materials.look);
+                if wanted == shadowless.contains(child) {
+                    continue;
+                }
+                let mut child = commands.entity(child);
+                if wanted {
+                    child.try_insert(no_shadow());
+                } else {
+                    child
+                        .try_remove::<(NotShadowCaster, PropagateOver<NotShadowCaster>)>(
+                        );
+                }
+            }
+        }
+    }
+
+    /// Copies the `MeshTag` of each chunk of this world to the children that
+    /// draw its face groups, when the tag or the children change.
+    ///
+    /// The tag is set in several places: as a chunk shows its mesh, as its
+    /// light lands, as light settings change and as the tag map of sub-grids
+    /// changes. Copying it here, once every other schedule has run, keeps
+    /// those places unaware of the children.
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn mirror_mesh_tags(
+        mut commands: Commands,
+        chunks: Query<
+            (&MeshTag, &GroupChildren),
+            (
+                With<Chunk<C>>,
+                Or<(Changed<MeshTag>, Changed<GroupChildren>)>,
+            ),
+        >,
+    ) {
+        for (tag, children) in &chunks {
+            for &(_, child) in &children.0 {
+                commands.entity(child).try_insert(MeshTag::new(tag.value));
+            }
         }
     }
 }

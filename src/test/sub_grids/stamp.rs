@@ -12,7 +12,7 @@ use bevy::prelude::*;
 use super::lift::{
     all_published_since, assert_poses_match, between_commit_and_handovers, ground,
     lift_app, lifted, next_frame, padded_chunks, positions, published_since, row, run,
-    sub_grid_holding, until_lifted, LiftWorld,
+    sub_grid_holding, until_lifted, LiftWorld, GLASS,
 };
 use crate::prelude::*;
 use crate::test::{record_chunk_messages, recorded, update_until};
@@ -508,6 +508,40 @@ fn a_stamp_into_the_world_lands_in_one_frame_and_then_despawns_the_sub_grid() {
     assert!(
         reads.iter().all(|v| *v == WorldVoxel::Solid(5)),
         "{reads:?}"
+    );
+}
+
+#[test]
+fn stamping_glass_into_the_world_lands_glass() {
+    let mut app = stamp_app();
+    let since = next_frame(&app);
+    let down = Transform::from_translation(Vec3::new(0.0, -5.0, 0.0));
+    let sub_grid = run(&mut app, move |voxel_world| {
+        let entity = voxel_world.spawn_sub_grid(down);
+        let mut grid = voxel_world.grid_mut(Grid::SubGrid(entity)).unwrap();
+        for voxel in row() {
+            grid.set_voxel(voxel, WorldVoxel::Solid(GLASS));
+        }
+        entity
+    });
+    until_published(
+        &mut app,
+        since,
+        Grid::SubGrid(sub_grid),
+        &BTreeSet::from([[0, 0, 0]]),
+    );
+
+    run(&mut app, move |voxel_world| {
+        voxel_world
+            .stamp(sub_grid, Grid::World, incoming_replaces)
+            .unwrap()
+    });
+    until_stamped(&mut app, sub_grid);
+
+    let landed: Vec<IVec3> = row().iter().map(|p| *p - IVec3::new(0, 5, 0)).collect();
+    assert_eq!(
+        read(&mut app, Grid::World, landed),
+        vec![WorldVoxel::Solid(GLASS); 4]
     );
 }
 

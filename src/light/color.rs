@@ -2,18 +2,21 @@
 //!
 //! This module says what light colour each emissive material gives, how light
 //! of several colours mixes where it meets, how a light colour packs into 16
-//! bits, and how a chunk holds the light colour of its voxel light. The
-//! [`EmissionTable`] of a world names the level and light colour of each
-//! emissive material. The inputs of a chunk note which emissive materials the
-//! chunk holds, so a solve finds the light colours around its chunk from
-//! those notes alone. The solver runs the kernel once per light colour and
-//! mixes the runs with a [`RunMixer`], and a chunk keeps the result as a
-//! [`ChunkColor`].
+//! bits, and how a chunk holds the light colours of its voxel light and its
+//! sky light. The [`EmissionTable`] of a world names the level and light
+//! colour of each emissive material. The inputs of a chunk note which
+//! emissive materials the chunk holds, so a solve finds the light colours
+//! around its chunk from those notes alone. The solver runs the kernel once
+//! per light colour and mixes the runs with a [`RunMixer`], and a chunk keeps
+//! the result as a [`ChunkColor`]. Sky light takes a colour only from light
+//! filters, and mixes its runs with a [`ComponentMixer`].
 //!
 //! A light colour is linear RGB scaled so that its brightest component is 1.
-//! Only voxel light has one. Where every emissive material around a chunk
-//! gives white, the chunk solves and stores its light as it would with no
-//! colour at all.
+//! A world is coloured when an emissive material gives a light colour other
+//! than white, or a light filter has a colour.
+//! Where every emissive material around a chunk gives white and no light
+//! filter with a colour is near, the chunk solves and stores its light as it
+//! would with no colour at all.
 //!
 //! # Why the level alone sets brightness
 //!
@@ -42,6 +45,94 @@
 //! sees what it would see in a white world. The cost of a solve grows with the
 //! light colours in its light box.
 //!
+//! # Hand-offs and component runs
+//!
+//! A light filter with a colour drops each colour component of the light
+//! passing it by its own levels: see
+//! [`LightFilter`](crate::prelude::LightFilter). Light past the filter then
+//! has another hue, and a run carries one light colour. So each run meets
+//! each filter in one of two ways:
+//!
+//! - As a delay, where the filter keeps the hue of the run. A filter with no
+//!   colour keeps every hue, and red glass keeps the hue of pure red light.
+//!   The run passes late, as it passes any filter: see
+//!   [`kernel`](super::kernel).
+//! - As a hand-off otherwise. The run stops at the filter voxel and gives its
+//!   light to the component runs, one for each of red, green and blue. For
+//!   each component `c` that both the light colour `L` of the run and the
+//!   filter colour `T` hold, the voxel joins component run `c` at round
+//!   `d + rounds(drop + log₀.₇(L_c × T_c))`. Here `d` is the round the run
+//!   first touched the voxel, and `drop` the dim of the filter. The earliest
+//!   join over all the runs wins.
+//!
+//! For example, white light at red glass of `srgb(1.0, 0.5, 0.5)` with no dim
+//! joins the red component run at once, and the green and blue ones about 4
+//! levels later. The room behind the glass is lit by the three, and their mix
+//! is red.
+//!
+//! Joining at the filter voxel alone is enough. The voxels beside it that
+//! light came from already hold brighter light than any that spreads back
+//! from the filter.
+//!
+//! Component runs of pure red, green and blue keep their hue at every filter,
+//! so a further pane only delays them, and they never hand off. They run
+//! after every colour run of a solve, and mix with the colour runs as any run
+//! does. A light box of K light colours runs at most K + 3 times, and only a
+//! box where some run reached a filter with a colour runs a component run at
+//! all. The emissive voxels of a light colour of one pure component run in
+//! that component run.
+//!
+//! A world whose light filters all lack a colour, and whose emissive
+//! materials all give white, runs voxel light once, with every filter a
+//! delay.
+//!
+//! # Sky light colour
+//!
+//! Sky light starts white, from direct sky and sky fill, and takes a colour
+//! only at light filters. Where it can meet a filter with a colour, it runs
+//! as the three component runs alone. Every source of sky light, whether
+//! direct sky or a seed of sky fill, seeds all three. Each run meets every
+//! filter as a delay of the drop of its own component, or never enters a
+//! filter that blocks that component. The level of a voxel is the highest of
+//! the three, which is the level that one run of white light handing off to
+//! the three would give it.
+//!
+//! Direct sky falls as a column of each component, at the summed drop of
+//! that component down the column. For example, under red glass of
+//! `srgb(1.0, 0.5, 0.5)` with no dim, red joins at full strength, and green
+//! and blue about 4 levels later. The floor reads level 15, and the three
+//! mix to the red of the glass.
+//!
+//! Sky light never hands off. Its runs are all component runs from the
+//! start, which keep their hue at every filter, so a light box pays three
+//! runs of sky light and never a fourth. A white run that handed off to the
+//! component runs would cost four.
+//!
+//! The solver predicts which light boxes run three: those holding a filter
+//! with a colour, and those taking direct sky through one from the column
+//! answers of their chunks. Every other box runs sky light once, with every
+//! filter a delay of its dim, and stores no sky light colour. Predicting
+//! costs a run only where a coloured filter is near but its light goes
+//! elsewhere. Glass is built where light passes, so a white run first and
+//! three only when it met a coloured filter would save little and cost a
+//! fourth run where it did.
+//!
+//! The three runs mix by the fixed mixing curve, with the same rule as runs
+//! of voxel light, through a [`ComponentMixer`]. Mixing costs about as much
+//! as a run at every voxel of a box that runs three.
+//!
+//! # Why sky light colour and voxel light colour stay apart
+//!
+//! A chunk keeps the colour of its sky light in a [`ChunkColor`] of its own,
+//! beside the one of its voxel light, and the two never mix into one colour.
+//! Sky light and voxel light light a face in different ways. Sky light
+//! scales the ambient and environment light of the scene, which carries the
+//! colour of the sky itself, while voxel light adds light of its own colour.
+//! One mixed colour would tint the light of a lamp by the glass the sky came
+//! through, or the sky by the lamp. Keeping them apart also leaves the colour
+//! of the sky with the scene lighting of the game, so a sunset changes no
+//! light the crate stores.
+//!
 //! # Why a fixed mixing curve
 //!
 //! Each component of the light colour at a voxel is the largest, over the
@@ -65,12 +156,12 @@
 //! another colour instead of ending in a step of hue. Where every colour at a
 //! voxel is at level 1, the weights are all 0, and the colours mix evenly.
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use bevy::log::warn_once;
 use bevy::prelude::*;
 
-use super::config::Emission;
+use super::config::{Emission, LightPrecision};
 use crate::chunk::CHUNK_SIZE_U;
 
 const CHUNK: usize = CHUNK_SIZE_U as usize;
@@ -87,26 +178,7 @@ pub(crate) const MAX_EMISSIVE_MATERIALS: usize = 1 << 13;
 /// How many steps each packed component other than the brightest has.
 const STEPS: f32 = 127.0;
 
-/// Returns `color` as a light colour, and whether any of its components was
-/// negative.
-///
-/// The light colour is linear RGB with alpha 1, scaled so that its brightest
-/// component is 1. A negative or NaN component reads as 0. Black gives black,
-/// and so does a colour with an infinite component.
-pub(crate) fn scaled(color: LinearRgba) -> (LinearRgba, bool) {
-    let components = [color.red, color.green, color.blue];
-    let negative = components.iter().any(|component| *component < 0.0);
-    // `f32::max` returns 0 for a NaN component too.
-    let [red, green, blue] = components.map(|component| component.max(0.0));
-    let brightest = red.max(green).max(blue);
-    if brightest <= 0.0 || !brightest.is_finite() {
-        return (LinearRgba::BLACK, negative);
-    }
-    (
-        LinearRgba::rgb(red / brightest, green / brightest, blue / brightest),
-        negative,
-    )
-}
+pub(crate) use crate::translucency::scaled;
 
 /// Returns the light colour `color` packed into 16 bits.
 ///
@@ -207,7 +279,7 @@ pub(crate) struct RunMixer<'a> {
 impl<'a> RunMixer<'a> {
     /// Returns a mixer for runs of the packed light colours `colors`, whose
     /// levels are in steps of `precision`.
-    pub fn new(colors: &'a [u16], precision: super::config::LightPrecision) -> Self {
+    pub fn new(colors: &'a [u16], precision: LightPrecision) -> Self {
         Self {
             colors,
             unpacked: colors.iter().map(|color| unpack(*color)).collect(),
@@ -243,6 +315,64 @@ impl<'a> RunMixer<'a> {
             )),
         }
     }
+}
+
+/// The packed light colours of the three component runs: pure red, green
+/// and blue, as [`pack`] packs them.
+pub(crate) const COMPONENT_COLORS: [u16; 3] = [0x3fff, 0x7fff, 0xbfff];
+
+/// Mixes the three component runs of sky light at a voxel: see the module
+/// docs.
+///
+/// At 16 steps it reads a table keyed by the three levels, 4,096 entries
+/// built once from a [`RunMixer`], so it gives exactly what the mixer gives.
+/// At 256 steps a table would take 16 million entries, so it runs the mixer.
+pub(crate) enum ComponentMixer {
+    Table(&'static [(u8, u16)]),
+    Runs(RunMixer<'static>),
+}
+
+impl ComponentMixer {
+    /// Returns the mixer of component runs whose levels are in steps of
+    /// `precision`.
+    pub fn new(precision: LightPrecision) -> Self {
+        match precision {
+            LightPrecision::Steps16 => ComponentMixer::Table(component_table()),
+            LightPrecision::Steps256 => {
+                ComponentMixer::Runs(RunMixer::new(&COMPONENT_COLORS, precision))
+            }
+        }
+    }
+
+    /// Returns the level and packed light colour at a voxel where the red,
+    /// green and blue runs reach `levels`. A voxel that no run lights holds
+    /// level 0 and [`WHITE`].
+    #[inline]
+    pub fn mix(&self, levels: [u8; 3]) -> (u8, u16) {
+        match self {
+            ComponentMixer::Table(table) => {
+                let [red, green, blue] = levels.map(usize::from);
+                table[red * 256 + green * 16 + blue]
+            }
+            ComponentMixer::Runs(mixer) => {
+                mixer.mix(|run| levels[run]).unwrap_or((0, WHITE))
+            }
+        }
+    }
+}
+
+/// Returns the table of [`ComponentMixer`] at 16 steps, built on first use.
+fn component_table() -> &'static [(u8, u16)] {
+    static TABLE: OnceLock<Box<[(u8, u16)]>> = OnceLock::new();
+    TABLE.get_or_init(|| {
+        let mixer = RunMixer::new(&COMPONENT_COLORS, LightPrecision::Steps16);
+        (0..16 * 16 * 16)
+            .map(|index: usize| {
+                let levels = [index / 256, index / 16 % 16, index % 16].map(|l| l as u8);
+                mixer.mix(|run| levels[run]).unwrap_or((0, WHITE))
+            })
+            .collect()
+    })
 }
 
 /// Returns the light colour that `lights` mix to under [`mix_weighted`].
@@ -306,19 +436,20 @@ fn others(top: usize) -> [usize; 2] {
     }
 }
 
-/// How a chunk or light entry holds the light colour of its voxel light.
+/// How a chunk or light entry holds the light colour of its voxel light, or
+/// of its sky light.
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub(crate) enum ChunkColor {
-    /// The voxel light of every voxel is white, so the chunk holds nothing
-    /// beside its levels.
+    /// The light of every voxel is white, so the chunk holds nothing beside
+    /// its levels.
     #[default]
     White,
-    /// The voxel light of every lit voxel has this one packed light colour,
-    /// which is never [`WHITE`].
+    /// Every lit voxel has this one packed light colour, which is never
+    /// [`WHITE`].
     One(u16),
     /// The packed light colour of each voxel, at `x + y × 32 + z × 32²`, for
-    /// a chunk that light of two or more light colours reaches. It takes
-    /// 64 KiB. A voxel with no voxel light holds [`WHITE`].
+    /// a chunk whose light colour varies. It takes 64 KiB. A voxel with no
+    /// light holds [`WHITE`].
     Mixed(Arc<[u16]>),
 }
 
@@ -434,6 +565,15 @@ impl<I: Copy + PartialEq> EmissionTable<I> {
         table
     }
 
+    /// Returns this table, made coloured if `colored_filters` is true: a
+    /// world with a light filter of some colour is coloured even where every
+    /// emissive material gives white, since light passing the filter takes
+    /// its colour.
+    pub fn with_colored_filters(mut self, colored_filters: bool) -> Self {
+        self.colored |= colored_filters;
+        self
+    }
+
     /// Returns a table of white materials at the whole levels `levels`.
     pub fn white(levels: &[(I, u8)]) -> Self {
         let emission: Vec<(I, Emission)> = levels
@@ -478,9 +618,10 @@ impl<I: Copy + PartialEq> EmissionTable<I> {
 }
 
 impl<I> EmissionTable<I> {
-    /// Returns whether any material gives a light colour other than white. A
-    /// world whose table gives only white solves and stores its light with no
-    /// colour.
+    /// Returns whether any material gives a light colour other than white,
+    /// or the world has a light filter with a colour. A world whose table
+    /// gives only white, with no such filter, solves and stores its light
+    /// with no colour.
     #[inline]
     pub fn is_colored(&self) -> bool {
         self.colored
@@ -524,6 +665,35 @@ mod tests {
             .iter()
             .zip(b.to_f32_array_no_alpha())
             .all(|(a, b)| (a - b).abs() <= within)
+    }
+
+    #[test]
+    fn the_component_colours_are_the_packed_primaries() {
+        assert_eq!(
+            COMPONENT_COLORS,
+            [LinearRgba::RED, LinearRgba::GREEN, LinearRgba::BLUE].map(pack)
+        );
+    }
+
+    #[test]
+    fn the_component_table_gives_exactly_what_the_mixer_gives() {
+        let mixer = RunMixer::new(&COMPONENT_COLORS, LightPrecision::Steps16);
+        let table = ComponentMixer::new(LightPrecision::Steps16);
+        for red in 0..16 {
+            for green in 0..16 {
+                for blue in 0..16 {
+                    let levels = [red, green, blue];
+                    assert_eq!(
+                        table.mix(levels),
+                        mixer.mix(|run| levels[run]).unwrap_or((0, WHITE)),
+                        "at {levels:?}"
+                    );
+                }
+            }
+        }
+        // Three components at one level mix to white, one alone to itself.
+        assert_eq!(table.mix([9, 9, 9]), (9, WHITE));
+        assert_eq!(table.mix([15, 0, 0]), (15, COMPONENT_COLORS[0]));
     }
 
     #[test]

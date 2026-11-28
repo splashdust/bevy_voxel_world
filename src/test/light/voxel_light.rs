@@ -96,6 +96,7 @@ pub(super) struct LampWorld {
     pub hints: Option<Hints>,
     /// Holds back meshing the chunk at its position until it is released.
     pub mesh_hold: Option<Arc<Hold>>,
+    pub translucent: Vec<(u8, Translucency)>,
 }
 
 impl Default for LampWorld {
@@ -111,6 +112,7 @@ impl Default for LampWorld {
             spawning_distance: 2,
             hints: None,
             mesh_hold: None,
+            translucent: Vec::new(),
         }
     }
 }
@@ -125,6 +127,10 @@ impl VoxelWorldConfig for LampWorld {
 
     fn chunk_spawn_strategy(&self) -> ChunkSpawnStrategy {
         ChunkSpawnStrategy::Close
+    }
+
+    fn translucent_materials(&self) -> Vec<(u8, Translucency)> {
+        self.translucent.clone()
     }
 
     fn chunk_despawn_strategy(&self) -> ChunkDespawnStrategy {
@@ -167,11 +173,11 @@ impl VoxelWorldConfig for LampWorld {
                     position, lod, data_shape, mesh_shape, previous,
                 );
                 let hold = Some(hold.clone()).filter(|hold| hold.chunk == position);
-                Box::new(move |voxels, data_shape, mesh_shape, mapper| {
+                Box::new(move |input| {
                     if let Some(hold) = &hold {
                         hold.wait();
                     }
-                    mesh(voxels, data_shape, mesh_shape, mapper)
+                    mesh(input)
                 })
             },
         ))
@@ -655,6 +661,7 @@ pub(super) fn chunk_voxel_light(
                             local.as_uvec3(),
                             voxel,
                             &settings.task.emission,
+                            &settings.task.filters,
                         );
                         Some((p, levels.voxel))
                     })

@@ -21,7 +21,7 @@ use bevy::{
 };
 use bevy_panorbit_camera::{PanOrbitCamera, PanOrbitCameraPlugin};
 use bevy_voxel_world::{
-    custom_meshing::{PaddedChunkShape, VoxelArray, CHUNK_SIZE_F, CHUNK_SIZE_U},
+    custom_meshing::{PaddedChunkShape, CHUNK_SIZE_F, CHUNK_SIZE_U},
     prelude::*,
 };
 use ndshape::ConstShape;
@@ -80,14 +80,9 @@ impl VoxelWorldConfig for MainWorld {
     ) -> ChunkMeshingDelegate<Self::MaterialIndex, Self::ChunkUserBundle> {
         Some(Box::new(
             |_pos, _lod, _data_shape, _mesh_shape, _previous| {
-                Box::new(
-                    |voxels: VoxelArray<u8>,
-                     _data_shape,
-                     _mesh_shape,
-                     _texture_index_mapper| {
-                        (marching_cubes_mesh(&voxels), None)
-                    },
-                )
+                Box::new(|input: MeshingInput<u8>| {
+                    (marching_cubes_mesh(&input.voxels).into(), None)
+                })
             },
         ))
     }

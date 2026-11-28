@@ -5,6 +5,7 @@
 // item with the cargo features it needs.
 #![cfg_attr(docsrs, feature(doc_cfg))]
 
+mod blended_order;
 mod chunk;
 mod chunk_lifecycle;
 mod chunk_map;
@@ -24,6 +25,7 @@ mod level_0_reader;
 mod light;
 #[cfg(not(feature = "light_propagation"))]
 mod light_off;
+mod material_table;
 mod mesh_cache;
 mod meshing;
 mod plugin;
@@ -31,6 +33,8 @@ mod pool_budget;
 mod streaming_policy;
 #[cfg(feature = "sub_grids")]
 mod sub_grid;
+mod texture_mips;
+mod translucency;
 mod voxel;
 mod voxel_edits;
 mod voxel_material;
@@ -60,6 +64,7 @@ pub mod prelude {
     pub use crate::light::LightLevels;
     #[cfg(not(feature = "light_propagation"))]
     pub use crate::light_off::*;
+    pub use crate::meshing::{ChunkMeshes, FaceGroup, MeshingInput, MeshingMaterials};
     pub use crate::plugin::VoxelWorldPlugin;
     #[cfg(feature = "sub_grids")]
     pub use crate::sub_grid::snap::GridRotation;
@@ -67,6 +72,10 @@ pub mod prelude {
     pub use crate::sub_grid::{
         incoming_replaces, Grid, GridVoxels, GridVoxelsMut, LiftError, Lifted,
         StampError, StampPreview, StampVoxel, Stamped, SubGrid,
+    };
+    pub use crate::translucency::{
+        BackFaces, BlendedOrder, InnerFaces, LightFilter, Mips, Translucency,
+        TranslucentLook,
     };
     pub use crate::voxel::{VoxelFace, WorldVoxel, VOXEL_SIZE};
     pub use crate::voxel_world::{
@@ -88,8 +97,6 @@ pub mod custom_meshing {
     pub use crate::chunk::CHUNK_SIZE_I;
     pub use crate::chunk::CHUNK_SIZE_U;
     pub use crate::meshing::generate_chunk_mesh;
-    pub use crate::meshing::generate_chunk_mesh_for_shape;
-    pub use crate::meshing::mesh_from_quads;
     pub use crate::meshing::scale_texture_coordinates;
 }
 
@@ -115,7 +122,7 @@ pub mod rendering {
     //! | 2 | `uv` | The mesher's texture coordinates. |
     //! | 5 | `color` | The mesher's vertex colour. The crate's mesher puts ambient occlusion in it. |
     //! | 6 | `instance_index` | Flat. Present under Bevy's `VERTEX_OUTPUT_INSTANCE_INDEX` shader def. |
-    //! | 8 | `tex_idx` | Flat. The voxel's top, side and bottom texture indices from [`texture_index_mapper`](crate::prelude::VoxelWorldConfig::texture_index_mapper). |
+    //! | 8 | `tex_idx` | Flat. The top, side and bottom texture indices of the voxel, from [`texture_index_mapper`](crate::prelude::VoxelWorldConfig::texture_index_mapper). A back face holds them with the top and bottom swapped, so a shader that picks the face from `local_normal` shows the top texture on the inside of the top. |
     //! | 9 | `local_position` | The position in the chunk's padded local coordinates, centroid-sampled. |
     //! | 10 | `local_normal` | The normal in the chunk's padded local coordinates, as the mesh holds it. |
     //! | 11 | `light_tag` | Flat. The chunk's `MeshTag`, present only under the `VOXEL_LIGHT` shader def of a lit world. |
@@ -161,6 +168,76 @@ pub mod rendering {
     //! face. Neighbouring pixels can then be sampled at points that aren't
     //! evenly spaced, so a texture whose mip level is chosen from
     //! `local_position` can flicker along triangle edges under MSAA.
+    //!
+    //! # Translucent faces
+    //!
+    //! The faces of cutout, blended and multiplied materials draw from child
+    //! entities of the chunk, each with a copy of the material of the world
+    //! in its own alpha mode. A custom material gets those copies from the
+    //! closure of
+    //! [`with_translucent_variants`](crate::prelude::VoxelWorldPlugin::with_translucent_variants),
+    //! which gets one of these alpha modes:
+    //!
+    //! - `AlphaMode::Mask(0.5)` for cutout faces, or
+    //!   `AlphaMode::AlphaToCoverage` when the
+    //!   [`TranslucentLook`](crate::prelude::TranslucentLook) of the world
+    //!   turns on `alpha_to_coverage`;
+    //! - `AlphaMode::Blend` for blended faces;
+    //! - `AlphaMode::Multiply` for multiplied faces.
+    //!
+    //! The fragment shaders of the crate handle each mode as follows, and a
+    //! shader of your own can do the same:
+    //!
+    //! - Cutout faces call `alpha_discard` of Bevy, which drops the pixels
+    //!   with alpha under the cutoff. Bevy compiles the discard only into
+    //!   pipelines of the `Mask` mode, so opaque faces don't pay for it.
+    //! - Under `AlphaToCoverage`, the alpha of a pixel decides how many MSAA
+    //!   samples it covers, so the edges of the holes in a cutout texture
+    //!   smooth. On a camera with `Msaa::Off`, Bevy compiles the discard into
+    //!   the pipeline instead, and cutout faces draw as under `Mask(0.5)`.
+    //! - Under the `BLEND_MULTIPLY` shader def, the shaders return the base
+    //!   colour times alpha, `vec4(base.rgb * base.a, base.a)`, unlit and not
+    //!   tonemapped. The blend state of Multiply then multiplies what is
+    //!   behind the face by `1 - alpha + alpha * base`. For example, a red
+    //!   pane `(1.0, 0.2, 0.2)` at alpha 1 keeps the red of a white wall
+    //!   behind it, and leaves a fifth of its green and blue. The ambient
+    //!   occlusion of the crate mesher stays in the base colour, so a
+    //!   multiplied material that takes ambient occlusion darkens at its
+    //!   rims. The Multiply mode of Bevy multiplies by the lit colour, which
+    //!   darkens panes in shade nearly to black. A custom material with a
+    //!   fragment shader of its own handles Multiply in that shader.
+    //! - Under the `MATERIAL_OIT_ENABLED` shader def, which Bevy sets for a
+    //!   blended face seen by a camera with
+    //!   `OrderIndependentTransparencySettings`, the shaders pass the final
+    //!   colour times alpha, `vec4(color.rgb * color.a, color.a)`, to
+    //!   `oit_draw` of Bevy, and discard the pixel. Bevy then sorts and blends
+    //!   the colours of each pixel after the transparent pass. A colour in the
+    //!   `Premultiplied` or `Add` mode goes to `oit_draw` as it is, since it is
+    //!   premultiplied already. A custom material in a world set to
+    //!   [`BlendedOrder::OrderIndependent`](crate::prelude::BlendedOrder::OrderIndependent)
+    //!   calls `oit_draw` in its own fragment shader, and returns `true` from
+    //!   `Material::enable_oit`, as it does by default. The light wrap passes
+    //!   that answer on from the wrapped material.
+    //!
+    //! Cutout faces cast shadows with the holes of their texture. A shadow
+    //! map holds only depth, so the shader that draws a shadow has holes only
+    //! where it discards. The prepass shader of `StandardMaterial` discards
+    //! by its `base_color_texture` alone, which the default material leaves
+    //! empty. So the crate gives the cutout faces of the default material a
+    //! prepass shader of its own. That shader reads alpha from the texture
+    //! array of the world, and discards below 0.5, as the main pass does. It
+    //! draws the shadows and the depth, normal and motion vector prepasses of
+    //! a camera. A custom material brings its own prepass shader, through
+    //! `prepass_fragment_shader` of `Material` or `MaterialExtension`, and
+    //! masks there.
+    //!
+    //! Blended and multiplied faces cast no shadow by default. The child
+    //! entities that draw them carry `NotShadowCaster`, with
+    //! `PropagateOver<NotShadowCaster>`. So removing a
+    //! `Propagate<NotShadowCaster>` from an ancestor, such as a sub-grid,
+    //! leaves glass without a shadow. Under
+    //! [`blended_shadows`](crate::prelude::TranslucentLook::blended_shadows),
+    //! they cast a full shadow, as opaque faces do.
     //!
     //! # Custom vertex shaders
     //!
