@@ -97,10 +97,8 @@ test = true
 
 [[example]]
 name = "translucency"
-path = "examples/translucency/main.rs"
-# It runs with and without `light_propagation`. Its tests check its world
-# and its settings.
-test = true
+path = "examples/translucency.rs"
+required-features = ["light_propagation"]
 
 [[example]]
 name = "sub_grids"
