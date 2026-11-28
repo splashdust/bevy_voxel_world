@@ -109,8 +109,6 @@ If you need to customize materials futher, you can use `.with_material(MyCustomV
 
 ## Translucency
 
-<img width="800" alt="" src="https://raw.githubusercontent.com/splashdust/bevy_voxel_world/main/examples/translucency.png" />
-
 A world can declare some of its materials translucent, so the faces behind them show: leaves, grates, glass and water. Every other material stays opaque, and a world that declares none draws as before.
 
 ```rust
@@ -148,6 +146,8 @@ Translucency::multiplied().with_light_filter(
 `VoxelWorldConfig::translucent_look` configures global settings: mips, alpha to coverage, blended order and shadows.
 
 Check out the [`translucency` example](https://github.com/splashdust/bevy_voxel_world/blob/main/examples/translucency.rs) to see how it is set up.
+
+<img alt src="https://raw.githubusercontent.com/splashdust/bevy_voxel_world/main/examples/translucency.png" />
 
 ```bash
 $ cargo run -r --example translucency --features light_propagation
