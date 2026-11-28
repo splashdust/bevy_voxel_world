@@ -31,15 +31,11 @@ The computational cost of coloured light grows mainly with these factors:
 
 A world can now declare some of its materials translucent, so the faces behind them show. It lists them from the new `VoxelWorldConfig::translucent_materials` hook, each with a `Translucency`:
 
-- `Translucency::cutout()` for leaves and grates, whose faces are fully opaque or fully clear at each point of the texture;
-- `Translucency::blended()` for glass and water, whose faces let part of what's behind them show through;
-- `Translucency::multiplied()` for stained glass, a blended material whose faces tint what's behind them and add no light of their own.
+- `Translucency::cutout()` for materials whose faces are fully opaque or fully clear at each point of the texture, like leaves and grates.
+- `Translucency::blended()` for materials whose faces let part of what's behind them show through, like glass.
+- `Translucency::multiplied()` for blended materials whose faces tint what's behind, for example stained glass.
 
-`InnerFaces` says whether the faces between two voxels of one material show. `BackFaces` says whether each face beside air also shows from inside the voxel, so that a lone block of glass shows its far sides through its near ones. `Translucency` also sets how a material casts and takes ambient occlusion. The new `VoxelWorldConfig::translucent_look` hook returns a `TranslucentLook` for every translucent face of a world: `Mips` for the texture, alpha to coverage, the `BlendedOrder` blended faces draw in, and shadows from blended faces. Faces work in every world, lit or not, and a world that declares no translucent material meshes and draws as before. Translucent faces draw from child entities of each chunk, which don't carry the `ChunkUserBundle` of the chunk. A component such as `RenderLayers` reaches them when the bundle holds it in a `Propagate` and the app adds `HierarchyPropagatePlugin` for it. The declaration can change while the world runs: a change of how a material draws remeshes the loaded chunks, a change of a light filter relights them, and a change of which materials are translucent regenerates them.
-
-In a lit world, each translucent material has a `LightFilter`, which dims the light passing through it, and can give that light a colour. Sky light now takes a colour too, from the coloured filters it passes, and `LightLevels::sky_color` reports it. Faces show the sky light colour under the new `SKY_COLOR` shader def, and `LightLook::tinted_reflections` gives environment-map reflections that colour as well. A world whose filters all lack a colour computes no sky light colour.
-
-A custom material gives its cutout, blended and multiplied variants through `VoxelWorldPlugin::with_translucent_variants`. A custom PBR shader should call the new `finish_voxel_light` after the lighting of Bevy, in place of `remove_unshadowed_sun`, which stays and leaves reflections untinted.
+In a world with `light_propagation`, a translucent material has a `LightFilter`, which dims the light passing through it, and can give that light a colour.
 
 The cost of translucency grows with these factors:
 
@@ -47,8 +43,6 @@ The cost of translucency grows with these factors:
 - The number of chunks around the camera that hold blended faces, under `BlendedOrder::Sorted` (sorting as the camera moves)
 - The number of light filters within light reach of each chunk, and whether they have a colour (solving)
 - The number of loaded chunks, when the declaration changes (remeshing or relighting)
-
-The `translucency` example shows every setting in a cathedral by a river, among hills, which the camera walks, swims or flies through. In `light_mountain_house`, the house gains windows of glass, and its leaves and glowing crystals become translucent.
 
 ### One built-in mesher
 

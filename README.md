@@ -131,18 +131,25 @@ There are two kinds of translucent material:
 - A **cutout** material, such as leaves, is fully opaque or fully clear at each point of its faces, by the alpha of its texture.
 - A **blended** material, such as glass or water, lets part of what's behind it show through. A blended material can also be drawn **multiplied**, as stained glass is: its faces darken and tint what's behind them, and add no light of their own.
 
-Each `Translucency` also says whether the faces between two voxels of the same material show, whether each face beside air also shows from inside the voxel, and how the material takes part in ambient occlusion. A wall of glass hides those inner faces, so it reads as one pane, while a canopy of leaves shows them. A lone block of glass shows its back faces, so its far sides show through its near ones. `VoxelWorldConfig::translucent_look` holds the settings for every translucent face of a world: mips for the texture, alpha to coverage, the order blended faces draw in, and shadows from blended faces.
+Each `Translucency` can also say whether the faces between two voxels of the same material show, whether inner faces show, and how the material takes part in ambient occlusion.
 
-In a lit world, each translucent material also has a `LightFilter`, which dims light passing through it and can give the light a colour. Leaves at `LightFilter::dim(1.0)` shade the ground under a canopy, and red glass lays red light on the floor behind it. A filter never adds light. A filter with a colour makes the world compute light colours, as an emissive material with a colour does.
+```rust
+Translucency::blended().with_inner_faces(InnerFaces::Shown),
+```
 
-A world built with its own Bevy material gives that material its translucent variants through `VoxelWorldPlugin::with_translucent_variants`. A world that draws with the built-in material, or with `StandardMaterial`, needs nothing more.
+In a world using `light_propagation`, translucent materials can also have a `LightFilter`, which dims light passing through it and can give the light a colour.
 
-The cost of translucency grows with the number of chunks that hold translucent voxels, and in a lit world with the number of light filters within light reach of each chunk. Light passing a coloured filter costs more than light passing a colourless one. Blended faces are sorted again as the camera moves, so they also cost time with each move, growing with the number of chunks around the camera that hold them. Every setting is documented on `Translucency`, `LightFilter` and `TranslucentLook`.
+```rust
+Translucency::multiplied().with_light_filter(
+    LightFilter::dim(0.0).with_color(Color::srgb(1.0, 0.4, 0.4)),
+),
+```
 
-The [`translucency` example](https://github.com/splashdust/bevy_voxel_world/blob/main/examples/translucency/main.rs) shows a Gothic cathedral by a river, with stained glass, clear glass, water and leaves. Its panel puts every setting beside the place in the world where it shows best. Built with `light_propagation`, light also passes through each material by its light filter.
+`VoxelWorldConfig::translucent_look` configures global settings: mips, alpha to coverage, blended order and shadows.
+
+Check out the [`translucency` example](https://github.com/splashdust/bevy_voxel_world/blob/main/examples/translucency.rs) to see how it is set up.
 
 ```bash
-$ cargo run -r --example translucency
 $ cargo run -r --example translucency --features light_propagation
 ```
 
