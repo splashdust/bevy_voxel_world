@@ -22,9 +22,12 @@ const WATER: u8 = 3;
 #[derive(Resource, Clone)]
 struct BlockWorld {
     material: u8,
-    /// The voxel one voxel in each chunk of the block holds instead of
-    /// `material`, if any.
+    /// The voxel the pocket in each chunk of the block holds instead of
+    /// `material`, if there is a pocket.
     pocket: Option<WorldVoxel>,
+    /// Whether the pocket is a tunnel along the view of the camera through
+    /// each chunk of the block, and not one voxel.
+    tunnel: bool,
     /// Whether the block lies below the camera, as a lake does, and not ahead
     /// of it, as a wall does.
     below: bool,
@@ -38,6 +41,7 @@ impl Default for BlockWorld {
         Self {
             material: GLASS,
             pocket: None,
+            tunnel: false,
             below: false,
             hinted: false,
             translucent: Vec::new(),
@@ -65,14 +69,18 @@ impl BlockWorld {
         }
     }
 
+    /// Whether `position` lies in the pocket of its chunk, at 5 along each
+    /// axis in the chunk, or anywhere along the view for a tunnel.
+    fn in_pocket(&self, position: IVec3) -> bool {
+        let local = position.rem_euclid(IVec3::splat(32));
+        let across = if self.below { local.xz() } else { local.xy() };
+        across == IVec2::splat(5) && (self.tunnel || self.along_view(local) == 5)
+    }
+
     fn voxel(&self, position: IVec3) -> WorldVoxel {
         match self.along_view(position).div_euclid(32) {
             -3..=-2 => match self.pocket {
-                Some(pocket)
-                    if position.rem_euclid(IVec3::splat(32)) == IVec3::splat(5) =>
-                {
-                    pocket
-                }
+                Some(pocket) if self.in_pocket(position) => pocket,
                 _ => WorldVoxel::Solid(self.material),
             },
             -4 => WorldVoxel::Solid(STONE),
@@ -220,10 +228,35 @@ fn chunks_behind_a_black_light_filter_spawn() {
 }
 
 #[test]
-fn a_stone_chunk_with_one_glass_voxel_lets_rays_through_as_one_air_pocket_does() {
+fn a_tunnel_of_glass_through_stone_lets_rays_through_as_a_tunnel_of_air_does() {
     for pocket in [WorldVoxel::Solid(GLASS), WorldVoxel::Air] {
         assert!(
             stone_past_the_block_spawns(BlockWorld {
+                material: STONE,
+                pocket: Some(pocket),
+                tunnel: true,
+                translucent: declaring(GLASS, Translucency::blended()),
+                ..default()
+            }),
+            "behind stone with a tunnel of {pocket:?}"
+        );
+    }
+    // In a world that doesn't declare glass translucent, its tunnel is opaque.
+    assert!(!stone_past_the_block_spawns(BlockWorld {
+        material: STONE,
+        pocket: Some(WorldVoxel::Solid(GLASS)),
+        tunnel: true,
+        ..default()
+    }));
+}
+
+#[test]
+fn a_stone_chunk_with_one_pocket_of_glass_or_air_hides_what_lies_past_it() {
+    // The pocket touches no face of its chunk, so a ray sees nothing through
+    // the chunk.
+    for pocket in [WorldVoxel::Solid(GLASS), WorldVoxel::Air] {
+        assert!(
+            !stone_past_the_block_spawns(BlockWorld {
                 material: STONE,
                 pocket: Some(pocket),
                 translucent: declaring(GLASS, Translucency::blended()),

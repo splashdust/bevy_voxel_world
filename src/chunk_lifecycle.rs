@@ -25,7 +25,7 @@ use crate::{
         LevelCounts,
     },
     chunk_map::{ChunkMap, ChunkMapData, ChunkMapRemoveBuffer, ChunkMapUpdateBuffer},
-    configuration::{FillHint, LodLevel, VoxelLookupFn, VoxelWorldConfig},
+    configuration::{FillHint, LodLevel, RayPassage, VoxelLookupFn, VoxelWorldConfig},
     grid::{GridId, GridKey, GridTable, PerGrid},
     material_table::{MaterialTable, WorldMaterials},
     mesh_cache::{GroupMeshes, MeshCache, MeshCacheInsertBuffer, MeshRef},
@@ -1808,6 +1808,13 @@ impl<C: VoxelWorldConfig> TaskStarter<'_, C> {
             edits,
             hint,
         );
+        // Spawning rays cross only the chunks of the world, so a chunk of a
+        // sub-grid skips working out its passages.
+        chunk_task.ray_passage = if in_world {
+            self.configuration.spawning_ray_passage()
+        } else {
+            RayPassage::AnyAir
+        };
         if let Some(published) = published {
             chunk_task.remesh(published, self.materials);
         }
@@ -1846,7 +1853,7 @@ impl<C: VoxelWorldConfig> TaskStarter<'_, C> {
                 chunk_task.generate(voxel_data_fn, previous_chunk_data, &materials);
                 #[cfg(debug_assertions)]
                 chunk_task.check_hint();
-                chunk_task.post_voxel();
+                chunk_task.post_voxel(&materials);
             }
 
             if chunk_task.skips_mesh() {

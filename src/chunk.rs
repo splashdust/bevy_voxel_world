@@ -18,8 +18,10 @@ use crate::{
     mesh_cache::WeakMeshMap,
     meshing::{FaceGroup, MeshingInput, MeshingMaterials},
     prelude::{
-        ChunkMeshingFn, FillHint, LodLevel, TextureIndexMapperFn, VoxelWorldConfig,
+        ChunkMeshingFn, FillHint, LodLevel, RayPassage, TextureIndexMapperFn,
+        VoxelWorldConfig,
     },
+    streaming_policy::{passages::passages_of, Passages},
     voxel::WorldVoxel,
     voxel_edits::ChunkEdits,
 };
@@ -272,6 +274,10 @@ pub struct ChunkData<I> {
     pub(crate) has_generated: bool,
     pub(crate) data_shape: UVec3,
     pub(crate) mesh_shape: UVec3,
+    /// Which pairs of faces of the chunk its air and translucent voxels join,
+    /// for spawning rays. The chunk task works them out in
+    /// `ChunkTask::post_voxel`.
+    pub(crate) passages: Passages,
 }
 
 impl<I: Hash + Copy + PartialEq> ChunkData<I> {
@@ -289,6 +295,7 @@ impl<I: Hash + Copy + PartialEq> ChunkData<I> {
             has_generated: false,
             data_shape: UVec3::splat(PADDED_CHUNK_SIZE),
             mesh_shape: UVec3::splat(PADDED_CHUNK_SIZE),
+            passages: Passages::ALL,
         }
     }
 
@@ -689,8 +696,10 @@ struct Sampled<I> {
     opaque_count: usize,
 }
 
-/// Tells the sampling loop which materials are opaque.
-trait Opacity<I> {
+/// Tells a loop over the voxels of a chunk which materials are opaque. The
+/// sampling loop reads it, and so does the loop that works out the passages
+/// of a chunk.
+pub(crate) trait Opacity<I> {
     /// Whether every material is opaque. The loop then counts no opaque
     /// voxels of its own, and takes the count of solid voxels instead.
     const EVERY_MATERIAL: bool;
@@ -699,7 +708,7 @@ trait Opacity<I> {
 }
 
 /// The opacity of a world that declares no translucent material.
-struct EveryMaterialOpaque;
+pub(crate) struct EveryMaterialOpaque;
 
 impl<I> Opacity<I> for EveryMaterialOpaque {
     const EVERY_MATERIAL: bool = true;
@@ -814,6 +823,9 @@ where
     /// checked against in debug builds.
     pub hint: FillHint<I>,
     pub disagrees_with_hint: bool,
+    /// How spawning rays pass through the chunk, which decides the passages
+    /// `post_voxel` works out.
+    pub ray_passage: RayPassage,
     /// The meshes of the face groups that have faces, once the chunk is
     /// meshed. An empty list means the chunk meshed to no faces.
     pub meshes: Option<Vec<(FaceGroup, Mesh)>>,
@@ -870,6 +882,7 @@ impl<C: VoxelWorldConfig + Send + Sync + 'static, I: Hash + Copy + Eq> ChunkTask
             edits,
             hint,
             disagrees_with_hint: false,
+            ray_passage: RayPassage::default(),
             meshes: None,
             meshes_uniform: false,
             remeshes: false,
@@ -1027,11 +1040,18 @@ impl<C: VoxelWorldConfig + Send + Sync + 'static, I: Hash + Copy + Eq> ChunkTask
     /// for chunks that generated empty or full.
     ///
     /// It is the place for work that depends on the voxels and must be done
-    /// before the chunk is published, whether or not it gets a mesh: in a world
-    /// with light propagation, solving the chunk's light.
-    pub fn post_voxel(&mut self) {
+    /// before the chunk is published, whether or not it gets a mesh. That work
+    /// is:
+    ///
+    /// - working out which pairs of faces the air and translucent voxels of
+    ///   the chunk join, for spawning rays, with `materials` telling which
+    ///   voxels are opaque;
+    /// - in a world with light propagation, solving the light of the chunk.
+    pub fn post_voxel(&mut self, materials: &MaterialTable<I>) {
         #[cfg(feature = "trace")]
         let _span = bevy::log::info_span!("post_voxel").entered();
+        self.chunk_data.passages =
+            passages_of(&self.chunk_data, self.ray_passage, materials);
         #[cfg(feature = "light_propagation")]
         if let Some(light) = self.light.take() {
             self.solved_light = Some(light.solve(&self.chunk_data));

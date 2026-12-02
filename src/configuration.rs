@@ -119,6 +119,43 @@ pub enum ChunkSpawnStrategy {
     Close,
 }
 
+/// How a spawning ray passes through a chunk that is opaque in places.
+///
+/// A ray sees through air, and through the voxels of the materials that
+/// [`VoxelWorldConfig::translucent_materials`] declares. See
+/// [`VoxelWorldConfig::spawning_ray_passage`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RayPassage {
+    /// The ray leaves the chunk only by a face that the air and translucent
+    /// voxels of the chunk join to the face the ray came in by. They join
+    /// through voxels that share a face.
+    ///
+    /// This suits a mesh that draws each voxel as a block. A camera then sees
+    /// through a chunk only along air and translucent voxels that share
+    /// faces, so the rule never stops a ray before a chunk the camera could
+    /// see.
+    #[default]
+    FaceJoined,
+    /// As `FaceJoined`, but air and translucent voxels also join through
+    /// voxels that share only an edge or a corner, and through the voxels
+    /// just past the faces of the chunk.
+    ///
+    /// This suits a mesh that draws its surface between voxel samples, where
+    /// air can show between voxels that share only an edge or a corner. It
+    /// spawns more chunks hidden behind opaque voxels than `FaceJoined`, and
+    /// costs each chunk task more.
+    CornerJoined,
+    /// The ray passes through every chunk that isn't opaque throughout, by any
+    /// face.
+    ///
+    /// This suits a mesh that shows what lies past voxels of a material the
+    /// world doesn't declare translucent, such as a mesh that draws some
+    /// voxels smaller than a block. The other rules stop a ray at each such
+    /// voxel. This rule spawns the most chunks hidden behind opaque voxels,
+    /// and costs the chunk tasks nothing.
+    AnyAir,
+}
+
 /// `bevy_voxel_world` configuation structs need to implement this trait
 pub trait VoxelWorldConfig: Resource + Default + Clone {
     /// The type used to index materials. A value of this type will be stored in each voxel,
@@ -171,10 +208,11 @@ pub trait VoxelWorldConfig: Resource + Default + Clone {
 
     /// Number of rays to cast when spawning chunks.
     ///
-    /// A ray passes through generated chunks that are not completely opaque, and
-    /// through missing chunks whose [fill hint](Self::chunk_fill_hint) says they
-    /// are air. It spawns the first chunks past them. So chunks spawn from the
-    /// camera outwards as the chunks in front of them are generated.
+    /// A ray passes through generated chunks it can see through, as
+    /// [`spawning_ray_passage`](Self::spawning_ray_passage) decides, and
+    /// through missing chunks whose [fill hint](Self::chunk_fill_hint) says
+    /// they are air. It spawns the first chunks past them. So chunks spawn
+    /// from the camera outwards as the chunks in front of them are generated.
     ///
     /// Voxels of a material that
     /// [`translucent_materials`](Self::translucent_materials) declares don't
@@ -185,6 +223,30 @@ pub trait VoxelWorldConfig: Resource + Default + Clone {
     /// will also increase cpu load.
     fn spawning_rays(&self) -> usize {
         100
+    }
+
+    /// How a spawning ray passes through a chunk that is opaque in places.
+    ///
+    /// A ray passes through chunks of air and translucent voxels, and stops at
+    /// chunks that are opaque throughout (see
+    /// [`spawning_rays`](Self::spawning_rays)). In a chunk that is opaque in
+    /// places, the ray sees out only by the faces that the air and translucent
+    /// voxels inside the chunk join to the face the ray came in by. A ray that
+    /// passed through every such chunk would spawn every chunk behind the
+    /// walls of a cave, though no camera sees them.
+    ///
+    /// The default, [`RayPassage::FaceJoined`], suits a mesh that draws voxels
+    /// as blocks. Pick [`RayPassage::CornerJoined`] for a mesh that draws its
+    /// surface between voxel samples, and [`RayPassage::AnyAir`] for a mesh
+    /// that shows what lies past voxels the world doesn't declare translucent.
+    ///
+    /// Each chunk task works out which faces the air and translucent voxels of
+    /// its chunk join, once its voxels are generated. The cost grows with the voxels of the chunk,
+    /// and `CornerJoined` costs more than `FaceJoined`. A chunk keeps what its
+    /// task worked out until the chunk generates again, so a change of rule
+    /// reaches the chunks that exist as they regenerate.
+    fn spawning_ray_passage(&self) -> RayPassage {
+        RayPassage::default()
     }
 
     /// What the world knows about the voxels of the chunk at `key` before it is

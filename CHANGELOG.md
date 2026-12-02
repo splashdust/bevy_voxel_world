@@ -55,10 +55,12 @@ A custom mesher now gets one `MeshingInput` and returns `ChunkMeshes`: see "Migr
 - A chunk meshing shape over a padded 64 voxels along an axis is resampled down to 64 by the built-in mesher, and the world warns once, naming the LOD level. A larger shape needs a custom mesher. Before, such shapes were meshed with block-mesh.
 - `ChunkPublished` no longer fires for a remesh, which meshes the published voxels of a chunk again after a change of how a material draws, and publishes no voxel data. It still fires after every chunk task that publishes voxel data. `ChunkWillRemesh` fires before every chunk task, a remesh included.
 - Streaming stops only at opaque voxels. The occupancy that spawning rays and fill hints read now tells open, mixed and opaque chunks apart, so rays pass through translucent voxels, and a chunk hinted as one translucent material spawns.
+- Spawning rays see out of a chunk that is opaque in places only by the faces that its air and translucent voxels join to the face they came in by. A world of caves no longer spawns every chunk behind the walls of the cave the camera is in, and a coarse chunk no longer waits for finer chunks behind such walls before it retires. `VoxelWorldConfig::spawning_ray_passage` picks the rule: `RayPassage::FaceJoined`, the default, suits meshes of blocks, `CornerJoined` suits meshes drawn between voxel samples, and `AnyAir` lets rays through any chunk that isn't opaque throughout, as before.
 - Voxel gizmos now draw in `PostUpdate`, after transform propagation, so a gizmo on a sub-grid stays on its voxel as the sub-grid moves.
 
 ### Bug fixes
 
+- Fix: spawning rays visit every chunk they cross. They stepped a chunk length at a time and skipped the chunks whose corners they clipped, so a chunk seen through a gap could stay missing.
 - Fix: a voxel's top texture stays on its own top under a rotated `WorldRoot`. The default fragment shader now picks each face's top, side or bottom texture from `local_normal` instead of `world_normal`.
 - Fix: all six circles of a voxel gizmo sit on the faces of the voxel it marks. Before, three sat at the centre of the diagonal neighbour and three at the voxel's centre.
 - Fix: `debug_draw_chunks` puts each chunk's box through the chunk's whole transform, so the box stays on the chunk under a rotated or scaled `WorldRoot`.
@@ -156,6 +158,19 @@ LightLevels(sky, voxel, own_voxel, voxel_color, own_voxel_color)
 
 // now
 LightLevels(sky, voxel, own_voxel, voxel_color, own_voxel_color, vec3<f32>(1.0))
+```
+
+#### 9. A mesh drawn between voxel samples, or smaller than its voxels, may need `spawning_ray_passage`
+
+Spawning rays now stop in a chunk whose air and translucent voxels don't join the face they leave by to the face they came in by, counting voxels that share a face. A mesh that draws its surface between voxel samples can show air between voxels that share only an edge or a corner. A mesh that draws some voxels smaller than a block shows what lies past voxels the world counts as opaque. Such a world can leave chunks missing that the camera sees, and picks a rule that lets more rays through:
+
+```rust
+fn spawning_ray_passage(&self) -> RayPassage {
+    // A surface drawn between voxel samples.
+    RayPassage::CornerJoined
+    // Or, to let rays through any chunk that isn't opaque throughout, as before:
+    // RayPassage::AnyAir
+}
 ```
 
 ## 0.19.3
