@@ -28,6 +28,16 @@
 //! looks its material up in the material table. Joining across edges and
 //! corners visits eight neighbouring rows from each run in place of four, and
 //! fills the padding too.
+//!
+//! Two cases cost less:
+//!
+//! - Sampling counts the opaque voxels inside the padding, a row at a time.
+//!   When the voxels there are all open, or all opaque under
+//!   `RayPassage::FaceJoined`, the count settles the passages, and nothing is
+//!   read or filled. A chunk of flat ground, opaque only in its padding, is
+//!   such a case.
+//! - The fill stops once one body of open voxels touches all six faces, since
+//!   every pair of faces is then joined.
 
 use bevy::math::UVec3;
 
@@ -98,9 +108,20 @@ fn pair_bit(a: Face, b: Face) -> u16 {
 /// A chunk opaque throughout has no passages, and a chunk with no opaque
 /// voxel joins every pair of faces. So does any chunk under
 /// [`RayPassage::AnyAir`].
+///
+/// `interior_opaque` is how many voxels inside the padding are opaque, where
+/// sampling counted them. Two counts settle the passages without reading the
+/// voxels:
+///
+/// - With no opaque voxel there, the open voxels inside the padding are one
+///   body that touches every face, so every pair of faces is joined.
+/// - With every voxel there opaque, no pair is joined across voxel faces.
+///   Under [`RayPassage::CornerJoined`] the open voxels of the padding still
+///   count, so that rule reads the voxels.
 pub(crate) fn passages_of<I: Copy + Eq + Hash>(
     data: &ChunkData<I>,
     rule: RayPassage,
+    interior_opaque: Option<usize>,
     materials: &MaterialTable<I>,
 ) -> Passages {
     if data.all_opaque {
@@ -113,6 +134,14 @@ pub(crate) fn passages_of<I: Copy + Eq + Hash>(
     if shape.cmplt(UVec3::splat(3)).any() {
         // No voxels inside the padding, so nothing to block a ray.
         return Passages::ALL;
+    }
+    let interior = (shape - 2).element_product() as usize;
+    match (rule, interior_opaque) {
+        (RayPassage::AnyAir, _) | (_, Some(0)) => return Passages::ALL,
+        (RayPassage::FaceJoined, Some(opaque)) if opaque == interior => {
+            return Passages::NONE
+        }
+        _ => {}
     }
     // A world with no translucent material reads only whether each voxel is
     // solid, as the sampling loop does.
@@ -218,6 +247,10 @@ impl OpenRows {
     }
 }
 
+/// A bit for each of the six faces, as `joined` marks the faces a body of
+/// open voxels touches.
+const ALL_FACES: u8 = (1 << 6) - 1;
+
 /// The rows a run of open voxels joins across voxel faces, as offsets in y
 /// and z.
 const FACE_NEIGHBOURS: &[(i32, i32)] = &[(-1, 0), (1, 0), (0, -1), (0, 1)];
@@ -281,6 +314,11 @@ fn joined(
                     | u8::from(y == high.y) << 3
                     | u8::from(z == low.z) << 4
                     | u8::from(z == high.z) << 5;
+                // One body that touches every face joins every pair, so the
+                // rest of the fill can't add a pair.
+                if touched == ALL_FACES {
+                    return Passages::ALL;
+                }
                 let reach = if corners {
                     (run | run << 1 | run >> 1) & in_row
                 } else {
@@ -397,7 +435,7 @@ mod tests {
     /// The passages of `data` under `rule`, in a world with no translucent
     /// material.
     fn passages(data: &ChunkData<u8>, rule: RayPassage) -> Passages {
-        passages_of(data, rule, &all_opaque())
+        passages_of(data, rule, None, &all_opaque())
     }
 
     /// The default padded shape.
@@ -534,7 +572,7 @@ mod tests {
 
         for rule in [RayPassage::FaceJoined, RayPassage::CornerJoined] {
             assert_eq!(
-                passages_of(&translucent, rule, &glass),
+                passages_of(&translucent, rule, None, &glass),
                 Passages::touching(&[LOW_X, HIGH_X]),
                 "the glass tunnel under {rule:?}"
             );
@@ -554,7 +592,7 @@ mod tests {
             }
         });
         assert_eq!(
-            passages_of(&open, RayPassage::FaceJoined, &glass),
+            passages_of(&open, RayPassage::FaceJoined, None, &glass),
             Passages::ALL
         );
     }
@@ -679,13 +717,80 @@ mod tests {
                         (RayPassage::CornerJoined, true),
                     ] {
                         assert_eq!(
-                            passages_of(data, rule, &materials),
+                            passages_of(data, rule, None, &materials),
                             reference(data, &materials, corners),
                             "chunk {i} of shape {shape} under {rule:?}, with glass \
                              translucent: {}",
                             !materials.all_opaque()
                         );
                     }
+                }
+            }
+        }
+    }
+
+    /// How many voxels of `data` inside the padding are opaque under
+    /// `materials`.
+    fn interior_opaque(data: &ChunkData<u8>, materials: &MaterialTable<u8>) -> usize {
+        let shape = data.data_shape;
+        let voxels = data.voxels.as_ref().unwrap();
+        let inside = |c: u32, axis: usize| c > 0 && c + 1 < shape[axis];
+        let mut opaque = 0;
+        for z in 0..shape.z {
+            for y in 0..shape.y {
+                for x in 0..shape.x {
+                    let index = (x + shape.x * (y + shape.y * z)) as usize;
+                    opaque += usize::from(
+                        !is_open(voxels[index], materials)
+                            && inside(x, 0)
+                            && inside(y, 1)
+                            && inside(z, 2),
+                    );
+                }
+            }
+        }
+        opaque
+    }
+
+    #[test]
+    fn the_count_of_opaque_voxels_inside_the_padding_gives_the_passages_the_voxels_give()
+    {
+        let inside = |p: UVec3| {
+            (1..33).contains(&p.x) && (1..33).contains(&p.y) && (1..33).contains(&p.z)
+        };
+        let stone_where = |stone: bool| match stone {
+            true => WorldVoxel::Solid(STONE),
+            false => WorldVoxel::Air,
+        };
+        // Glass is opaque in one world and translucent in the other.
+        for materials in [all_opaque(), with_glass()] {
+            let mut chunks = vec![
+                // Air inside, stone padding, as above the ground of flat
+                // terrain.
+                chunk_of(SHAPE, &materials, |p| stone_where(!inside(p))),
+                // Stone inside, air in the padding above it.
+                chunk_of(SHAPE, &materials, |p| stone_where(p.y < 33)),
+                // Stone inside, air all around in the padding.
+                chunk_of(SHAPE, &materials, |p| stone_where(inside(p))),
+                // Glass inside, stone padding.
+                chunk_of(SHAPE, &materials, |p| {
+                    WorldVoxel::Solid(if inside(p) { GLASS } else { STONE })
+                }),
+            ];
+            chunks.extend(random_chunks(SHAPE, 4, &materials));
+            for (i, data) in chunks.iter().enumerate() {
+                let opaque = interior_opaque(data, &materials);
+                for rule in [
+                    RayPassage::FaceJoined,
+                    RayPassage::CornerJoined,
+                    RayPassage::AnyAir,
+                ] {
+                    assert_eq!(
+                        passages_of(data, rule, Some(opaque), &materials),
+                        passages_of(data, rule, None, &materials),
+                        "chunk {i} under {rule:?}, with glass translucent: {}",
+                        !materials.all_opaque()
+                    );
                 }
             }
         }
@@ -704,7 +809,7 @@ mod tests {
                     (RayPassage::FaceJoined, false),
                     (RayPassage::CornerJoined, true),
                 ] {
-                    let passages = passages_of(data, rule, &materials);
+                    let passages = passages_of(data, rule, None, &materials);
                     let exact = reference(data, &materials, corners);
                     assert_eq!(
                         passages.0 & exact.0,

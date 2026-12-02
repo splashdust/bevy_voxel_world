@@ -241,10 +241,13 @@ pub trait VoxelWorldConfig: Resource + Default + Clone {
     /// that shows what lies past voxels the world doesn't declare translucent.
     ///
     /// Each chunk task works out which faces the air and translucent voxels of
-    /// its chunk join, once its voxels are generated. The cost grows with the voxels of the chunk,
-    /// and `CornerJoined` costs more than `FaceJoined`. A chunk keeps what its
-    /// task worked out until the chunk generates again, so a change of rule
-    /// reaches the chunks that exist as they regenerate.
+    /// its chunk join, once its voxels are generated. The cost grows with the
+    /// voxels of the chunk, and `CornerJoined` costs more than `FaceJoined`. A
+    /// chunk whose own voxels are all air or translucent costs next to
+    /// nothing, and so does one whose own voxels are all opaque under
+    /// `FaceJoined`. A chunk keeps what its task worked out until the chunk
+    /// generates again, so a change of rule reaches the chunks that exist as
+    /// they regenerate.
     fn spawning_ray_passage(&self) -> RayPassage {
         RayPassage::default()
     }
