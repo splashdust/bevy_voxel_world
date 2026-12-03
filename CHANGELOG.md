@@ -54,8 +54,8 @@ A custom mesher now gets one `MeshingInput` and returns `ChunkMeshes`: see "Migr
 
 - A chunk meshing shape over a padded 64 voxels along an axis is resampled down to 64 by the built-in mesher, and the world warns once, naming the LOD level. A larger shape needs a custom mesher. Before, such shapes were meshed with block-mesh.
 - `ChunkPublished` no longer fires for a remesh, which meshes the published voxels of a chunk again after a change of how a material draws, and publishes no voxel data. It still fires after every chunk task that publishes voxel data. `ChunkWillRemesh` fires before every chunk task, a remesh included.
-- Spawning rays no longer pass through walls. A ray now leaves a chunk only through open space (air or translucent voxels) that connects to where it came in. So a world of caves spawns only the chunks the camera can see. Coarse chunks also stop waiting on finer chunks hidden behind walls before they retire. VoxelWorldConfig::spawning_ray_passage sets the rule: `RayPassage::FaceJoined` (default): for block meshes. `CornerJoined`: for meshes drawn between voxel samples.
-AnyAir: rays pass any chunk that isn't fully opaque, as before.
+- Spawning rays no longer pass through walls. A ray now leaves a chunk only through open space (air or translucent voxels) that connects to where it came in. So a world of caves spawns only the chunks the camera can see. Coarse chunks also stop waiting on finer chunks hidden behind walls before they retire. `VoxelWorldConfig::spawning_ray_passage` sets the rule: `RayPassage::FaceJoined` (default) for block meshes, `RayPassage::CornerJoined` for meshes drawn between voxel samples, and `RayPassage::AnyAir`, which passes any chunk that isn't fully opaque, as before.
+- A chunk hinted as one translucent material spawns, and rays see through it.
 - Voxel gizmos now draw in `PostUpdate`, after transform propagation, so a gizmo on a sub-grid stays on its voxel as the sub-grid moves.
 - Spawning rays go through points spread evenly over each viewport rather than random ones.
 

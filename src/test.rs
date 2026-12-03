@@ -3559,9 +3559,11 @@ fn a_chunk_with_uneven_spacing_samples_and_answers_at_rounded_down_positions() {
 }
 
 /// A world solid everywhere but a tunnel along x through the chunk at the
-/// origin, at y and z from 10 to 12.
+/// origin, at y and z from 10 to 12. `passage` is its spawning ray rule.
 #[derive(Resource, Clone, Default)]
-struct TunnelWorld;
+struct TunnelWorld {
+    passage: RayPassage,
+}
 
 impl VoxelWorldConfig for TunnelWorld {
     type MaterialIndex = u8;
@@ -3569,6 +3571,10 @@ impl VoxelWorldConfig for TunnelWorld {
 
     fn spawning_distance(&self) -> u32 {
         1
+    }
+
+    fn spawning_ray_passage(&self) -> RayPassage {
+        self.passage
     }
 
     fn chunk_despawn_strategy(&self) -> ChunkDespawnStrategy {
@@ -3632,6 +3638,29 @@ fn a_chunk_task_works_out_which_faces_the_air_joins_again_after_an_edit() {
         !shaft.joins(low_y, high_y),
         "nothing reaches the low y face"
     );
+}
+
+#[test]
+fn a_chunk_task_works_out_the_passages_under_the_rule_of_the_world() {
+    use crate::streaming_policy::Passages;
+
+    let mut app = App::new();
+    app.add_plugins((
+        test_plugins(),
+        VoxelWorldPlugin::minimal_with_config(TunnelWorld {
+            passage: RayPassage::AnyAir,
+        }),
+    ))
+    .add_systems(Startup, spawn_camera::<TunnelWorld>);
+    update_until(&mut app, "the chunk at the origin to publish", |app| {
+        chunk_data::<TunnelWorld>(app, IVec3::ZERO).is_some()
+    });
+
+    // Under `FaceJoined` the tunnel joins only the x faces.
+    let passages = chunk_data::<TunnelWorld>(&mut app, IVec3::ZERO)
+        .unwrap()
+        .passages;
+    assert_eq!(passages, Passages::ALL);
 }
 
 mod blended_order;

@@ -891,9 +891,12 @@ impl<'a, C: VoxelWorldConfig, L: ChunkLookup> Planner<'a, C, L> {
     /// It queues only chunks the spawn stage takes, as
     /// [`unwanted`](Self::unwanted) decides:
     ///
-    /// - At a chunk beyond the spawning distance, the ray stops.
+    /// - At a chunk beyond the spawning distance, the ray stops when there is
+    ///   one camera. With more, a chunk further along can be in range of
+    ///   another camera, so the ray goes on as past a queued chunk, but queues
+    ///   and counts nothing.
     /// - At a chunk out of view, where only chunks in view spawn, the ray goes
-    ///   on as past a queued chunk, but queues and counts nothing.
+    ///   on in the same way.
     ///
     /// A chunk with a fill hint of air or of an opaque voxel is never queued.
     /// The ray passes through a chunk hinted air and stops at a chunk hinted
@@ -926,8 +929,15 @@ impl<'a, C: VoxelWorldConfig, L: ChunkLookup> Planner<'a, C, L> {
                     occupancy = hinted;
                 } else {
                     match self.unwanted(crossing.key) {
-                        // The chunks further along lie further out still.
-                        Some(Unwanted::OutOfRange) => return false,
+                        // The chunks further along lie further out still from
+                        // the camera of the ray. With one camera, none of them
+                        // is in range.
+                        Some(Unwanted::OutOfRange) if self.cameras.len() == 1 => {
+                            return false
+                        }
+                        // With more cameras, a chunk further along can be in
+                        // range of another one, so the ray goes on.
+                        Some(Unwanted::OutOfRange) => {}
                         // The view test looks at the centre and the corners of
                         // a chunk, so a ray in view can cross a chunk that
                         // counts as out of view. The chunks further along can

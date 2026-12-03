@@ -275,7 +275,8 @@ const CORNER_NEIGHBOURS: &[(i32, i32)] = &[
 /// to either side of it in those rows, which share an edge or a corner with
 /// it. A body of open voxels touches the low x face where it has an open voxel
 /// in bit `low.x`, the high x face where it has one in bit `high.x`, and
-/// likewise for y and z.
+/// likewise for y and z, counting only voxels inside the box from `low` to
+/// `high`.
 fn joined(
     open: &OpenRows,
     neighbours: &[(i32, i32)],
@@ -286,6 +287,8 @@ fn joined(
     let (size_y, size_z) = (open.size.y as i32, open.size.z as i32);
     let in_row = u64::MAX >> (64 - open.cells_x);
     let (low_x, high_x) = (1u64 << low.x, 1u64 << high.x);
+    // The bits from `low.x` to `high.x`.
+    let inside_x = (u64::MAX >> (63 - high.x)) & (u64::MAX << low.x);
     let mut visited = vec![0u64; open.rows.len()];
     // Rows to visit, each with the bits of open voxels to fill the runs from.
     let mut stack: Vec<(usize, u64)> = Vec::new();
@@ -308,12 +311,18 @@ fn joined(
                 let run = runs_through(left, seeds);
                 visited[row] |= run;
                 let (y, z) = (row as u32 % open.size.y, row as u32 / open.size.y);
-                touched |= u8::from(run & low_x != 0)
-                    | u8::from(run & high_x != 0) << 1
-                    | u8::from(y == low.y) << 2
-                    | u8::from(y == high.y) << 3
-                    | u8::from(z == low.z) << 4
-                    | u8::from(z == high.z) << 5;
+                // Only the voxels inside the faces touch them. A voxel of the
+                // padding lies past a face, in the next chunk, though the
+                // fill passes through it.
+                let (y_inside, z_inside) =
+                    ((low.y..=high.y).contains(&y), (low.z..=high.z).contains(&z));
+                let x_inside = run & inside_x != 0;
+                touched |= u8::from(run & low_x != 0 && y_inside && z_inside)
+                    | u8::from(run & high_x != 0 && y_inside && z_inside) << 1
+                    | u8::from(y == low.y && x_inside && z_inside) << 2
+                    | u8::from(y == high.y && x_inside && z_inside) << 3
+                    | u8::from(z == low.z && x_inside && y_inside) << 4
+                    | u8::from(z == high.z && x_inside && y_inside) << 5;
                 // One body that touches every face joins every pair, so the
                 // rest of the fill can't add a pair.
                 if touched == ALL_FACES {
@@ -506,10 +515,11 @@ mod tests {
     }
 
     #[test]
-    fn air_in_the_padding_alone_joins_no_faces_across_voxel_faces() {
+    fn air_in_the_padding_alone_joins_no_faces() {
         let data = chunk(SHAPE, |p| (1..33).contains(&p.x) && (1..33).contains(&p.y));
 
         assert_eq!(passages(&data, RayPassage::FaceJoined), Passages::NONE);
+        assert_eq!(passages(&data, RayPassage::CornerJoined), Passages::NONE);
     }
 
     #[test]
@@ -615,10 +625,13 @@ mod tests {
                     let mut touched = 0u8;
                     let mut queue = VecDeque::from([start]);
                     while let Some(p) = queue.pop_front() {
+                        // Only voxels inside the padding touch a face.
+                        let inside =
+                            p.cmpge(IVec3::ONE).all() && p.cmple(shape - 2).all();
                         for axis in 0..3 {
-                            touched |= u8::from(p[axis] == 1) << (2 * axis);
-                            touched |=
-                                u8::from(p[axis] == shape[axis] - 2) << (2 * axis + 1);
+                            touched |= u8::from(inside && p[axis] == 1) << (2 * axis);
+                            touched |= u8::from(inside && p[axis] == shape[axis] - 2)
+                                << (2 * axis + 1);
                         }
                         for dz in -1..=1 {
                             for dy in -1..=1 {
