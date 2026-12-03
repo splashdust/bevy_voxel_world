@@ -18,8 +18,10 @@ use crate::{
     mesh_cache::WeakMeshMap,
     meshing::{FaceGroup, MeshingInput, MeshingMaterials},
     prelude::{
-        ChunkMeshingFn, FillHint, LodLevel, TextureIndexMapperFn, VoxelWorldConfig,
+        ChunkMeshingFn, FillHint, LodLevel, RayPassage, TextureIndexMapperFn,
+        VoxelWorldConfig,
     },
+    streaming_policy::{passages::passages_of, Passages},
     voxel::WorldVoxel,
     voxel_edits::ChunkEdits,
 };
@@ -272,6 +274,10 @@ pub struct ChunkData<I> {
     pub(crate) has_generated: bool,
     pub(crate) data_shape: UVec3,
     pub(crate) mesh_shape: UVec3,
+    /// Which pairs of faces of the chunk its air and translucent voxels join,
+    /// for spawning rays. The chunk task works them out in
+    /// `ChunkTask::post_voxel`.
+    pub(crate) passages: Passages,
 }
 
 impl<I: Hash + Copy + PartialEq> ChunkData<I> {
@@ -289,6 +295,7 @@ impl<I: Hash + Copy + PartialEq> ChunkData<I> {
             has_generated: false,
             data_shape: UVec3::splat(PADDED_CHUNK_SIZE),
             mesh_shape: UVec3::splat(PADDED_CHUNK_SIZE),
+            passages: Passages::ALL,
         }
     }
 
@@ -687,10 +694,14 @@ struct Sampled<I> {
     filled_count: usize,
     /// How many voxels are opaque.
     opaque_count: usize,
+    /// How many voxels inside the padding are opaque.
+    interior_opaque: usize,
 }
 
-/// Tells the sampling loop which materials are opaque.
-trait Opacity<I> {
+/// Tells a loop over the voxels of a chunk which materials are opaque. The
+/// sampling loop reads it, and so does the loop that works out the passages
+/// of a chunk.
+pub(crate) trait Opacity<I> {
     /// Whether every material is opaque. The loop then counts no opaque
     /// voxels of its own, and takes the count of solid voxels instead.
     const EVERY_MATERIAL: bool;
@@ -699,7 +710,7 @@ trait Opacity<I> {
 }
 
 /// The opacity of a world that declares no translucent material.
-struct EveryMaterialOpaque;
+pub(crate) struct EveryMaterialOpaque;
 
 impl<I> Opacity<I> for EveryMaterialOpaque {
     const EVERY_MATERIAL: bool = true;
@@ -741,8 +752,18 @@ fn sample<I: Copy + PartialEq, O: Opacity<I>>(
     let mut voxels = Vec::with_capacity(xs.len() * ys.len() * zs.len());
     let mut filled_count = 0;
     let mut opaque_count = 0;
+    let mut interior_opaque = 0;
+    let interior = |index: usize, length: usize| index > 0 && index + 1 < length;
     for (z_index, &z) in zs.iter().enumerate() {
         for (y_index, &y) in ys.iter().enumerate() {
+            let row_start = voxels.len();
+            // Where every material is opaque, the solid voxels are the opaque
+            // ones, and the loop counts only those.
+            let opaque_before = if O::EVERY_MATERIAL {
+                filled_count
+            } else {
+                opaque_count
+            };
             for (x_index, &x) in xs.iter().enumerate() {
                 let voxel = voxel_at(IVec3::new(x, y, z), x_index, y_index, z_index);
                 voxels.push(voxel);
@@ -753,6 +774,26 @@ fn sample<I: Copy + PartialEq, O: Opacity<I>>(
                     }
                 }
             }
+            // The opaque voxels of an interior row, less the two at its ends,
+            // which lie in the padding. Counting a row at a time keeps the
+            // loop over the voxels as it is.
+            if interior(y_index, ys.len()) && interior(z_index, zs.len()) && xs.len() > 2
+            {
+                let mut is_opaque = |voxel: WorldVoxel<I>| match voxel {
+                    WorldVoxel::Solid(material) => {
+                        O::EVERY_MATERIAL || opacity.is_opaque(material)
+                    }
+                    _ => false,
+                };
+                let ends = usize::from(is_opaque(voxels[row_start]))
+                    + usize::from(is_opaque(voxels[voxels.len() - 1]));
+                let opaque_now = if O::EVERY_MATERIAL {
+                    filled_count
+                } else {
+                    opaque_count
+                };
+                interior_opaque += opaque_now - opaque_before - ends;
+            }
         }
     }
     if O::EVERY_MATERIAL {
@@ -762,6 +803,7 @@ fn sample<I: Copy + PartialEq, O: Opacity<I>>(
         voxels,
         filled_count,
         opaque_count,
+        interior_opaque,
     }
 }
 
@@ -814,6 +856,13 @@ where
     /// checked against in debug builds.
     pub hint: FillHint<I>,
     pub disagrees_with_hint: bool,
+    /// How spawning rays pass through the chunk, which decides the passages
+    /// `post_voxel` works out.
+    pub ray_passage: RayPassage,
+    /// How many voxels inside the padding are opaque, as `generate` counted
+    /// them. `post_voxel` skips working the passages out from the voxels when
+    /// they are all open or all opaque.
+    interior_opaque: Option<usize>,
     /// The meshes of the face groups that have faces, once the chunk is
     /// meshed. An empty list means the chunk meshed to no faces.
     pub meshes: Option<Vec<(FaceGroup, Mesh)>>,
@@ -870,6 +919,8 @@ impl<C: VoxelWorldConfig + Send + Sync + 'static, I: Hash + Copy + Eq> ChunkTask
             edits,
             hint,
             disagrees_with_hint: false,
+            ray_passage: RayPassage::default(),
+            interior_opaque: None,
             meshes: None,
             meshes_uniform: false,
             remeshes: false,
@@ -961,12 +1012,14 @@ impl<C: VoxelWorldConfig + Send + Sync + 'static, I: Hash + Copy + Eq> ChunkTask
             voxels,
             filled_count,
             opaque_count,
+            interior_opaque,
         } = sampled;
 
         self.chunk_data.is_empty = filled_count == 0;
         self.chunk_data.is_full = filled_count == voxels.len();
         self.chunk_data.no_opaque = opaque_count == 0;
         self.chunk_data.all_opaque = opaque_count == voxels.len();
+        self.interior_opaque = Some(interior_opaque);
 
         let uniform = self
             .chunk_data
@@ -1027,11 +1080,22 @@ impl<C: VoxelWorldConfig + Send + Sync + 'static, I: Hash + Copy + Eq> ChunkTask
     /// for chunks that generated empty or full.
     ///
     /// It is the place for work that depends on the voxels and must be done
-    /// before the chunk is published, whether or not it gets a mesh: in a world
-    /// with light propagation, solving the chunk's light.
-    pub fn post_voxel(&mut self) {
+    /// before the chunk is published, whether or not it gets a mesh. That work
+    /// is:
+    ///
+    /// - working out which pairs of faces the air and translucent voxels of
+    ///   the chunk join, for spawning rays, with `materials` telling which
+    ///   voxels are opaque;
+    /// - in a world with light propagation, solving the light of the chunk.
+    pub fn post_voxel(&mut self, materials: &MaterialTable<I>) {
         #[cfg(feature = "trace")]
         let _span = bevy::log::info_span!("post_voxel").entered();
+        self.chunk_data.passages = passages_of(
+            &self.chunk_data,
+            self.ray_passage,
+            self.interior_opaque,
+            materials,
+        );
         #[cfg(feature = "light_propagation")]
         if let Some(light) = self.light.take() {
             self.solved_light = Some(light.solve(&self.chunk_data));
@@ -1180,6 +1244,59 @@ impl<C: VoxelWorldConfig + Send + Sync + 'static, I: Hash + Copy + Eq> ChunkTask
 mod tests {
     use super::*;
     use crate::material_table::MaterialTable;
+
+    #[test]
+    fn sampling_counts_the_opaque_voxels_inside_the_padding() {
+        use crate::translucency::Translucency;
+        const STONE: u8 = 1;
+        const GLASS: u8 = 2;
+        let shape = UVec3::new(7, 5, 6);
+        let world_coordinates: [Vec<i32>; 3] =
+            std::array::from_fn(|axis| (0..shape[axis] as i32).collect());
+        let voxel = |p: IVec3| match (p.x * 7 + p.y * 3 + p.z * 5) % 4 {
+            0 => WorldVoxel::Solid(STONE),
+            1 => WorldVoxel::Solid(GLASS),
+            _ => WorldVoxel::Air,
+        };
+        // How many voxels inside the padding `counted` picks.
+        let inside = |c: i32, axis: usize| c > 0 && c + 1 < shape[axis] as i32;
+        let expected = |counted: &dyn Fn(WorldVoxel<u8>) -> bool| {
+            let mut count = 0;
+            for z in 0..shape.z as i32 {
+                for y in 0..shape.y as i32 {
+                    for x in 0..shape.x as i32 {
+                        let p = IVec3::new(x, y, z);
+                        count += usize::from(
+                            counted(voxel(p))
+                                && inside(x, 0)
+                                && inside(y, 1)
+                                && inside(z, 2),
+                        );
+                    }
+                }
+            }
+            count
+        };
+
+        let every_opaque = sample(
+            &world_coordinates,
+            |p, _, _, _| voxel(p),
+            EveryMaterialOpaque,
+        );
+        let solid = expected(&|voxel| voxel.is_solid());
+        assert_eq!(every_opaque.interior_opaque, solid);
+
+        let materials =
+            MaterialTable::of_translucent(vec![(GLASS, Translucency::blended())]);
+        let with_glass = sample(
+            &world_coordinates,
+            |p, _, _, _| voxel(p),
+            materials.lookup(),
+        );
+        let stone = expected(&|voxel| voxel == WorldVoxel::Solid(STONE));
+        assert_eq!(with_glass.interior_opaque, stone);
+        assert!(0 < stone && stone < solid && solid < every_opaque.filled_count);
+    }
 
     #[test]
     fn a_level_0_key_is_the_chunk_position_of_the_voxel() {

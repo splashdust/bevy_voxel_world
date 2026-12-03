@@ -10,13 +10,19 @@ use bevy::{math::Affine3A, platform::collections::HashSet, prelude::*};
 use rand::{Rng, RngExt};
 
 use crate::{
-    chunk::{chunk_containing, ChunkData, ChunkKey, CHUNK_SIZE_I, MAX_LOD_LEVEL},
+    chunk::{
+        chunk_containing, ChunkData, ChunkKey, CHUNK_SIZE_F, CHUNK_SIZE_I, MAX_LOD_LEVEL,
+    },
     configuration::{
         ChunkDespawnStrategy, ChunkSpawnStrategy, FillHint, LodLevel, VoxelWorldConfig,
     },
     material_table::{MaterialTable, Seen},
     voxel::WorldVoxel,
 };
+
+pub(crate) mod passages;
+
+pub(crate) use passages::Passages;
 
 /// What the streaming policy needs to know about one camera.
 ///
@@ -141,8 +147,10 @@ pub(crate) enum Occupancy {
     Unpublished,
     /// A chunk exists here and none of its published voxels is opaque.
     Open,
-    /// A chunk exists here and its published voxels are opaque in places.
-    Mixed,
+    /// A chunk exists here and its published voxels are opaque in places. The
+    /// passages say which pairs of its faces its air and translucent voxels
+    /// join.
+    Mixed(Passages),
     /// A chunk exists here and its published voxels are all opaque.
     Opaque,
 }
@@ -150,7 +158,10 @@ pub(crate) enum Occupancy {
 impl Occupancy {
     /// Whether a chunk exists here with its voxels published.
     fn is_published(self) -> bool {
-        matches!(self, Occupancy::Open | Occupancy::Mixed | Occupancy::Opaque)
+        matches!(
+            self,
+            Occupancy::Open | Occupancy::Mixed(_) | Occupancy::Opaque
+        )
     }
 
     /// The occupancy of a chunk with published `data`.
@@ -160,7 +171,35 @@ impl Occupancy {
         } else if data.no_opaque {
             Occupancy::Open
         } else {
-            Occupancy::Mixed
+            Occupancy::Mixed(data.passages)
+        }
+    }
+
+    /// Whether a ray that comes into a chunk with this occupancy by `entry`
+    /// sees out of it by `exit`. A ray that starts in the chunk has no `entry`,
+    /// and sees out by any face.
+    ///
+    /// An opaque chunk blocks the ray, and so does a chunk whose air and
+    /// translucent voxels don't join the two faces. A chunk that is missing or
+    /// not yet published lets the ray through here, and the caller decides
+    /// whether the ray goes on.
+    #[inline]
+    fn lets_through(self, entry: Option<Face>, exit: Face) -> bool {
+        match self {
+            Occupancy::Opaque => false,
+            Occupancy::Mixed(passages) => {
+                entry.is_none_or(|entry| passages.joins(entry, exit))
+            }
+            Occupancy::Missing | Occupancy::Unpublished | Occupancy::Open => true,
+        }
+    }
+
+    /// This occupancy, with the passages of a chunk opaque in places joining
+    /// every pair of faces.
+    fn joining_every_face(self) -> Self {
+        match self {
+            Occupancy::Mixed(_) => Occupancy::Mixed(Passages::ALL),
+            occupancy => occupancy,
         }
     }
 }
@@ -248,7 +287,12 @@ pub(crate) struct StreamingPlan {
 /// `chunks` are the chunks that exist, and `lookup` gives the occupancy of any
 /// chunk key. `materials` tells which materials a fill hint can be seen
 /// through. `wanted` is how many chunks the chunk lifecycle could start right
-/// away beyond those already Pending. `rng` picks where to cast spawning rays.
+/// away beyond those already Pending.
+///
+/// `points` holds where the spawning rays of each camera go next, and carries
+/// it from one plan to the next. `rng` picks the camera of each ray, and the
+/// points of the extra rays cast near earlier hits.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn plan<C: VoxelWorldConfig>(
     config: &C,
     materials: &MaterialTable<C::MaterialIndex>,
@@ -256,6 +300,7 @@ pub(crate) fn plan<C: VoxelWorldConfig>(
     chunks: impl IntoIterator<Item = ChunkKey>,
     lookup: &impl ChunkLookup,
     wanted: usize,
+    points: &mut RayPoints,
     rng: &mut impl Rng,
 ) -> StreamingPlan {
     let mut plan = StreamingPlan::default();
@@ -264,7 +309,7 @@ pub(crate) fn plan<C: VoxelWorldConfig>(
     }
     let planner = Planner::new(config, materials, cameras, lookup);
 
-    plan.spawn = planner.chunks_to_spawn(wanted, rng);
+    plan.spawn = planner.chunks_to_spawn(wanted, points, rng);
     if planner.coarsest == 0 && lookup.coarsest_level() == 0 {
         // Every chunk is at level 0 and level 0 is wanted everywhere, so only
         // range and view retire chunks, and the per-chunk LOD checks are skipped.
@@ -478,11 +523,32 @@ impl<'a, C: VoxelWorldConfig, L: ChunkLookup> Planner<'a, C, L> {
                 .any(|camera| camera.sees_chunk(key, 0.0))
     }
 
-    /// Whether the policy wants no chunk at the key. True when it is beyond the
-    /// spawning distance, or out of view while `in_view_only` is set.
+    /// Why the policy wants no chunk at the key, if it wants none.
+    ///
+    /// The spawn stage takes no chunk this rejects, spawning rays count none as
+    /// found, and the retire checks count its region as covered. One test for
+    /// all three keeps them from drifting apart. A ray that counted a chunk the
+    /// spawn stage then dropped would stop the extra rays of the frame, though
+    /// the spawn budget went unfilled.
+    ///
+    /// It is kept out of line, because spawning rays call it from their walk.
+    /// Inlined there, it slows every step of the walk, though it runs only at
+    /// missing chunks.
+    #[inline(never)]
+    fn unwanted(&self, key: ChunkKey) -> Option<Unwanted> {
+        if !self.is_close_to_any_camera(key, self.spawning_distance_squared) {
+            Some(Unwanted::OutOfRange)
+        } else if self.in_view_only && self.out_of_view_and_unprotected(key) {
+            Some(Unwanted::OutOfView)
+        } else {
+            None
+        }
+    }
+
+    /// Whether the policy wants no chunk at the key, as
+    /// [`unwanted`](Self::unwanted) decides.
     fn unwanted_region(&self, key: ChunkKey) -> bool {
-        !self.is_close_to_any_camera(key, self.spawning_distance_squared)
-            || (self.in_view_only && self.out_of_view_and_unprotected(key))
+        self.unwanted(key).is_some()
     }
 
     // --- Retiring -----------------------------------------------------------
@@ -575,13 +641,16 @@ impl<'a, C: VoxelWorldConfig, L: ChunkLookup> Planner<'a, C, L> {
         }
     }
 
-    /// Whether opaque chunks hide the missing chunk at `key` from every camera.
+    /// Whether the chunks in front of the missing chunk at `key` hide it from
+    /// every camera.
     ///
-    /// A spawning ray stops at an opaque chunk, so it may never reach a chunk
-    /// behind one. The check follows the same rule along lines from each camera
-    /// to the chunk's centre and corners, leaving out the ones out of that
-    /// camera's view when only chunks in view are spawned, since no ray goes
-    /// there.
+    /// A spawning ray stops at an opaque chunk, and at a chunk whose air and
+    /// translucent voxels don't lead on to the face it is heading for. So the
+    /// ray may never reach a chunk behind those. The check follows the same
+    /// rule along lines from each camera to the centre and the corners of the
+    /// chunk, through [`blocked_before`](Self::blocked_before). It leaves out
+    /// the lines out of view of the camera when only chunks in view are
+    /// spawned, since no ray goes there.
     ///
     /// Any line that gets through means rays can reach the chunk, so it spawns
     /// and is waited for. Lines between those points aren't checked, so a gap
@@ -589,8 +658,12 @@ impl<'a, C: VoxelWorldConfig, L: ChunkLookup> Planner<'a, C, L> {
     /// hidden until a ray through the gap finds it, which is like any other
     /// missing chunk coming into view.
     ///
-    /// Chunks in a camera's protected radius always spawn, so they are never
-    /// hidden.
+    /// The check has to stop every line that a spawning ray along it stops at.
+    /// A line that gets through where rays can't makes a coarse chunk wait for
+    /// a finer chunk that never spawns, so the coarse chunk never retires.
+    ///
+    /// Chunks in the protected radius of a camera always spawn, so they are
+    /// never hidden.
     fn hidden(&self, key: ChunkKey) -> bool {
         if self.is_close_to_any_camera(key, self.protected_distance_squared) {
             return false;
@@ -609,44 +682,49 @@ impl<'a, C: VoxelWorldConfig, L: ChunkLookup> Planner<'a, C, L> {
                 }))
                 .all(|point| {
                     (self.in_view_only && !camera.sees_point(point, 0.0))
-                        || self.opaque_chunk_between(camera.position, point, key)
+                        || self.blocked_before(camera.position, point, key)
                 })
         })
     }
 
     /// Whether a line from `from` to `to`, a point in the chunk at `target`,
-    /// meets an opaque chunk before it enters that chunk.
+    /// meets a chunk that blocks it before it enters that chunk.
     ///
-    /// Published and hinted chunks count, as they do for a spawning ray. A chunk
-    /// not yet published doesn't, since it may turn out not to be opaque.
-    fn opaque_chunk_between(&self, from: Vec3, to: Vec3, target: ChunkKey) -> bool {
+    /// The line crosses chunks as a spawning ray does, through
+    /// [`walk`](Self::walk), and published and hinted chunks block it as they
+    /// block a spawning ray. A chunk not yet published doesn't block it, since
+    /// it may turn out to let the line through.
+    fn blocked_before(&self, from: Vec3, to: Vec3, target: ChunkKey) -> bool {
         let Ok(direction) = Dir3::new(to - from) else {
             return false;
         };
-        let length = from.distance(to);
-        let mut t = 0.0;
-        while t < length {
-            let current = from + direction * t;
-            let chunk_pos = chunk_containing(current.floor().as_ivec3());
-            if ChunkKey::containing_chunk(chunk_pos, target.lod_level) == target {
+        let mut blocked = false;
+        self.walk(from, *direction, from.distance(to), |crossing| {
+            if ChunkKey::containing_chunk(crossing.chunk_position, target.lod_level)
+                == target
+            {
                 return false;
             }
-            let (key, occupancy, behind) = self.chunk_along_ray(chunk_pos);
-            let occupancy = match occupancy {
-                Occupancy::Missing => self.hinted(key).map_or(behind, Hint::occupancy),
+            let occupancy = match crossing.occupancy {
+                Occupancy::Missing => self
+                    .hinted(crossing.key)
+                    .map_or(crossing.behind, Hint::occupancy),
                 occupancy => occupancy,
             };
-            if occupancy == Occupancy::Opaque {
-                return true;
-            }
-            t += key.voxel_extent() as f32;
-        }
-        false
+            blocked = !occupancy.lets_through(crossing.entry, crossing.exit);
+            !blocked
+        });
+        blocked
     }
 
     // --- Spawning -----------------------------------------------------------
 
-    fn chunks_to_spawn(&self, wanted: usize, rng: &mut impl Rng) -> Vec<ChunkKey> {
+    fn chunks_to_spawn(
+        &self,
+        wanted: usize,
+        points: &mut RayPoints,
+        rng: &mut impl Rng,
+    ) -> Vec<ChunkKey> {
         let config = self.config;
         let cameras = self.cameras;
         let spawn_strategy = config.chunk_spawn_strategy();
@@ -682,16 +760,18 @@ impl<'a, C: VoxelWorldConfig, L: ChunkLookup> Planner<'a, C, L> {
             }
         }
 
-        // Each frame, `spawning_rays` rays are cast through random points of the
-        // viewports. While the chunk lifecycle could start more chunks than the
-        // rays have found, extra rays are cast, up to `MAX_RAYS_PER_SPAWNING_RAY`
-        // times as many, until `spawning_rays` rays in a row find nothing. A ray
-        // that stops at an unpublished chunk finds nothing, so once every ray
-        // does, the chunks found so far must publish before more can be found.
+        // Each frame, `spawning_rays` rays are cast through the viewports, each
+        // through a camera picked at random and the next of its `points`. While
+        // the chunk lifecycle could start more chunks than the rays have found,
+        // extra rays are cast, up to `MAX_RAYS_PER_SPAWNING_RAY` times as many,
+        // until `spawning_rays` rays in a row find nothing. A ray that stops at
+        // an unpublished chunk finds nothing, so once every ray does, the chunks
+        // found so far must publish before more can be found.
         //
         // Missing chunks tend to lie in patches of the view, such as the sky
-        // above a distant hill, so every other extra ray is cast near a point
-        // where an earlier ray found chunks this frame.
+        // above a distant hill, so every other extra ray is cast at random near
+        // a point where an earlier ray found chunks this frame. The other extra
+        // rays take the next of `points`, as the first rays do.
         let base_rays = config.spawning_rays();
         let max_rays = base_rays.saturating_mul(MAX_RAYS_PER_SPAWNING_RAY);
         let m = config.spawning_ray_margin();
@@ -703,23 +783,21 @@ impl<'a, C: VoxelWorldConfig, L: ChunkLookup> Planner<'a, C, L> {
             || (found < wanted && misses < base_rays && rays < max_rays)
         {
             rays += 1;
-            let (camera_index, point) = if rays > base_rays
-                && !hits.is_empty()
-                && rng.random()
-            {
-                let (camera_index, hit) = hits[rng.random_range(0..hits.len())];
-                let jitter =
-                    Vec2::new(rng.random_range(-1.0..=1.0), rng.random_range(-1.0..=1.0))
-                        * cameras[camera_index].viewport_size.as_vec2()
+            let (camera_index, point) =
+                if rays > base_rays && !hits.is_empty() && rng.random() {
+                    let (camera_index, hit) = hits[rng.random_range(0..hits.len())];
+                    let jitter = Vec2::new(
+                        rng.random_range(-1.0..=1.0),
+                        rng.random_range(-1.0..=1.0),
+                    ) * cameras[camera_index].viewport_size.as_vec2()
                         * RAY_JITTER;
-                (camera_index, hit + jitter)
-            } else {
-                let camera_index = rng.random_range(0..cameras.len());
-                let viewport_size = cameras[camera_index].viewport_size;
-                let x = rng.random::<f32>() * (viewport_size.x + m * 2) as f32 - m as f32;
-                let y = rng.random::<f32>() * (viewport_size.y + m * 2) as f32 - m as f32;
-                (camera_index, Vec2::new(x, y))
-            };
+                    (camera_index, hit + jitter)
+                } else {
+                    let camera_index = rng.random_range(0..cameras.len());
+                    let area = (cameras[camera_index].viewport_size + m * 2).as_vec2();
+                    let point = points.next(camera_index) * area - m as f32;
+                    (camera_index, point)
+                };
 
             let found_by_ray = self.queue_chunks_intersecting_ray_from_point(
                 &cameras[camera_index],
@@ -745,11 +823,7 @@ impl<'a, C: VoxelWorldConfig, L: ChunkLookup> Planner<'a, C, L> {
                 continue;
             }
 
-            if !self.is_close_to_any_camera(key, self.spawning_distance_squared) {
-                continue;
-            }
-
-            if self.in_view_only && self.out_of_view_and_unprotected(key) {
+            if self.unwanted_region(key) {
                 continue;
             }
 
@@ -794,20 +868,35 @@ impl<'a, C: VoxelWorldConfig, L: ChunkLookup> Planner<'a, C, L> {
     /// Shoots a ray from the given point and queues yet unpublished chunks.
     /// Returns how many were added to the queue.
     ///
-    /// Each step takes the ray into the next chunk along its path. Far from the
-    /// camera, where `chunk_lod` asks for large chunks, the steps are large too,
-    /// so the ray crosses open air in a few steps.
+    /// The ray visits every chunk it crosses, through [`walk`](Self::walk).
+    /// Far from the camera, where `chunk_lod` asks for large chunks, the chunks
+    /// it crosses are large too, so the ray crosses open air in a few steps.
     ///
-    /// The ray passes through chunks that hold voxels that aren't opaque: air,
-    /// or translucent voxels such as glass, leaves and water. It stops at a
-    /// chunk that is opaque throughout, because nothing behind it can be seen.
-    /// It also stops at a chunk that is spawned but not yet published, because
-    /// what lies behind it is unknown until it has generated. As a result,
-    /// chunks spawn from the camera outwards as the chunks in front of them
-    /// publish, and chunks hidden behind opaque ones are rarely spawned.
+    /// The ray passes through chunks of air and translucent voxels, such as
+    /// glass, leaves and water. It stops at a chunk that is opaque throughout,
+    /// because nothing behind it can be seen. It also stops at a chunk that is
+    /// spawned but not yet published, because what lies behind it is unknown
+    /// until it has generated. As a result, chunks spawn from the camera
+    /// outwards as the chunks in front of them publish, and chunks hidden
+    /// behind opaque ones are rarely spawned.
+    ///
+    /// In a chunk that is opaque in places, the ray goes on only when the air
+    /// and translucent voxels of the chunk join the face the ray leaves by to
+    /// the face it came in by, as [`Occupancy::lets_through`] decides. The ray
+    /// sees out of the chunk only along such voxels, so it can't see out by any
+    /// other face. The chunk the ray starts in lets it out by any face.
     ///
     /// When the ray reaches a chunk that has not been spawned yet, it queues it
     /// and continues. It queues at most `RAY_LOOKAHEAD` such chunks, then stops.
+    /// It queues only chunks the spawn stage takes, as
+    /// [`unwanted`](Self::unwanted) decides:
+    ///
+    /// - At a chunk beyond the spawning distance, the ray stops when there is
+    ///   one camera. With more, a chunk further along can be in range of
+    ///   another camera, so the ray goes on as past a queued chunk, but queues
+    ///   and counts nothing.
+    /// - At a chunk out of view, where only chunks in view spawn, the ray goes
+    ///   on in the same way.
     ///
     /// A chunk with a fill hint of air or of an opaque voxel is never queued.
     /// The ray passes through a chunk hinted air and stops at a chunk hinted
@@ -831,31 +920,48 @@ impl<'a, C: VoxelWorldConfig, L: ChunkLookup> Planner<'a, C, L> {
         };
         let mut found = 0;
         let mut lookahead = RAY_LOOKAHEAD;
-        let mut current = ray.origin;
-        let mut t = 0.0;
-        while t < (self.spawning_distance * CHUNK_SIZE_I) as f32 {
-            let chunk_pos = chunk_containing(current.floor().as_ivec3());
-            let (key, mut occupancy, behind) = self.chunk_along_ray(chunk_pos);
+        let length = (self.spawning_distance * CHUNK_SIZE_I) as f32;
+        self.walk(ray.origin, *ray.direction, length, |crossing| {
+            let mut occupancy = crossing.occupancy;
             if occupancy == Occupancy::Missing {
-                match self.hinted(key) {
-                    Some(Hint::StandsIn(hinted)) => occupancy = hinted,
-                    Some(Hint::Translucent) => {
-                        if queued.insert(key) {
-                            queue.push_back(key);
-                            found += 1;
+                let hint = self.hinted(crossing.key);
+                if let Some(Hint::StandsIn(hinted)) = hint {
+                    occupancy = hinted;
+                } else {
+                    match self.unwanted(crossing.key) {
+                        // The chunks further along lie further out still from
+                        // the camera of the ray. With one camera, none of them
+                        // is in range.
+                        Some(Unwanted::OutOfRange) if self.cameras.len() == 1 => {
+                            return false
                         }
-                        occupancy = Occupancy::Open;
+                        // With more cameras, a chunk further along can be in
+                        // range of another one, so the ray goes on.
+                        Some(Unwanted::OutOfRange) => {}
+                        // The view test looks at the centre and the corners of
+                        // a chunk, so a ray in view can cross a chunk that
+                        // counts as out of view. The chunks further along can
+                        // still be in view.
+                        Some(Unwanted::OutOfView) => {}
+                        None => {
+                            if queued.insert(crossing.key) {
+                                queue.push_back(crossing.key);
+                                found += 1;
+                            }
+                        }
                     }
-                    None => {
-                        if queued.insert(key) {
-                            queue.push_back(key);
-                            found += 1;
-                        }
+                    if hint == Some(Hint::Translucent) {
+                        // The ray sees through the chunk, so it goes on as
+                        // through air, with its lookahead whole.
+                        occupancy = Occupancy::Open;
+                    } else {
+                        // What lies behind a missing chunk is unknown, queued
+                        // or not, so the ray goes only so far past known ones.
                         lookahead -= 1;
                         if lookahead == 0 {
-                            break;
+                            return false;
                         }
-                        occupancy = behind;
+                        occupancy = crossing.behind;
                     }
                 }
             }
@@ -864,20 +970,164 @@ impl<'a, C: VoxelWorldConfig, L: ChunkLookup> Planner<'a, C, L> {
             // with no such hints.
             if occupancy == Occupancy::Unpublished
                 && !self.materials.all_opaque()
-                && self.hinted(key) == Some(Hint::Translucent)
+                && self.hinted(crossing.key) == Some(Hint::Translucent)
             {
                 occupancy = Occupancy::Open;
             }
             match occupancy {
-                Occupancy::Missing | Occupancy::Open => {}
+                Occupancy::Missing | Occupancy::Open => true,
                 // Past a chunk with opaque voxels, the next one is likely opaque.
-                Occupancy::Mixed => lookahead = lookahead.min(1),
-                Occupancy::Opaque | Occupancy::Unpublished => break,
+                Occupancy::Mixed(_) => {
+                    lookahead = lookahead.min(1);
+                    occupancy.lets_through(crossing.entry, crossing.exit)
+                }
+                Occupancy::Opaque | Occupancy::Unpublished => false,
             }
-            t += key.voxel_extent() as f32;
-            current = ray.origin + ray.direction * t;
-        }
+        });
         found
+    }
+
+    /// Walks a ray from `origin` along `direction` through every chunk it
+    /// crosses, for `length` voxels. Calls `visit` with each chunk in turn, and
+    /// stops early when `visit` returns false.
+    ///
+    /// Each chunk is the one wanted where the ray enters it, as
+    /// [`chunk_along_ray`](Self::chunk_along_ray) finds it. The next chunk is
+    /// found across the face the ray leaves by, in integer chunk positions.
+    /// Stepping along the ray a chunk length at a time instead skips the
+    /// chunks whose corners the ray clips. Finding the next chunk from a point
+    /// a little past the face can, far from the origin, round back into the
+    /// chunk the ray leaves.
+    fn walk(
+        &self,
+        origin: Vec3,
+        direction: Vec3,
+        length: f32,
+        visit: impl FnMut(&Crossing) -> bool,
+    ) {
+        // A segment crosses at most `length / CHUNK_SIZE` faces along each
+        // axis, plus one, so this ends the walk however rounding goes.
+        let max_steps = 3 * (length / CHUNK_SIZE_F).ceil() as usize + 4;
+        let ray = WalkedRay::new(origin, direction);
+        if self.coarsest == 0 {
+            self.walk_level_0(&ray, length, max_steps, visit);
+        } else {
+            self.walk_levels(&ray, length, max_steps, visit);
+        }
+    }
+
+    /// Walks `ray` as [`walk`](Self::walk) does, while only level 0 is
+    /// planned.
+    ///
+    /// Every chunk the ray crosses is then a level-0 chunk, so the ray enters
+    /// each chunk after the first by the face opposite the one it left the
+    /// last by. Spawning rays take this walk every frame in a world without
+    /// LOD levels, so it carries nothing that only chunks of other levels
+    /// need.
+    fn walk_level_0(
+        &self,
+        ray: &WalkedRay,
+        length: f32,
+        max_steps: usize,
+        mut visit: impl FnMut(&Crossing) -> bool,
+    ) {
+        let mut chunk_position = chunk_containing(ray.origin.floor().as_ivec3());
+        // How far along the ray it crosses the next face of the chunk on each
+        // axis.
+        let mut next_faces = ray.next_faces(chunk_position);
+        let mut entry = None;
+        for _ in 0..max_steps {
+            let key = ChunkKey::new(chunk_position, 0);
+            let (t_exit, exit) = ray.nearest(next_faces);
+            let crossing = Crossing {
+                chunk_position,
+                key,
+                occupancy: self.lookup.occupancy(key),
+                behind: Occupancy::Open,
+                entry,
+                exit,
+            };
+            if !visit(&crossing) || t_exit >= length {
+                return;
+            }
+            let along = axis_mask(exit.axis());
+            chunk_position += IVec3::from(along) * ray.step;
+            next_faces = Vec3::select(along, next_faces + ray.face_spacing, next_faces);
+            entry = Some(exit.opposite());
+        }
+    }
+
+    /// Walks `ray` as [`walk`](Self::walk) does, while chunks of more than one
+    /// level are planned.
+    fn walk_levels(
+        &self,
+        ray: &WalkedRay,
+        length: f32,
+        max_steps: usize,
+        mut visit: impl FnMut(&Crossing) -> bool,
+    ) {
+        let (origin, direction) = (ray.origin, ray.direction);
+        let mut chunk_position = chunk_containing(origin.floor().as_ivec3());
+        // How far along the ray it crosses the next face of a level-0 chunk on
+        // each axis, from the level-0 chunk at `chunk_position`.
+        let mut next_faces = ray.next_faces(chunk_position);
+        // The face the ray crossed into `chunk_position` by, and where that
+        // face lies along its axis, in voxels.
+        let mut crossed: Option<(Face, i32)> = None;
+        for _ in 0..max_steps {
+            let (key, occupancy, behind) = self.chunk_along_ray(chunk_position);
+            let min = key.min_voxel();
+            let extent = key.voxel_extent();
+            // While a split or merge is under way, the chunk wanted here can
+            // reach back past the face the ray crossed. The ray is then already
+            // inside the chunk, and enters by none of its faces.
+            let entry = crossed.and_then(|(face, plane)| {
+                let side =
+                    component(min, face.axis()) + extent * i32::from(face.is_high());
+                (side == plane).then_some(face)
+            });
+            let fine = key.lod_level == 0;
+            let (t_exit, exit) = if fine {
+                ray.nearest(next_faces)
+            } else {
+                ray.nearest(ray.faces(min + IVec3::from(ray.high) * extent))
+            };
+            let crossing = Crossing {
+                chunk_position,
+                key,
+                occupancy,
+                behind,
+                entry,
+                exit,
+            };
+            if !visit(&crossing) || t_exit >= length {
+                return;
+            }
+
+            let along = axis_mask(exit.axis());
+            let plane = component(min, exit.axis()) + extent * i32::from(exit.is_high());
+            crossed = Some((exit.opposite(), plane));
+            if fine {
+                // The next level-0 chunk along the exit axis, whose far face
+                // on that axis lies one chunk further along the ray.
+                chunk_position += IVec3::from(along) * ray.step;
+                next_faces =
+                    Vec3::select(along, next_faces + ray.face_spacing, next_faces);
+            } else {
+                // The next chunk lies across the exit face, level with the
+                // point where the ray leaves.
+                let leaving = origin + direction * t_exit;
+                let level = chunk_containing(leaving.floor().as_ivec3())
+                    .clamp(key.position, key.position + (key.extent() - 1));
+                let across = IVec3::select(
+                    ray.high,
+                    key.position + key.extent(),
+                    key.position - 1,
+                );
+                chunk_position = level + IVec3::from(along) * (across - level);
+                next_faces = ray.next_faces(chunk_position);
+            }
+        }
     }
 
     /// What a ray finds at the level-0 chunk at `chunk_pos`.
@@ -886,12 +1136,6 @@ impl<'a, C: VoxelWorldConfig, L: ChunkLookup> Planner<'a, C, L> {
     /// occupancy of the chunk covering the position now, if any. While the
     /// wanted chunk is missing, the last one decides whether the ray goes on.
     fn chunk_along_ray(&self, chunk_pos: IVec3) -> (ChunkKey, Occupancy, Occupancy) {
-        if self.coarsest == 0 {
-            // Only level 0 is planned, so the wanted chunk is the level-0 chunk
-            // here.
-            let key = ChunkKey::new(chunk_pos, 0);
-            return (key, self.lookup.occupancy(key), Occupancy::Open);
-        }
         let covering = self.lookup.covering(chunk_pos);
         let key = self.wanted_key(chunk_pos, covering.map(|(key, _)| key.lod_level));
         let occupancy = match covering {
@@ -902,12 +1146,230 @@ impl<'a, C: VoxelWorldConfig, L: ChunkLookup> Planner<'a, C, L> {
             }
             _ => Occupancy::Missing,
         };
-        let behind = covering.map_or(Occupancy::Open, |(_, occupancy)| occupancy);
+        // The covering chunk has another extent than the wanted one, so its
+        // faces aren't the faces the ray crosses, and the ray passes it by any.
+        let behind = covering.map_or(Occupancy::Open, |(_, occupancy)| {
+            occupancy.joining_every_face()
+        });
         (key, occupancy, behind)
     }
 }
 
+/// Where the spawning rays of each camera go through its viewport, carried
+/// from one plan to the next.
+///
+/// The points of a camera follow the R2 sequence over its viewport and the
+/// margin around it. Each point of the sequence lands in about the largest
+/// gap that the points before it left. So the rays of one frame cover the
+/// view evenly, and each frame fills the gaps the frames before it left.
+/// Random points leave some gaps open for many frames, and with them the
+/// chunks that no ray finds.
+///
+/// Each camera has a sequence of its own, so that its rays spread evenly
+/// whichever cameras the other rays pick. The sequences follow the order of
+/// the cameras the plan gets. A camera added or taken away moves the others
+/// onto other sequences, which only starts their spread afresh.
+#[derive(Default)]
+pub(crate) struct RayPoints {
+    /// The index of the next point of each camera.
+    next: Vec<u64>,
+}
+
+impl RayPoints {
+    /// The next point of the camera at `camera_index`, in the unit square.
+    fn next(&mut self, camera_index: usize) -> Vec2 {
+        if self.next.len() <= camera_index {
+            self.next.resize(camera_index + 1, 0);
+        }
+        let index = self.next[camera_index];
+        self.next[camera_index] += 1;
+        r2_point(index)
+    }
+}
+
+/// The plastic ratio, the real root of `x³ = x + 1`, which spaces the points of
+/// the R2 sequence.
+const PLASTIC_RATIO: f64 = 1.324_717_957_244_746;
+
+/// Point `index` of the R2 sequence, in the unit square.
+///
+/// Point `i` is `(frac(0.5 + i / g), frac(0.5 + i / g²))`, where `g` is
+/// `PLASTIC_RATIO`. Points 0, 1 and 2 are about (0.5, 0.5), (0.25, 0.07) and
+/// (0.01, 0.64).
+///
+/// The index grows by the rays of every frame. In `f32`, `i / g` keeps too few
+/// bits below the point within minutes of play. The points then fall on a
+/// coarse grid. In `f64` they stay apart for years.
+fn r2_point(index: u64) -> Vec2 {
+    let i = index as f64;
+    Vec2::new(
+        (0.5 + i / PLASTIC_RATIO).fract() as f32,
+        (0.5 + i / (PLASTIC_RATIO * PLASTIC_RATIO)).fract() as f32,
+    )
+}
+
+/// Why the policy wants no chunk at a key, as [`Planner::unwanted`] finds it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Unwanted {
+    /// The chunk is beyond the spawning distance of every camera.
+    OutOfRange,
+    /// The chunk is out of view of every camera and outside the protected
+    /// radius of each, while only chunks in view spawn.
+    OutOfView,
+}
+
+/// One chunk a ray crosses, as [`Planner::walk`] visits it.
+struct Crossing {
+    /// The level-0 chunk where the ray enters the chunk.
+    chunk_position: IVec3,
+    /// The key of the chunk wanted at `chunk_position`.
+    key: ChunkKey,
+    /// The occupancy of the chunk at `key`.
+    occupancy: Occupancy,
+    /// The occupancy of the chunk covering `chunk_position` now, which
+    /// decides whether the ray goes on while the chunk at `key` is missing.
+    behind: Occupancy,
+    /// The face of the chunk at `key` the ray enters by. It is `None` in the
+    /// chunk the ray starts in, and in a chunk that reaches back past the face
+    /// the ray crossed, as a chunk can while a split or merge is under way.
+    entry: Option<Face>,
+    /// The face of the chunk at `key` the ray leaves by.
+    exit: Face,
+}
+
+/// One of the six faces of a chunk.
+///
+/// Face `2 * axis` is on the low side of the axis and face `2 * axis + 1` on
+/// the high side, so the faces run `-x`, `+x`, `-y`, `+y`, `-z`, `+z`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Face(u8);
+
+impl Face {
+    /// The face on the high side of `axis` when `high` is set, and on the low
+    /// side otherwise.
+    pub(crate) fn new(axis: usize, high: bool) -> Self {
+        Self(2 * axis as u8 + high as u8)
+    }
+
+    /// The face across the chunk from this one. A ray that leaves a chunk by
+    /// a face enters the next chunk by the opposite face.
+    fn opposite(self) -> Self {
+        Self(self.0 ^ 1)
+    }
+
+    /// The axis the face is across: 0 for x, 1 for y and 2 for z.
+    fn axis(self) -> usize {
+        (self.0 >> 1) as usize
+    }
+
+    /// Whether the face is on the high side of its axis.
+    fn is_high(self) -> bool {
+        self.0 & 1 == 1
+    }
+}
+
+/// A ray as [`Planner::walk`] follows it, with what each step needs to find
+/// where the ray leaves a chunk.
+///
+/// The axis a ray leaves a chunk by changes from step to step in no order a
+/// branch predicts well. So a step picks everything that depends on the axis
+/// with arithmetic and masks, never with a branch on the axis.
+///
+/// Each step also waits on the one before it, for the chunk to look up next.
+/// Across level-0 chunks, the walk keeps how far along the ray the next face
+/// on each axis lies, and moves the one it crosses on by a chunk. That keeps
+/// the wait to a few instructions, where working the faces out again from the
+/// chunk takes several times as long.
+struct WalkedRay {
+    origin: Vec3,
+    direction: Vec3,
+    /// The reciprocal of each component of the direction, so that a step
+    /// multiplies rather than divides.
+    inverse: Vec3,
+    /// Whether the ray moves towards the high side of each axis.
+    high: BVec3,
+    /// `high` as bits, bit 0 for x.
+    high_bits: u32,
+    /// Whether the ray moves along each axis at all.
+    moving: BVec3,
+    /// The step from one level-0 chunk to the next along each axis.
+    step: IVec3,
+    /// How far along the ray the faces of level-0 chunks lie apart on each
+    /// axis.
+    face_spacing: Vec3,
+}
+
+impl WalkedRay {
+    fn new(origin: Vec3, direction: Vec3) -> Self {
+        let inverse = direction.recip();
+        let high = direction.cmpgt(Vec3::ZERO);
+        // A component too small to have a finite reciprocal counts as no
+        // movement at all.
+        let moving = inverse.is_finite_mask();
+        Self {
+            origin,
+            direction,
+            inverse,
+            high,
+            high_bits: high.bitmask(),
+            moving,
+            step: IVec3::select(high, IVec3::ONE, IVec3::NEG_ONE),
+            face_spacing: Vec3::select(
+                moving,
+                CHUNK_SIZE_F * inverse.abs(),
+                Vec3::INFINITY,
+            ),
+        }
+    }
+
+    /// How far along the ray it reaches the plane of `sides` on each axis,
+    /// in voxels. The ray never reaches a plane on an axis it doesn't move
+    /// along.
+    #[inline]
+    fn faces(&self, sides: IVec3) -> Vec3 {
+        Vec3::select(
+            self.moving,
+            (sides.as_vec3() - self.origin) * self.inverse,
+            Vec3::INFINITY,
+        )
+    }
+
+    /// How far along the ray it leaves the level-0 chunk at `chunk_position`
+    /// by the face it heads for on each axis.
+    #[inline]
+    fn next_faces(&self, chunk_position: IVec3) -> Vec3 {
+        self.faces((chunk_position + IVec3::from(self.high)) * CHUNK_SIZE_I)
+    }
+
+    /// The nearest of the faces the ray reaches at `faces`, as the distance
+    /// along the ray and the face. Where it reaches two at once, the face of
+    /// the lower axis is nearest.
+    #[inline]
+    fn nearest(&self, faces: Vec3) -> (f32, Face) {
+        let y_first = usize::from(faces.y < faces.x);
+        let t_xy = faces.x.min(faces.y);
+        let z_first = usize::from(faces.z < t_xy);
+        let axis = y_first + z_first * (2 - y_first);
+        let high = self.high_bits >> axis & 1 == 1;
+        (t_xy.min(faces.z), Face::new(axis, high))
+    }
+}
+
+/// True along `axis` and false along the other two.
+#[inline]
+fn axis_mask(axis: usize) -> BVec3 {
+    BVec3::new(axis == 0, axis == 1, axis == 2)
+}
+
+/// The component of `v` along `axis`, picked with a mask rather than by
+/// indexing, which branches on the axis.
+#[inline]
+fn component(v: IVec3, axis: usize) -> i32 {
+    (v * IVec3::from(axis_mask(axis))).element_sum()
+}
+
 /// The level-0 chunk of the chunk at `key` nearest to `chunk_position`.
+#[inline]
 fn nearest_chunk(key: ChunkKey, chunk_position: IVec3) -> IVec3 {
     // A level-0 chunk is its own nearest chunk. This runs for every existing
     // chunk every frame, so it skips the clamp there.
@@ -1137,6 +1599,9 @@ mod tests {
         )
     }
 
+    /// A chunk opaque in places, whose air joins every pair of faces.
+    const MIXED: Occupancy = Occupancy::Mixed(Passages::ALL);
+
     /// The key of the level-0 chunk at `position`.
     fn existing(position: IVec3) -> ChunkKey {
         ChunkKey::new(position, 0)
@@ -1232,6 +1697,7 @@ mod tests {
             occupied.keys().copied(),
             occupied,
             wanted,
+            &mut RayPoints::default(),
             &mut StdRng::seed_from_u64(1),
         )
     }
@@ -1527,7 +1993,7 @@ mod tests {
 
         for (occupancy, walks_through) in [
             (Occupancy::Open, true),
-            (Occupancy::Mixed, true),
+            (MIXED, true),
             (Occupancy::Opaque, false),
             (Occupancy::Unpublished, false),
         ] {
@@ -1544,6 +2010,309 @@ mod tests {
         }
     }
 
+    /// The level-0 chunks a segment passes through before its end, sampled
+    /// every hundredth of a voxel. A segment that only clips a chunk can pass
+    /// between samples.
+    fn sampled_chunks(origin: Vec3, direction: Vec3, length: f32) -> HashSet<IVec3> {
+        let samples = (length * 100.0) as usize;
+        (0..samples)
+            .map(|i| {
+                let point = origin + direction * (length * i as f32 / samples as f32);
+                chunk_containing(point.floor().as_ivec3())
+            })
+            .collect()
+    }
+
+    /// Random segments from points in the chunk at `C`, then segments along
+    /// axes and diagonals from its corner.
+    fn segments(rng: &mut StdRng) -> Vec<(Vec3, Vec3)> {
+        let corner = C.as_vec3() * CHUNK_SIZE_F;
+        let mut segments: Vec<(Vec3, Vec3)> = (0..300)
+            .filter_map(|_| {
+                let mut random = || rng.random_range(-1.0..1.0f32);
+                let direction =
+                    Vec3::new(random(), random(), random()).try_normalize()?;
+                let offset = Vec3::new(random(), random(), random()) * 0.5 + 0.5;
+                Some((corner + offset * CHUNK_SIZE_F, direction))
+            })
+            .collect();
+        for direction in [
+            Vec3::X,
+            Vec3::NEG_Y,
+            Vec3::new(1.0, 1.0, 0.0).normalize(),
+            Vec3::new(-1.0, 1.0, 1.0).normalize(),
+        ] {
+            segments.push((corner, direction));
+        }
+        segments
+    }
+
+    #[test]
+    fn a_walk_visits_every_chunk_a_ray_crosses_one_face_at_a_time() {
+        let config = TestWorld::default();
+        let cameras = [camera(C, Vec3::NEG_Z)];
+        let occupied = Occupied::new();
+        let materials = MaterialTable::of_config(&config, 0);
+        let planner = Planner::new(&config, &materials, &cameras, &occupied);
+        let length = 6.0 * CHUNK_SIZE_F;
+
+        for (origin, direction) in segments(&mut StdRng::seed_from_u64(3)) {
+            let mut visited = Vec::new();
+            planner.walk(origin, direction, length, |crossing| {
+                visited.push((crossing.chunk_position, crossing.entry, crossing.exit));
+                true
+            });
+
+            assert_eq!(visited[0].1, None, "the first chunk has no entry face");
+            for pair in visited.windows(2) {
+                let ((from, _, exit), (to, entry, _)) = (pair[0], pair[1]);
+                let mut step = IVec3::ZERO;
+                step[exit.axis()] = if exit.is_high() { 1 } else { -1 };
+                assert_eq!(
+                    to - from,
+                    step,
+                    "the walk from {origin} along {direction} left {from} by {exit:?} for {to}"
+                );
+                assert_eq!(
+                    entry,
+                    Some(exit.opposite()),
+                    "the walk entered {to} by {entry:?}"
+                );
+            }
+            let visited: HashSet<IVec3> =
+                visited.into_iter().map(|(chunk, _, _)| chunk).collect();
+            for chunk in sampled_chunks(origin, direction, length) {
+                assert!(
+                    visited.contains(&chunk),
+                    "the walk from {origin} along {direction} missed {chunk}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_walk_crosses_coarse_chunks_whole() {
+        let config = TestWorld {
+            spawning_distance: 12,
+            lod_bands: vec![(2, 0), (4, 1)],
+            far_lod: 2,
+            ..default()
+        };
+        let cameras = [camera(C, Vec3::NEG_Z)];
+        let occupied = Occupied::new();
+        let materials = MaterialTable::of_config(&config, 0);
+        let planner = Planner::new(&config, &materials, &cameras, &occupied);
+        let length = 12.0 * CHUNK_SIZE_F;
+
+        for (origin, direction) in segments(&mut StdRng::seed_from_u64(4)) {
+            let mut visited = Vec::new();
+            planner.walk(origin, direction, length, |crossing| {
+                visited.push(crossing.key);
+                true
+            });
+
+            assert!(
+                visited.iter().any(|key| key.lod_level == 2),
+                "the walk from {origin} along {direction} met no level-2 chunk"
+            );
+            for chunk in sampled_chunks(origin, direction, length) {
+                assert!(
+                    visited
+                        .iter()
+                        .any(|key| ChunkKey::containing_chunk(chunk, key.lod_level)
+                            == *key),
+                    "the walk from {origin} along {direction} missed {chunk}"
+                );
+            }
+        }
+    }
+
+    /// The six faces of a chunk: `-x`, `+x`, `-y`, `+y`, `-z` and `+z`.
+    const FACES: [Face; 6] = [Face(0), Face(1), Face(2), Face(3), Face(4), Face(5)];
+
+    #[test]
+    fn rays_leave_a_chunk_solid_in_places_only_by_a_face_its_air_joins_to_the_one_they_came_in_by(
+    ) {
+        let config = TestWorld {
+            spawning_distance: 4,
+            spawn_in_view: true,
+            ..default()
+        };
+        let ahead = C + IVec3::new(0, 0, -2);
+        let behind_it = C + IVec3::new(0, 0, -3);
+        // The camera looks along -z from the middle of its chunk, so every ray
+        // that reaches the chunk behind enters the chunk ahead by its +z face
+        // and leaves it by its -z face.
+        let [low_x, high_x, low_y, high_y, low_z, high_z] = FACES;
+
+        for (passages, walks_through) in [
+            (Passages::touching(&[high_z, low_z]), true),
+            (Passages::ALL, true),
+            (
+                Passages::touching(&[high_z, low_x, high_x, low_y, high_y]),
+                false,
+            ),
+            (Passages::touching(&[low_x, low_z]), false),
+        ] {
+            let mut occupied = air_around(C);
+            occupied.insert(existing(ahead), Occupancy::Mixed(passages));
+
+            let plan = plan_with(&config, &[camera(C, Vec3::NEG_Z)], &occupied);
+
+            assert_eq!(
+                spawned(&plan).contains(&behind_it),
+                walks_through,
+                "the chunk behind a chunk with {passages:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_ray_points_of_a_camera_spread_evenly_and_carry_on_from_plan_to_plan() {
+        let mut points = RayPoints::default();
+        let mut first = Vec::new();
+        for i in 0..100 {
+            first.push(points.next(0));
+            if i % 3 == 0 {
+                points.next(1);
+            }
+        }
+
+        // The rays of another camera don't move this camera on.
+        let mut alone = RayPoints::default();
+        let first_alone: Vec<_> = (0..100).map(|_| alone.next(0)).collect();
+        assert_eq!(first, first_alone);
+        // Each cell of a 5 by 5 grid over the viewport holds about as many of
+        // the first 100 points as the others.
+        let mut cells = [0; 25];
+        for point in &first {
+            let cell = (point * 5.0).as_uvec2().min(UVec2::splat(4));
+            cells[(cell.x + 5 * cell.y) as usize] += 1;
+        }
+        assert!(
+            cells.iter().all(|&count| (2..=6).contains(&count)),
+            "{cells:?}"
+        );
+        // The next plan carries on where this one stopped.
+        assert_eq!(points.next(0), r2_point(100));
+        // Points far into the sequence still differ from their neighbours.
+        let late = 1 << 40;
+        assert!(r2_point(late).distance(r2_point(late + 1)) > 0.1);
+    }
+
+    /// The chunks a ray from the camera at `C` through `point` queues, and how
+    /// many it counts as found.
+    fn queued_by_ray(
+        config: &TestWorld,
+        occupied: &Occupied,
+        point: Vec2,
+    ) -> (Vec<ChunkKey>, usize) {
+        let cameras = [camera(C, Vec3::NEG_Z)];
+        let materials = MaterialTable::of_config(config, 0);
+        let planner = Planner::new(config, &materials, &cameras, occupied);
+        let mut queue = VecDeque::new();
+        let found = planner.queue_chunks_intersecting_ray_from_point(
+            &cameras[0],
+            point,
+            &mut queue,
+            &mut HashSet::new(),
+        );
+        (queue.into(), found)
+    }
+
+    /// `config`, and `config` with every missing chunk hinted to be glass,
+    /// which a ray sees through.
+    fn with_and_without_glass_hints(config: TestWorld) -> [TestWorld; 2] {
+        let glass = TestWorld {
+            hint_elsewhere: FillHint::Uniform(WorldVoxel::Solid(GLASS)),
+            translucent: vec![(GLASS, Translucency::blended())],
+            ..config.clone()
+        };
+        [config, glass]
+    }
+
+    #[test]
+    fn a_ray_counts_no_chunk_beyond_the_spawning_distance() {
+        // Near enough that a ray through a corner of the viewport crosses a
+        // chunk beyond the spawning distance before it ends.
+        let config = TestWorld {
+            spawning_distance: 2,
+            ..default()
+        };
+        let distance = config.spawning_distance as i32;
+        // Air out to the spawning distance, and nothing beyond.
+        let occupied = level_0(within(C, distance), Occupancy::Open);
+        let cameras = [camera(C, Vec3::NEG_Z)];
+        let materials = MaterialTable::of_config(&config, 0);
+        let planner = Planner::new(&config, &materials, &cameras, &occupied);
+        let length = (distance * CHUNK_SIZE_I) as f32;
+        let corner = [Vec2::ZERO, Vec2::new(1280.0, 0.0), Vec2::new(0.0, 720.0)]
+            .into_iter()
+            .find(|&point| {
+                let ray = cameras[0].viewport_ray(point).unwrap();
+                let mut beyond = false;
+                planner.walk(ray.origin, *ray.direction, length, |crossing| {
+                    beyond |=
+                        crossing.chunk_position.distance_squared(C) > distance.pow(2);
+                    true
+                });
+                beyond
+            })
+            .expect("a ray through a corner crosses a chunk beyond the distance");
+
+        for config in with_and_without_glass_hints(config) {
+            let (queued, found) = queued_by_ray(&config, &occupied, corner);
+
+            assert_eq!(
+                (queued, found),
+                (Vec::new(), 0),
+                "hinted {:?}",
+                config.hint_elsewhere
+            );
+        }
+    }
+
+    #[test]
+    fn where_only_chunks_in_view_spawn_a_ray_counts_no_chunk_out_of_view() {
+        // A point far to the left of the viewport, whose ray crosses only
+        // chunks out of view past the air around the camera.
+        let point = Vec2::new(-2000.0, 360.0);
+        let occupied = air_around(C);
+
+        for anywhere in with_and_without_glass_hints(default()) {
+            let in_view = TestWorld {
+                spawn_in_view: true,
+                ..anywhere.clone()
+            };
+            let (queued, found) = queued_by_ray(&in_view, &occupied, point);
+            let (queued_anywhere, _) = queued_by_ray(&anywhere, &occupied, point);
+
+            let hint = anywhere.hint_elsewhere;
+            assert_eq!((queued, found), (Vec::new(), 0), "hinted {hint:?}");
+            assert!(
+                !queued_anywhere.is_empty(),
+                "the ray reaches no missing chunk, hinted {hint:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_chunk_a_ray_starts_in_lets_it_out_by_any_face() {
+        let config = TestWorld {
+            spawning_distance: 4,
+            spawn_in_view: true,
+            ..default()
+        };
+        let mut occupied = air_around(C);
+        occupied.insert(existing(C), Occupancy::Mixed(Passages::NONE));
+
+        let plan = plan_with(&config, &[camera(C, Vec3::NEG_Z)], &occupied);
+
+        // Outside the protected radius, so only a ray out of the camera chunk
+        // spawns it.
+        assert!(spawned(&plan).contains(&(C + IVec3::new(0, 0, -2))));
+    }
+
     #[test]
     fn rays_spawn_two_chunks_past_the_published_ones_and_one_past_a_solid_one() {
         let config = TestWorld {
@@ -1554,11 +2323,9 @@ mod tests {
         let ahead = |distance: i32| C + IVec3::new(0, 0, -distance);
 
         // What is two chunks ahead, and how far ahead the farthest spawn is.
-        for (occupancy, farthest) in [
-            (Occupancy::Missing, 3),
-            (Occupancy::Open, 4),
-            (Occupancy::Mixed, 3),
-        ] {
+        for (occupancy, farthest) in
+            [(Occupancy::Missing, 3), (Occupancy::Open, 4), (MIXED, 3)]
+        {
             let mut occupied = air_around(C);
             if occupancy != Occupancy::Missing {
                 occupied.insert(existing(ahead(2)), occupancy);
@@ -1736,6 +2503,7 @@ mod tests {
             occupied.keys().copied(),
             &lookup,
             0,
+            &mut RayPoints::default(),
             &mut StdRng::seed_from_u64(1),
         );
 
@@ -1827,10 +2595,7 @@ mod tests {
         let parent = ChunkKey::new(C + IVec3::new(2, 0, 0), 1);
         let children: Vec<_> = parent.children().collect();
 
-        let occupied: Occupied = children
-            .iter()
-            .map(|child| (*child, Occupancy::Mixed))
-            .collect();
+        let occupied: Occupied = children.iter().map(|child| (*child, MIXED)).collect();
         let plan = plan_with(&config, &[camera(C, Vec3::NEG_Z)], &occupied);
 
         assert!(!plan.spawn.contains(&parent), "spawned {:?}", plan.spawn);
@@ -2034,7 +2799,7 @@ mod tests {
         assert!(plan.retire.is_empty(), "retired {:?}", plan.retire);
 
         // Every child is published.
-        occupied.insert(children[3], Occupancy::Mixed);
+        occupied.insert(children[3], MIXED);
         let plan = plan_with(&config, &[camera(C, Vec3::NEG_Z)], &occupied);
         assert_eq!(plan.retire, vec![parent]);
     }
@@ -2097,9 +2862,8 @@ mod tests {
         // now wanted around it. The level-1 chunks cover their parent, but the
         // parent doesn't cover the level-1 chunk around the camera, since the
         // policy wants neither.
-        let mut occupied: Occupied =
-            parent.children().map(|k| (k, Occupancy::Mixed)).collect();
-        occupied.insert(parent, Occupancy::Mixed);
+        let mut occupied: Occupied = parent.children().map(|k| (k, MIXED)).collect();
+        occupied.insert(parent, MIXED);
 
         let is_covered = |occupied: &Occupied, position: IVec3| {
             (0..=MAX_LOD_LEVEL).any(|lod_level| {
@@ -2135,7 +2899,7 @@ mod tests {
                 }
             }
             for key in unpublished.drain(..) {
-                occupied.insert(key, Occupancy::Mixed);
+                occupied.insert(key, MIXED);
             }
             for key in plan.spawn {
                 occupied.insert(key, Occupancy::Unpublished);
@@ -2198,6 +2962,7 @@ mod tests {
             occupied.keys().copied().filter(|key| *key != retiring),
             &lookup,
             0,
+            &mut RayPoints::default(),
             &mut StdRng::seed_from_u64(1),
         )
     }
@@ -2209,11 +2974,9 @@ mod tests {
             ..default()
         };
         let parent = parent_at_c();
-        let mut occupied: Occupied = parent
-            .children()
-            .map(|child| (child, Occupancy::Mixed))
-            .collect();
-        occupied.insert(parent, Occupancy::Mixed);
+        let mut occupied: Occupied =
+            parent.children().map(|child| (child, MIXED)).collect();
+        occupied.insert(parent, MIXED);
 
         let plan = plan_with_retiring(&config, &occupied, parent);
 
@@ -2225,11 +2988,9 @@ mod tests {
         let config = two_levels();
         let parent = parent_at_c();
         let children: Vec<_> = parent.children().collect();
-        let mut occupied: Occupied = children
-            .iter()
-            .map(|child| (*child, Occupancy::Mixed))
-            .collect();
-        occupied.insert(parent, Occupancy::Mixed);
+        let mut occupied: Occupied =
+            children.iter().map(|child| (*child, MIXED)).collect();
+        occupied.insert(parent, MIXED);
 
         let plan = plan_with_retiring(&config, &occupied, children[0]);
 
@@ -2262,18 +3023,31 @@ mod tests {
         )
     }
 
-    /// Air above row 11, a surface in it, and solid below it, except for the
-    /// shaft of chunks in `opening`, which have air in them.
-    fn surface_with_opening(key: ChunkKey, opening: Option<IVec2>) -> Occupancy {
+    /// Air above row 11, a surface in it, and chunks that are `below` under
+    /// it, except for the shaft of chunks in `opening`, whose air joins every
+    /// face.
+    fn surface_with_opening(
+        key: ChunkKey,
+        opening: Option<IVec2>,
+        below: Occupancy,
+    ) -> Occupancy {
         let in_opening = opening
             .is_some_and(|opening| key.lod_level == 0 && key.position.xz() == opening);
         if key.position.y >= 12 {
             Occupancy::Open
         } else if key.position.y + key.extent() <= 11 && !in_opening {
-            Occupancy::Opaque
+            below
         } else {
-            Occupancy::Mixed
+            MIXED
         }
+    }
+
+    /// What lies under the surface: opaque chunks, and chunks whose air runs
+    /// along their top, out to their sides but not down to their bottom.
+    fn below_the_surface() -> [Occupancy; 2] {
+        let [low_x, high_x, _, high_y, low_z, high_z] = FACES;
+        let sealed = Passages::touching(&[high_y, low_x, high_x, low_z, high_z]);
+        [Occupancy::Opaque, Occupancy::Mixed(sealed)]
     }
 
     /// Plans `frames` frames in which every spawned chunk publishes at once and
@@ -2284,9 +3058,11 @@ mod tests {
         coarse: ChunkKey,
         cameras: &[CameraSnapshot],
         opening: Option<IVec2>,
+        below: Occupancy,
         frames: usize,
     ) -> Option<usize> {
         let config = near_level_0_in_view();
+        let mut points = RayPoints::default();
         let mut rng = StdRng::seed_from_u64(7);
         for frame in 0..frames {
             let keys: Vec<_> = occupied.keys().copied().collect();
@@ -2297,10 +3073,11 @@ mod tests {
                 keys,
                 &*occupied,
                 1000,
+                &mut points,
                 &mut rng,
             );
             for key in plan.spawn {
-                occupied.insert(key, surface_with_opening(key, opening));
+                occupied.insert(key, surface_with_opening(key, opening, below));
             }
             let retired = plan.retire.contains(&coarse);
             for key in plan.retire {
@@ -2316,80 +3093,104 @@ mod tests {
     #[test]
     fn a_coarse_chunk_retires_without_waiting_for_finer_chunks_hidden_behind_solid_ones()
     {
-        let (coarse, camera) = chunk_below_camera();
-        let cameras = [camera];
-        let mut occupied: Occupied = [(coarse, surface_with_opening(coarse, None))]
-            .into_iter()
-            .collect();
+        for below in below_the_surface() {
+            let (coarse, camera) = chunk_below_camera();
+            let cameras = [camera];
+            let mut occupied: Occupied =
+                [(coarse, surface_with_opening(coarse, None, below))]
+                    .into_iter()
+                    .collect();
 
-        let retired = run_until_retired(&mut occupied, coarse, &cameras, None, 400);
+            let retired =
+                run_until_retired(&mut occupied, coarse, &cameras, None, below, 400);
 
-        assert!(retired.is_some(), "the coarse chunk never retired");
-        let row = |y: i32| {
-            (8..12)
-                .flat_map(|x| (8..12).map(move |z| IVec3::new(x, y, z)))
-                .filter(|&position| occupied.contains_key(&existing(position)))
-                .count()
-        };
-        assert_eq!(row(11), 16, "the surface is published at level 0");
-        assert_eq!(row(9), 0, "no chunk is spawned behind the solid row");
-
-        // With the camera still, the chunks have settled.
-        let config = near_level_0_in_view();
-        let mut rng = StdRng::seed_from_u64(8);
-        for _ in 0..50 {
-            let keys: Vec<_> = occupied.keys().copied().collect();
-            let plan = plan(
-                &config,
-                &MaterialTable::of_config(&config, 0),
-                &cameras,
-                keys,
-                &occupied,
-                1000,
-                &mut rng,
-            );
-            assert!(plan.retire.is_empty(), "retired {:?}", plan.retire);
             assert!(
-                !plan.spawn.contains(&coarse),
-                "the coarse chunk spawned again"
+                retired.is_some(),
+                "the coarse chunk over {below:?} never retired"
             );
-            for key in plan.spawn {
-                assert!(key.position.y >= 10, "{key} spawned behind the solid row");
-                occupied.insert(key, surface_with_opening(key, None));
+            let row = |y: i32| {
+                (8..12)
+                    .flat_map(|x| (8..12).map(move |z| IVec3::new(x, y, z)))
+                    .filter(|&position| occupied.contains_key(&existing(position)))
+                    .count()
+            };
+            assert_eq!(row(11), 16, "the surface is published at level 0");
+            assert_eq!(row(9), 0, "a chunk is spawned behind a row of {below:?}");
+
+            // With the camera still, the chunks have settled.
+            let config = near_level_0_in_view();
+            let mut points = RayPoints::default();
+            let mut rng = StdRng::seed_from_u64(8);
+            for _ in 0..50 {
+                let keys: Vec<_> = occupied.keys().copied().collect();
+                let plan = plan(
+                    &config,
+                    &MaterialTable::of_config(&config, 0),
+                    &cameras,
+                    keys,
+                    &occupied,
+                    1000,
+                    &mut points,
+                    &mut rng,
+                );
+                assert!(plan.retire.is_empty(), "retired {:?}", plan.retire);
+                assert!(
+                    !plan.spawn.contains(&coarse),
+                    "the coarse chunk over {below:?} spawned again"
+                );
+                for key in plan.spawn {
+                    assert!(
+                        key.position.y >= 10,
+                        "{key} spawned behind a row of {below:?}"
+                    );
+                    occupied.insert(key, surface_with_opening(key, None, below));
+                }
             }
         }
     }
 
     #[test]
     fn a_coarse_chunk_waits_for_finer_chunks_seen_through_an_opening_in_the_solid_ones() {
-        let (coarse, camera) = chunk_below_camera();
-        let cameras = [camera];
-        let opening = IVec2::new(10, 10);
-        let below_opening = existing(IVec3::new(10, 9, 10));
-        // Rows 10 and 11 are published, with the opening in row 10.
-        let mut occupied: Occupied = [(coarse, Occupancy::Mixed)].into_iter().collect();
-        for y in 10..12 {
-            for x in 8..12 {
-                for z in 8..12 {
-                    let key = existing(IVec3::new(x, y, z));
-                    occupied.insert(key, surface_with_opening(key, Some(opening)));
+        for below in below_the_surface() {
+            let (coarse, camera) = chunk_below_camera();
+            let cameras = [camera];
+            let opening = IVec2::new(10, 10);
+            let below_opening = existing(IVec3::new(10, 9, 10));
+            // Rows 10 and 11 are published, with the opening in row 10.
+            let mut occupied: Occupied = [(coarse, MIXED)].into_iter().collect();
+            for y in 10..12 {
+                for x in 8..12 {
+                    for z in 8..12 {
+                        let key = existing(IVec3::new(x, y, z));
+                        occupied
+                            .insert(key, surface_with_opening(key, Some(opening), below));
+                    }
                 }
             }
+
+            let plan_now = plan_with(&near_level_0_in_view(), &cameras, &occupied);
+            assert!(
+                !plan_now.retire.contains(&coarse),
+                "retired with a chunk visible through the opening in {below:?} still missing"
+            );
+
+            let retired = run_until_retired(
+                &mut occupied,
+                coarse,
+                &cameras,
+                Some(opening),
+                below,
+                400,
+            );
+            assert!(
+                retired.is_some(),
+                "the coarse chunk over {below:?} never retired"
+            );
+            assert!(
+                occupied.contains_key(&below_opening),
+                "the coarse chunk retired before the chunk below the opening in {below:?} spawned"
+            );
         }
-
-        let plan_now = plan_with(&near_level_0_in_view(), &cameras, &occupied);
-        assert!(
-            !plan_now.retire.contains(&coarse),
-            "retired with a chunk visible through the opening still missing"
-        );
-
-        let retired =
-            run_until_retired(&mut occupied, coarse, &cameras, Some(opening), 400);
-        assert!(retired.is_some(), "the coarse chunk never retired");
-        assert!(
-            occupied.contains_key(&below_opening),
-            "the coarse chunk retired before the chunk below the opening spawned"
-        );
     }
 
     #[test]
@@ -2406,7 +3207,7 @@ mod tests {
             .map(|position| (existing(position), Occupancy::Opaque))
             .collect();
         occupied.remove(&missing);
-        occupied.insert(parent, Occupancy::Mixed);
+        occupied.insert(parent, MIXED);
 
         let plan = plan_with(&config, &[camera(C, Vec3::NEG_Z)], &occupied);
 
@@ -2428,7 +3229,7 @@ mod tests {
         // the camera, and the parent wanted in their place missing.
         let parent = ChunkKey::new(IVec3::new(10, 10, 8), 1);
         let child = parent.children().next().unwrap();
-        let mut occupied: Occupied = [(child, Occupancy::Mixed)].into_iter().collect();
+        let mut occupied: Occupied = [(child, MIXED)].into_iter().collect();
         for x in (0..20).step_by(2) {
             for y in (0..20).step_by(2) {
                 occupied
@@ -2455,10 +3256,8 @@ mod tests {
         let children: Vec<_> = parent.children().collect();
 
         // The level-0 chunks are published; level 1 is wanted everywhere.
-        let mut occupied: Occupied = children
-            .iter()
-            .map(|child| (*child, Occupancy::Mixed))
-            .collect();
+        let mut occupied: Occupied =
+            children.iter().map(|child| (*child, MIXED)).collect();
         let plan = plan_with(&config, &[camera(C, Vec3::NEG_Z)], &occupied);
         assert!(plan.spawn.contains(&parent), "spawned {:?}", plan.spawn);
         assert!(plan.retire.is_empty(), "retired {:?}", plan.retire);
@@ -2467,7 +3266,7 @@ mod tests {
         let plan = plan_with(&config, &[camera(C, Vec3::NEG_Z)], &occupied);
         assert!(plan.retire.is_empty(), "retired {:?}", plan.retire);
 
-        occupied.insert(parent, Occupancy::Mixed);
+        occupied.insert(parent, MIXED);
         let plan = plan_with(&config, &[camera(C, Vec3::NEG_Z)], &occupied);
         let retired: HashSet<_> = plan.retire.iter().copied().collect();
         assert_eq!(retired, children.iter().copied().collect());

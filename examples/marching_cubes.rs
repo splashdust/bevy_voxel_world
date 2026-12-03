@@ -56,6 +56,13 @@ impl VoxelWorldConfig for MainWorld {
         Box::new(move |_chunk_pos, _lod, _previous| get_voxel_fn())
     }
 
+    // Marching cubes draws its surface between voxel samples, so air can show
+    // between voxels that share only an edge or a corner. Spawning rays then
+    // have to see through such gaps too.
+    fn spawning_ray_passage(&self) -> RayPassage {
+        RayPassage::CornerJoined
+    }
+
     // The texture index mapper is only used by the default material, which
     // this example replaces with a plain `StandardMaterial` and vertex colours.
     fn texture_index_mapper(

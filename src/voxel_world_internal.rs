@@ -21,7 +21,7 @@ use crate::{
     meshing::FaceGroup,
     plugin::WorldMaterial,
     pool_budget::PoolBudget,
-    streaming_policy::{self, CameraSnapshot, ChunkLookup, Occupancy},
+    streaming_policy::{self, CameraSnapshot, ChunkLookup, Occupancy, RayPoints},
     translucency::TranslucentLook,
     voxel_edits::{CommittedEdits, VoxelEdits},
     voxel_material::LoadingTexture,
@@ -43,13 +43,12 @@ struct Chunks<'a, C: VoxelWorldConfig> {
 }
 
 impl<C: VoxelWorldConfig> Chunks<'_, C> {
-    /// The occupancy of a chunk that exists. Data left by a despawned chunk at
-    /// the same key doesn't count as published.
-    fn published(&self, key: ChunkKey) -> Occupancy {
-        let entity = self.index.get(key);
+    /// The occupancy of the chunk at `key`, which exists as `entity`. Data left
+    /// by a despawned chunk at the same key doesn't count as published.
+    fn published(&self, key: ChunkKey, entity: Entity) -> Occupancy {
         self.chunk_map
             .get(&key)
-            .filter(|data| Some(data.entity) == entity)
+            .filter(|data| data.entity == entity)
             .map_or(Occupancy::Unpublished, Occupancy::of_data)
     }
 }
@@ -57,14 +56,16 @@ impl<C: VoxelWorldConfig> Chunks<'_, C> {
 impl<C: VoxelWorldConfig> ChunkLookup for Chunks<'_, C> {
     fn covering(&self, chunk_position: IVec3) -> Option<(ChunkKey, Occupancy)> {
         let key = self.index.covering_chunk(chunk_position)?;
-        Some((key, self.published(key)))
+        Some((key, self.occupancy(key)))
     }
 
+    // Spawning rays ask this of every chunk they cross, so it looks the chunk
+    // up in the index once, for its entity, rather than asking first whether
+    // the index holds it.
     fn occupancy(&self, key: ChunkKey) -> Occupancy {
-        if !self.index.contains(key) {
-            return Occupancy::Missing;
-        }
-        self.published(key)
+        self.index
+            .get(key)
+            .map_or(Occupancy::Missing, |entity| self.published(key, entity))
     }
 
     fn is_retiring(&self, key: ChunkKey) -> bool {
@@ -180,6 +181,9 @@ where
     }
 
     /// Plans this frame's spawns and retirements, and requests them.
+    ///
+    /// `ray_points` carries where the spawning rays of each camera go from one
+    /// frame to the next, so that each frame fills the gaps the last one left.
     #[allow(clippy::too_many_arguments)]
     pub fn stream_chunks(
         mut requests: ResMut<ChunkRequests<C>>,
@@ -192,6 +196,7 @@ where
         configuration: Res<C>,
         materials: Res<WorldMaterials<C>>,
         camera_info: CameraInfo<C>,
+        mut ray_points: Local<RayPoints>,
     ) {
         #[cfg(feature = "trace")]
         let _span = bevy::log::info_span!("stream_chunks").entered();
@@ -238,6 +243,7 @@ where
             &lookup,
             budget
                 .spawn_budget(configuration.max_active_chunk_threads(), index.waiting()),
+            &mut ray_points,
             &mut rand::rng(),
         );
         let root = configuration
