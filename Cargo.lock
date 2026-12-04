@@ -2012,7 +2012,7 @@ dependencies = [
 
 [[package]]
 name = "bevy_voxel_world"
-version = "0.19.3"
+version = "0.20.0"
 dependencies = [
  "ahash",
  "avian3d",
