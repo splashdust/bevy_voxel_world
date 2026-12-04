@@ -129,6 +129,169 @@ Behold, noise hills with snowy peaks!
 
 <img alt="Snowy noise hills" src="img/noise_hills.png" />
 
+## Mixing noise
+
+To make our landscape a little bit more interesting, we can mix multiple layers of noise. Let's add some caves!
+
+To do this, we'll just set up another instance of noise in a separate struct:
+
+```rust
+struct ChunkCaveNoise {
+    min: IVec3,        // The world position of the first voxel in the (padded) chunk
+    density: Vec<f32>, // One noise value per voxel, PADDED_SIZE^3 of them
+}
+
+impl ChunkCaveNoise {
+    fn new(chunk_pos: IVec3) -> Self {
+        // Same padding trick as the heightmap, but in all three axes
+        let min = chunk_pos * CHUNK_SIZE_I - 1;
+
+        let density = Grid::<3>::new(PADDED_SIZE, PADDED_SIZE, PADDED_SIZE)
+            .sample_position(min.x as f64, min.y as f64, min.z as f64)
+            // Use a different seed than the heightmap, otherwise the caves
+            // would line up suspiciously well with the hills
+            .seed(5678)
+            .builder::<Fbm, Perlin>()
+            .octaves(3)
+            .frequency(1.0 / 16.0) // Controls how big the caves become
+            .build();
+
+        Self { min, density }
+    }
+
+    fn is_cave(&self, pos: IVec3) -> bool {
+        let g = (pos - self.min).as_uvec3();
+        let (gx, gy, gz) = (g.x as usize, g.y as usize, g.z as usize);
+
+        // The 3D grid is laid out with x changing fastest, then y, then z
+        let index = (gz * PADDED_SIZE + gy) * PADDED_SIZE + gx;
+        self.density[index] > 0.1 // The threshold for a cave. Higher = fewer caves, lower = swiss cheese
+    }
+}
+```
+
+Now we can use it in the lookup delegate:
+
+```rust
+// Create the cave noise in the same place as the heightmap
+let caves = ChunkCaveNoise::new(chunk_pos);
+
+// then, in the voxel closure:
+if caves.is_cave(pos) {
+    return WorldVoxel::Air;
+}
+// ... then rest of the cases as before
+```
+
+Now your landscape should be pocked with caves!
+
+However, it still looks a bit off. The rocky "mountains" sit on top of the dirt, and the caves are pits in the dirt. That doesn't look very natural at all!
+
+To improve slighty on this, let's add a third layer of noise: Bedrock.
+
+The bedrock will be the hilly part of our terrain, so that the mountains continue downwards below the dirt line, and the dirt sit on top of the bedrock, like topsoil.
+
+Since the bedrock is just another layer of heightmap, we can reuse the same implementation as before. We just need to make the instances a bit more configurable.
+
+So let's add some parameters:
+
+```rust
+struct ChunkHeightmap {
+    min: IVec2,
+    heights: Vec<f32>,
+    terrain_height: f32 // to control the height
+}
+
+// Then in the constructor:
+fn new(chunk_pos: IVec3, freq: f32, terrain_height: f32) -> Self {
+    // ...
+    .frequency(freq) // Now we set frequency from the param
+    // ...
+
+    // And add the height value to the costructed struct
+    Self { min, heights, terrain_height }
+}
+
+// And in the height_at function:
+fn height_at(&self, x: i32, z: i32) -> f32 {
+    // ...
+    self.heights[gz * PADDED_SIZE + gx] * self.terrain_height
+}
+```
+
+Allright, now we've got a more configurable heightmap noise. Let's use it to create a (somewhat) more natural looking world!
+
+We'll set up three layers of noise now, the bedrock, the topsoil and the caves. Then we update the voxel closure to sample each to figure out what kind of voxel should be returned.
+
+```rust
+fn voxel_lookup_delegate(&self) -> VoxelLookupDelegate<Self::MaterialIndex> {
+    Box::new(move |chunk_pos, _lod, _previous| {
+        // First layer: the bedrock. 48 voxels high
+        let bedrock = ChunkHeightmap::new(chunk_pos, 1.0 / 128.0, 48.0);
+
+        // Second layer: the topsoil. 16 voxels high, a lot flatter
+        // than the bedrock. It's also using a lower frequency value, so
+        // that it comes out smoother than the rocky hills.
+        let topsoil = ChunkHeightmap::new(chunk_pos, 1.0 / 256.0, 16.0);
+
+        // Third layer: 3D noise for caves.
+        let caves = ChunkCaveNoise::new(chunk_pos);
+
+        Box::new(move |pos: IVec3, _previous| {
+            // Now we can collect samples from both height maps
+            let bedrock_h = bedrock.height_at(pos.x, pos.z);
+            let topsoil_h = topsoil.height_at(pos.x, pos.z) + 4.0; // Raise topsoil a bit
+    
+            // We also need slightly more complex logic to work out the terrain layers,
+            // so we'll store the return value in a mutable variable along the way
+            let mut return_voxel = WorldVoxel::Unset;
+
+            // Then we'll handle each layer separately.
+            
+            // First, the bedrock. Everything below `bedrock_h` gets set to bedrock
+            if (pos.y as f32) < bedrock_h {
+                // Then we use the same logic as before to add the snow to the peaks.
+                return_voxel = if pos.y > 16 {
+                    WorldVoxel::Solid(MyWorldMaterial::Snow)
+                } else if pos.y > 12 {
+                    WorldVoxel::Solid(MyWorldMaterial::SnowyStone)
+                } else {
+                    WorldVoxel::Solid(MyWorldMaterial::Stone)
+                }
+            }
+
+            // Second, the topsoil. Everything below `topsoil_h`, but only if it's
+            // not already occupied by the bedrock.
+            if (pos.y as f32) < topsoil_h && return_voxel.is_unset() {
+                // This works out the surface layer by subtracting one
+                // voxel from the sampled height.
+                let is_sub_surface = (pos.y as f32) < topsoil_h - 1.0;
+
+                // Then we can use that to put grass on top of the soil,
+                // but not inside it.
+                return_voxel = if is_sub_surface {
+                    WorldVoxel::Solid(MyWorldMaterial::Dirt)
+                } else {
+                    WorldVoxel::Solid(MyWorldMaterial::Grass)
+                }
+            }
+
+            // And finally, we carve the caves out.
+            if caves.is_cave(pos) {
+                return_voxel = WorldVoxel::Air;
+            }
+
+            // And finally return the voxel we worked out
+            return_voxel
+        })
+    })
+}
+```
+
+And behold, noise mountains peeking out of soft grassy plains, pocked with caves!
+
+<img alt="Snowy bedrock hills on grassy plains" src="img/soil_hills.png" />
+
 I'll leave it to you to figure out a good camera angule to view your nice noise landscape.
 
 You can also try increasing the spawning distance. Put this in your config:
@@ -139,4 +302,4 @@ fn spawning_distance(&self) -> u32 {
 }
 ```
 
-Really high values here will get slow, and if you need really huge viewing distance, you'll need to use LODs (Level of Detail). We'll take a look at this in the next chapter!
+Really high values here will get slow, and if you need really huge viewing distance, you'll need to use LODs (Level of Detail). We'll cover that in a later chapter!
