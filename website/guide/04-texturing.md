@@ -2,6 +2,7 @@
 title: Texturing
 api:
   - VoxelWorldConfig
+  - VoxelLookupDelegate
 ---
 
 ## Texturing your world

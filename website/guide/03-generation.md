@@ -1,6 +1,7 @@
 ---
 title: Generating voxels
 api:
+  - VoxelWorldConfig
   - VoxelLookupDelegate
   - VoxelLookupFn
   - FillHint

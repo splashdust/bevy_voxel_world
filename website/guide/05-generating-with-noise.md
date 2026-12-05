@@ -2,6 +2,9 @@
 title: Generating with noise
 api:
   - VoxelWorldConfig
+  - WorldVoxel
+  - CHUNK_SIZE_I
+  - VoxelLookupDelegate
 ---
 
 ## Beyond sine hills
@@ -153,7 +156,7 @@ impl ChunkCaveNoise {
             .seed(5678)
             .builder::<Fbm, Perlin>()
             .octaves(3)
-            .frequency(1.0 / 16.0) // Controls how big the caves become
+            .frequency(1.0 / 32.0) // Controls how big the caves become
             .build();
 
         Self { min, density }
@@ -165,7 +168,7 @@ impl ChunkCaveNoise {
 
         // The 3D grid is laid out with x changing fastest, then y, then z
         let index = (gz * PADDED_SIZE + gy) * PADDED_SIZE + gx;
-        self.density[index] > 0.1 // The threshold for a cave. Higher = fewer caves, lower = swiss cheese
+        self.density[index] > 0.2 // The threshold for a cave. Higher = fewer caves, lower = swiss cheese
     }
 }
 ```
