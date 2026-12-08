@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+### Cheaper flood fill past fill hints
+
+With `ChunkSpawnStrategy::Close`, the flood fill that finds chunks to spawn crosses the missing chunks a `chunk_fill_hint` stands for, so as to reach the chunks past them. It used to cross every one of them within the spawning distance each frame, so its cost grew with the hinted air and rock in range. It now remembers the hinted chunks it has crossed:
+
+- While the cameras stay still, it crosses each hinted chunk once.
+- While a camera moves, it crosses a bounded number of them again each frame. Chunks the spawning rays reach still spawn as before, but other chunks past hinted ones, such as those out of view, may spawn some frames later.
+- A voxel edit floods again around the edited chunk, and a change of the world configuration or materials starts afresh.
+
 ## 0.20.0
 
 ### Sub-grids
