@@ -264,6 +264,9 @@ const IN_VIEW_CAP: std::time::Duration = std::time::Duration::from_secs(120);
 /// For scenarios whose run-to-run spread sits close to the gates.
 const MANY_RUNS: usize = 9;
 const RUNS: usize = 5;
+/// `islands_lod` streams thousands of chunks out to a spawning distance of
+/// 50 each run, then rests and flies.
+const ISLANDS_RUNS: usize = 3;
 /// `caves` samples its scene once per process and streams thousands of
 /// chunks at sky reach 30 each run.
 #[cfg(feature = "light_propagation")]
@@ -839,6 +842,135 @@ impl<const HINTED: bool, const LAMPS: usize> VoxelWorldConfig
             Vec::new()
         } else {
             lamp_emission(LAMPS)
+        }
+    }
+}
+
+/// The spawning distance of `IslandsLodWorld`, at the far end of the distances
+/// games stream at.
+const ISLANDS_LOD_SPAWNING_DISTANCE: u32 = 50;
+
+/// The distances in chunks within which a chunk of `IslandsLodWorld` is at
+/// level 0 and at level 1. Beyond the last, it is at level 2.
+const ISLANDS_LOD_LEVELS: [f32; 2] = [12.0, 25.0];
+
+/// How far past the edge of its level a chunk of `IslandsLodWorld` keeps the
+/// level, in chunks, so that a camera moving to and fro by a little doesn't
+/// change it.
+const ISLANDS_LOD_HYSTERESIS: f32 = 0.75;
+
+/// The sine terrain with the floating slabs of `IslandWorld` over it, in the
+/// levels of detail of `ISLANDS_LOD_LEVELS` out to
+/// `ISLANDS_LOD_SPAWNING_DISTANCE`, with `Close` spawning and a protected
+/// radius of 3. It is unlit, so that its frames time the chunk lifecycle
+/// alone.
+///
+/// Its fill hints declare every chunk, at any level, whose extent is all air
+/// or all rock: the air above the slabs, the air between the slabs and the
+/// terrain, and the rock below the terrain. The flood fill of `Close`
+/// spawning crosses those chunks without spawning them, so the scenarios of
+/// this world time what the flood costs where a fill hint stands for most of
+/// the chunks within the spawning distance.
+#[derive(Resource, Clone, Default)]
+struct IslandsLodWorld;
+
+/// Where the camera of `IslandsLodWorld` starts: between the terrain and the
+/// slabs, looking along +x and a little down. It has the x of `CAMERA_START`,
+/// so that `Flight` flies it on from there.
+const ISLANDS_LOD_CAMERA: CameraStart = CameraStart {
+    at: Vec3::new(CAMERA_START.x, 40.0, 16.0),
+    target: Vec3::new(400.0, 24.0, 96.0),
+};
+
+/// Whether the chunks from `min` to `min + extent`, along x or z, reach a
+/// column of the slabs of `IslandsLodWorld`. The slabs cover the first two
+/// chunks of every four.
+fn reaches_island_columns(min: i32, extent: i32) -> bool {
+    extent >= 4 || (min..min + extent).any(|chunk| chunk.rem_euclid(4) < 2)
+}
+
+impl VoxelWorldConfig for IslandsLodWorld {
+    type MaterialIndex = u8;
+    type ChunkUserBundle = ();
+
+    fn spawning_distance(&self) -> u32 {
+        ISLANDS_LOD_SPAWNING_DISTANCE
+    }
+
+    fn min_despawn_distance(&self) -> u32 {
+        3
+    }
+
+    fn chunk_spawn_strategy(&self) -> ChunkSpawnStrategy {
+        ChunkSpawnStrategy::Close
+    }
+
+    fn chunk_despawn_strategy(&self) -> ChunkDespawnStrategy {
+        ChunkDespawnStrategy::FarAway
+    }
+
+    fn voxel_lookup_delegate(&self) -> VoxelLookupDelegate<Self::MaterialIndex> {
+        let terrain = SineWorld::default().voxel_lookup_delegate();
+        Box::new(move |position, lod, previous| {
+            let mut terrain = terrain(position, lod, previous);
+            Box::new(move |pos: IVec3, previous| {
+                let island = (64..72).contains(&pos.y)
+                    && pos.x.rem_euclid(128) < 64
+                    && pos.z.rem_euclid(128) < 64;
+                if island {
+                    WorldVoxel::Solid(1)
+                } else {
+                    terrain(pos, previous)
+                }
+            })
+        })
+    }
+
+    fn chunk_lod(
+        &self,
+        chunk_position: IVec3,
+        previous_lod: Option<LodLevel>,
+        camera_position: Vec3,
+    ) -> LodLevel {
+        // The distance in chunks from the camera to the nearest point of the
+        // chunk. Each level edge moves out by `ISLANDS_LOD_HYSTERESIS` for a
+        // chunk at that level or finer, and in for a coarser one.
+        let min = chunk_position.as_vec3() * 32.0;
+        let nearest = camera_position.clamp(min, min + 32.0);
+        let distance = nearest.distance(camera_position) / 32.0;
+        let mut level = 0;
+        for (index, within) in ISLANDS_LOD_LEVELS.into_iter().enumerate() {
+            let edge = within
+                + match previous_lod {
+                    Some(previous) if previous as usize <= index => {
+                        ISLANDS_LOD_HYSTERESIS
+                    }
+                    Some(_) => -ISLANDS_LOD_HYSTERESIS,
+                    None => 0.0,
+                };
+            if distance >= edge {
+                level = index as LodLevel + 1;
+            }
+        }
+        level
+    }
+
+    fn chunk_fill_hint(&self, key: ChunkKey) -> FillHint<Self::MaterialIndex> {
+        // In chunks along y, the terrain lies in -1 and 0, and the slabs in 2.
+        let (min, extent) = (key.position, key.extent());
+        let (bottom, top) = (min.y, min.y + extent);
+        if top <= -1 {
+            return FillHint::Uniform(WorldVoxel::Solid(1));
+        }
+        let terrain = bottom < 1 && top > -1;
+        let slabs = bottom <= 2
+            && top > 2
+            && reaches_island_columns(min.x, extent)
+            && reaches_island_columns(min.z, extent);
+        if terrain || slabs {
+            FillHint::Unknown
+        } else {
+            FillHint::Uniform(WorldVoxel::Air)
         }
     }
 }
@@ -1465,6 +1597,130 @@ fn add_profiling(app: &mut App) {
 #[cfg(not(feature = "trace_tracy"))]
 fn add_profiling(_: &mut App) {}
 
+/// The time spent in the spans of a few systems of the crate, which a build
+/// with the `trace` feature times.
+///
+/// A frame time includes the time the schedule waits to wake the threads of
+/// the task pool. On macOS that wait grows when a build leaves the pool idle,
+/// so a build that does less work in a frame can show slower frames. The time
+/// within a span is the work of that system alone. Under `trace_tracy` the
+/// profiler takes the spans instead, and none of them are timed.
+#[cfg(all(feature = "trace", not(feature = "trace_tracy")))]
+mod span_times {
+    use bevy::log::{
+        tracing::{span, subscriber::set_global_default, Subscriber},
+        tracing_subscriber::{
+            layer::{Context, SubscriberExt},
+            registry::LookupSpan,
+            Layer, Registry,
+        },
+    };
+    use std::{
+        sync::atomic::{AtomicU64, Ordering},
+        time::Instant,
+    };
+
+    /// The spans timed, with the nanoseconds spent in each since it was last
+    /// taken.
+    static TIMED: [(&str, AtomicU64); 2] = [
+        ("stream_chunks", AtomicU64::new(0)),
+        ("streaming_policy_plan", AtomicU64::new(0)),
+    ];
+
+    /// When a timed span was last entered.
+    struct Entered(Instant);
+
+    struct SpanTimer;
+
+    impl<S: Subscriber + for<'a> LookupSpan<'a>> Layer<S> for SpanTimer {
+        fn on_enter(&self, id: &span::Id, ctx: Context<'_, S>) {
+            if let Some(span) = ctx.span(id) {
+                if timed(span.name()).is_some() {
+                    span.extensions_mut().replace(Entered(Instant::now()));
+                }
+            }
+        }
+
+        fn on_exit(&self, id: &span::Id, ctx: Context<'_, S>) {
+            let Some(span) = ctx.span(id) else {
+                return;
+            };
+            let Some(total) = timed(span.name()) else {
+                return;
+            };
+            let entered = span.extensions_mut().remove::<Entered>();
+            if let Some(Entered(at)) = entered {
+                total.fetch_add(at.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            }
+        }
+    }
+
+    fn timed(name: &str) -> Option<&'static AtomicU64> {
+        TIMED
+            .iter()
+            .find(|(timed, _)| *timed == name)
+            .map(|(_, total)| total)
+    }
+
+    /// Starts timing the spans, for the rest of the process.
+    pub fn install() {
+        set_global_default(Registry::default().with(SpanTimer))
+            .expect("no other subscriber");
+    }
+
+    /// Returns the milliseconds spent in the span `name` since the last call,
+    /// and starts counting again.
+    pub fn take_ms(name: &str) -> f64 {
+        let total = timed(name).expect("a timed span");
+        total.swap(0, Ordering::Relaxed) as f64 / 1e6
+    }
+}
+
+/// Collects, frame by frame, the time spent in each span `span_times` times,
+/// and adds its metrics: `<span>_p50_ms`, `<span>_p95_ms` and `<span>_mean_ms`
+/// of each frame. Without the span timer it adds nothing.
+#[derive(Default)]
+struct SpanFrames(Vec<(&'static str, Vec<f64>)>);
+
+impl SpanFrames {
+    /// Forgets what the spans spent so far, so that the next frame counts
+    /// from here.
+    fn start() -> Self {
+        let mut frames = Self::default();
+        frames.frame();
+        frames.0.clear();
+        frames
+    }
+
+    /// Records what each span spent since the last frame.
+    fn frame(&mut self) {
+        #[cfg(all(feature = "trace", not(feature = "trace_tracy")))]
+        for name in ["stream_chunks", "streaming_policy_plan"] {
+            let ms = span_times::take_ms(name);
+            match self.0.iter_mut().find(|(span, _)| *span == name) {
+                Some((_, times)) => times.push(ms),
+                None => self.0.push((name, vec![ms])),
+            }
+        }
+    }
+
+    fn add_metrics(&self, prefix: &str, metrics: &mut Metrics) {
+        for (span, times) in &self.0 {
+            let mean = times.iter().sum::<f64>() / times.len() as f64;
+            metrics.insert(format!("{prefix}.{span}_mean_ms"), mean);
+            metrics.insert(format!("{prefix}.{span}_p50_ms"), percentile(times, 0.5));
+            metrics.insert(format!("{prefix}.{span}_p95_ms"), percentile(times, 0.95));
+        }
+    }
+
+    /// Adds `<span>_total_ms`, the time each span spent over every frame.
+    fn add_totals(&self, prefix: &str, metrics: &mut Metrics) {
+        for (span, times) in &self.0 {
+            metrics.insert(format!("{prefix}.{span}_total_ms"), times.iter().sum());
+        }
+    }
+}
+
 /// Where a scenario's camera starts and what it looks at, in place of
 /// `CAMERA_START` looking along the diagonal of the sine terrain.
 #[derive(Resource, Clone, Copy)]
@@ -1511,6 +1767,51 @@ fn spawn_camera<C: VoxelWorldConfig>(
 fn chunk_count<C: VoxelWorldConfig>(app: &mut App) -> usize {
     let world = app.world_mut();
     world.query::<&Chunk<C>>().iter(world).count()
+}
+
+/// Writes the keys of the chunks that exist to `path`, one a line, sorted, so
+/// that two builds whose `chunk_digest` differs can be diffed.
+fn write_chunk_keys<C: VoxelWorldConfig>(app: &mut App, path: &Path) {
+    let world = app.world_mut();
+    let mut keys: Vec<_> = world
+        .query::<&Chunk<C>>()
+        .iter(world)
+        .map(|chunk| {
+            let key = chunk.key();
+            let p = key.position;
+            (key.lod_level, p.x, p.y, p.z)
+        })
+        .collect();
+    keys.sort();
+    let lines: Vec<_> = keys
+        .iter()
+        .map(|(lod, x, y, z)| format!("{lod} {x} {y} {z}"))
+        .collect();
+    std::fs::write(path, lines.join("\n")).unwrap();
+}
+
+/// A digest of the keys of the chunks that exist, the same for the same set
+/// of keys in any order. Two builds that end a phase with the same digest
+/// hold the same chunks, not only as many.
+///
+/// It keeps 32 bits, so that the metric holds it exactly.
+fn chunk_digest<C: VoxelWorldConfig>(app: &mut App) -> f64 {
+    let world = app.world_mut();
+    let digest = world
+        .query::<&Chunk<C>>()
+        .iter(world)
+        .map(|chunk| {
+            let key = chunk.key();
+            let p = key.position.as_uvec3();
+            let mut h = ((p.x as u64) << 40) ^ ((p.y as u64) << 20) ^ (p.z as u64);
+            h ^= (key.lod_level as u64) << 60;
+            // The finalizer of splitmix64, so that nearby keys spread.
+            h = (h ^ (h >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            h = (h ^ (h >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            h ^ (h >> 31)
+        })
+        .fold(0, |digest, h| digest ^ h);
+    (digest >> 32) as f64
 }
 
 /// Fraction of chunks within spawning distance of the camera that are Ready.
@@ -3206,6 +3507,95 @@ fn scenario_fly_through<C: VoxelWorldConfig<MaterialIndex = u8> + Default>(
         format!("{prefix}.coverage"),
         coverage_sum / FLY_FRAMES as f64,
     );
+    metrics
+}
+
+/// Frames `islands_lod` times at rest, after its cold load.
+const ISLANDS_REST_FRAMES: usize = 200;
+/// Frames `islands_lod` times in flight, after its frames at rest.
+const ISLANDS_FLY_FRAMES: usize = 400;
+/// How far the camera of `islands_lod` flies along +x each frame, in voxels.
+/// It is paced by frame rather than by wall-clock time, so that both builds
+/// of an A/B fly the same path.
+const ISLANDS_FLY_STEP: f32 = 3.0;
+/// The wall-clock time of each frame of the flight of `islands_lod`. A frame
+/// that takes less waits out the rest, as a game at a fixed frame rate does.
+/// Both builds of an A/B then give the chunk tasks about the same time each
+/// frame, and fall as far behind the camera. A build that fell further behind
+/// would pass through other levels of detail on the way, and could settle
+/// with other chunks where a level edge keeps either level.
+const ISLANDS_FLY_FRAME: std::time::Duration = std::time::Duration::from_micros(33_333);
+/// Frames `islands_lod` runs after its flight once no chunk changes, so that a
+/// flood fill that catches up over several frames has caught up.
+const ISLANDS_SETTLE_FRAMES: usize = 200;
+
+/// Streams `IslandsLodWorld` from cold, leaves it at rest, then flies its
+/// camera along +x, and times the frames of each phase. Last, it lets the
+/// world settle where the flight ended.
+///
+/// The metrics of each phase go under a prefix of its own:
+/// `islands_lod_stream` for the cold load, `islands_lod_rest`,
+/// `islands_lod_fly` and `islands_lod_settled`. Each phase reports how many
+/// chunks exist at its end, and the `chunk_digest` of their keys, so that two
+/// builds can be checked to stream the same chunks. With `ISLANDS_LOD_KEYS`
+/// set to a folder, each phase also writes the keys there, as
+/// `<prefix>.txt`. A build with the `trace` feature also reports the time
+/// spent in `stream_chunks` and in the plan of the streaming policy: see
+/// `span_times`.
+fn scenario_islands_lod() -> Metrics {
+    type World = IslandsLodWorld;
+    let mut app = build_app(World::default());
+    app.insert_resource(ISLANDS_LOD_CAMERA);
+    let mut metrics = Metrics::new();
+    let end_of_phase = |app: &mut App, prefix: &str, metrics: &mut Metrics| {
+        metrics.insert(format!("{prefix}.chunks"), chunk_count::<World>(app) as f64);
+        metrics.insert(format!("{prefix}.chunk_digest"), chunk_digest::<World>(app));
+        if let Some(folder) = std::env::var_os("ISLANDS_LOD_KEYS") {
+            write_chunk_keys::<World>(
+                app,
+                &Path::new(&folder).join(format!("{prefix}.txt")),
+            );
+        }
+    };
+
+    let mut spans = SpanFrames::start();
+    let streamed = stream_in::<World>(&mut app);
+    spans.frame();
+    let prefix = "islands_lod_stream";
+    metrics.insert(format!("{prefix}.time_ms"), streamed.time_ms);
+    metrics.insert(format!("{prefix}.frames"), streamed.frames as f64);
+    end_of_phase(&mut app, prefix, &mut metrics);
+    frame_metrics(prefix, &streamed.frame_times, &mut metrics);
+    spans.add_totals(prefix, &mut metrics);
+
+    let mut spans = SpanFrames::start();
+    let times = timed_frames(&mut app, ISLANDS_REST_FRAMES, |_| spans.frame());
+    let prefix = "islands_lod_rest";
+    end_of_phase(&mut app, prefix, &mut metrics);
+    frame_metrics(prefix, &times, &mut metrics);
+    spans.add_metrics(prefix, &mut metrics);
+
+    let mut spans = SpanFrames::start();
+    let mut frame_end = Instant::now();
+    let times = timed_frames(&mut app, ISLANDS_FLY_FRAMES, |app| {
+        spans.frame();
+        teleport_camera::<World>(app, Vec3::X * ISLANDS_FLY_STEP);
+        frame_end += ISLANDS_FLY_FRAME;
+        match frame_end.checked_duration_since(Instant::now()) {
+            Some(rest) => std::thread::sleep(rest),
+            None => frame_end = Instant::now(),
+        }
+    });
+    let prefix = "islands_lod_fly";
+    end_of_phase(&mut app, prefix, &mut metrics);
+    frame_metrics(prefix, &times, &mut metrics);
+    spans.add_metrics(prefix, &mut metrics);
+
+    let settled = stream_in::<World>(&mut app);
+    timed_frames(&mut app, ISLANDS_SETTLE_FRAMES, |_| {});
+    let prefix = "islands_lod_settled";
+    metrics.insert(format!("{prefix}.frames"), settled.frames as f64);
+    end_of_phase(&mut app, prefix, &mut metrics);
     metrics
 }
 
@@ -5765,6 +6155,7 @@ fn run_all(only: Option<&str>) -> Metrics {
     step("in_view_fly_through", RUNS, &|| {
         scenario_fly_through::<InViewWorld>("in_view_fly_through")
     });
+    step("islands_lod", ISLANDS_RUNS, &scenario_islands_lod);
     #[cfg(feature = "light_propagation")]
     step("stream_in_lamps", RUNS, &scenario_stream_in_lamps);
     #[cfg(feature = "light_propagation")]
@@ -6714,6 +7105,8 @@ fn ab(baseline: &str, only: Option<&str>) -> bool {
 
 fn main() {
     prefer_performance_cores();
+    #[cfg(all(feature = "trace", not(feature = "trace_tracy")))]
+    span_times::install();
     // Cargo passes `--bench` to custom harnesses.
     let args: Vec<String> = std::env::args()
         .skip(1)
