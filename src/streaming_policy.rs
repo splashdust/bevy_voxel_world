@@ -850,28 +850,48 @@ impl<'a, C: VoxelWorldConfig, L: ChunkLookup> Planner<'a, C, L> {
 
         // The flood fill also starts where its memory says: around voxel edits,
         // where the spawn cap stopped it last time, and at the stale crossed
-        // chunks it crosses again.
+        // chunks it crosses again. The seeds queue after the chunks queued so
+        // far, and before the neighbours queued from here on. A seed looks up
+        // the chunk wanted at it only once the flood fill takes it, since the
+        // spawn cap can stop the flood fill before any seed.
         let first_seed = chunks_deque.len();
-        let seeds = if flood {
-            memory.take_seeds(RECROSSED_PER_PLAN, |key| self.unwanted_region(key))
+        let mut seeds = if flood {
+            VecDeque::from(
+                memory.take_seeds(RECROSSED_PER_PLAN, |key| self.unwanted_region(key)),
+            )
         } else {
-            Vec::new()
+            VecDeque::new()
         };
-        chunks_deque.extend(seeds.iter().map(|&position| self.wanted_key_at(position)));
 
         // Then, when we have a queue of chunks, we can set them up for spawning.
-        // `taken` counts the chunks taken from the queue, which are also the
-        // first chunks queued. The hinted chunks this plan crosses are kept
-        // with how many chunks had been queued once their neighbours were.
+        // `taken` counts the chunks taken from the queue and the seeds, which
+        // are also the first chunks queued. Each chunk whose neighbours this
+        // plan queues is kept with whether a fill hint stands for it, and with
+        // how many chunks had been queued once its neighbours were.
         let mut taken = 0;
-        let mut crossed = Vec::new();
+        let mut spread = Vec::new();
         let mut capped = false;
-        while let Some(key) = chunks_deque.pop_front() {
+        loop {
+            let seed = if taken >= first_seed {
+                seeds.front().copied()
+            } else {
+                None
+            };
+            if seed.is_none() && chunks_deque.is_empty() {
+                break;
+            }
             if spawn.len() >= config.max_spawn_per_frame() {
                 capped = true;
                 break;
             }
             taken += 1;
+            let key = match seed {
+                Some(position) => {
+                    seeds.pop_front();
+                    self.wanted_key_at(position)
+                }
+                None => chunks_deque.pop_front().expect("a chunk is queued"),
+            };
             if !visited.insert(key) {
                 continue;
             }
@@ -917,23 +937,29 @@ impl<'a, C: VoxelWorldConfig, L: ChunkLookup> Planner<'a, C, L> {
                     }
                 }
             }
-            if hinted {
-                crossed.push((key, taken + chunks_deque.len()));
-            }
+            spread.push((key, hinted, taken + chunks_deque.len() + seeds.len()));
         }
 
         // Where the spawn cap stopped the flood fill, the chunks still queued
-        // were never taken. A crossed chunk whose neighbours weren't all taken
-        // is forgotten, and the next flood fill starts from it, as from the
-        // seeds it didn't take.
+        // were never taken. The next flood fill starts from the seeds this one
+        // didn't take, and again at each chunk whose neighbours weren't all
+        // taken:
+        //
+        // - A crossed chunk is forgotten, and the next flood fill starts from
+        //   it.
+        // - A spawned chunk would stop the next flood fill, so that flood fill
+        //   starts from the neighbours of the chunk instead.
         if capped {
-            for (key, queued) in crossed {
+            for (key, hinted, queued) in spread {
                 if queued > taken {
-                    memory.uncross(key);
+                    if hinted {
+                        memory.uncross(key);
+                    } else {
+                        memory.seed_around(key);
+                    }
                 }
             }
-            let seeds_taken = taken.saturating_sub(first_seed);
-            memory.seeds.extend(seeds.iter().skip(seeds_taken));
+            memory.seeds.extend(seeds);
         }
 
         // In start order, which is the order the chunks spawn in.
@@ -1431,38 +1457,74 @@ impl FloodMemory {
         self.seeds.push(key.position);
     }
 
+    /// Has the next flood fill start from the chunks around the chunk at
+    /// `key`, which this plan spawns before the flood fill took all of its
+    /// neighbours. The chunk then exists, and would stop a flood fill that
+    /// started from it.
+    fn seed_around(&mut self, key: ChunkKey) {
+        let extent = key.extent();
+        for x in -1..=1 {
+            for y in -1..=1 {
+                for z in -1..=1 {
+                    let offset = IVec3::new(x, y, z);
+                    if offset != IVec3::ZERO {
+                        self.seeds.push(key.position + offset * extent);
+                    }
+                }
+            }
+        }
+    }
+
     /// Takes the positions this flood fill starts from: the seeds left by the
     /// last plan, and those of up to `stale` stale crossed chunks, oldest
-    /// first, which it forgets so as to cross them again.
+    /// first, which it forgets so as to cross them again. Each position comes
+    /// once.
     ///
-    /// A stale chunk that `unwanted` rejects, such as one a moving camera left
-    /// out of range, is forgotten on the way without a seed. The flood fill
-    /// would skip that chunk anyway. Such a chunk doesn't count against
-    /// `stale`, so the memory shrinks as fast as the cameras leave chunks
-    /// behind. Counted, those chunks would hold back the stale chunks still in
-    /// range, and on a fast flight the memory would grow without bound.
+    /// The seeds left by the last plan count against `stale`. Under the spawn
+    /// cap a plan may take none of its seeds, and the next plan gets them
+    /// back. Without the count, each such plan would add `stale` more seeds.
+    ///
+    /// What `unwanted` rejects, such as the chunks a moving camera left out of
+    /// range, is dropped, since the flood fill would skip it anyway:
+    ///
+    /// - A seed goes when `unwanted` rejects the chunk at the coarsest level
+    ///   that holds it. Every chunk wanted at the seed lies inside that chunk,
+    ///   so `unwanted` rejects each of them too. Kept, such seeds would pile
+    ///   up for as long as the spawn cap holds.
+    /// - A stale chunk is forgotten on the way without a seed, and doesn't
+    ///   count against `stale`. Counted, those chunks would hold back the
+    ///   stale chunks still in range, and on a fast flight the memory would
+    ///   grow without bound.
     fn take_seeds(
         &mut self,
         stale: usize,
         unwanted: impl Fn(ChunkKey) -> bool,
     ) -> Vec<IVec3> {
+        let coarsest = self.settings.map_or(0, |settings| settings.coarsest);
         let mut seeds = std::mem::take(&mut self.seeds);
-        let mut left = stale;
-        while left > 0 {
-            let Some(&(key, era)) = self.order.front() else {
-                break;
-            };
+        let mut seen = HashSet::new();
+        seeds.retain(|&position| {
+            seen.insert(position)
+                && !unwanted(ChunkKey::containing_chunk(position, coarsest))
+        });
+        let mut left = stale.saturating_sub(seeds.len());
+        while let Some(&(key, era)) = self.order.front() {
             if self.crossed.get(&key) == Some(&era) {
                 // The order runs from older eras to newer ones, so every
                 // chunk from here on is as fresh as this one.
                 if era == self.era {
                     break;
                 }
-                self.crossed.remove(&key);
                 if !unwanted(key) {
-                    seeds.push(key.position);
+                    if left == 0 {
+                        break;
+                    }
+                    if seen.insert(key.position) {
+                        seeds.push(key.position);
+                    }
                     left -= 1;
                 }
+                self.crossed.remove(&key);
             }
             self.order.pop_front();
         }
@@ -3820,6 +3882,42 @@ mod tests {
             "missing {:?}",
             afresh_capped.difference(&remembered).collect::<Vec<_>>()
         );
+        assert_eq!(remembered, afresh_uncapped);
+    }
+
+    /// Solid below y = 5, mixed from 5 to 10, and air above. The band chunks
+    /// from y = 6 to 8 touch no chunk that a fill hint stands for.
+    fn thick_band(key: ChunkKey) -> FillHint<u8> {
+        let (bottom, top) = (key.position.y, key.position.y + key.extent());
+        if top <= 5 {
+            FillHint::Uniform(WorldVoxel::Solid(1))
+        } else if bottom < 10 {
+            FillHint::Unknown
+        } else {
+            FillHint::Uniform(WorldVoxel::Air)
+        }
+    }
+
+    #[test]
+    fn under_a_spawn_cap_the_flood_fill_still_spawns_chunks_it_reaches_only_past_spawned_ones(
+    ) {
+        let uncapped = TestWorld {
+            spawning_distance: 6,
+            hint_rule: Some(thick_band),
+            ..default()
+        };
+        let capped = TestWorld {
+            max_spawn_per_frame: 5,
+            ..uncapped.clone()
+        };
+        let path = vec![vec![camera(C, Vec3::NEG_Z)]];
+
+        // The cap stops the flood fill after the first band chunks it spawns.
+        // Those chunks stop the next flood fill, so it starts from their
+        // neighbours instead.
+        let remembered = stream(&capped, &path, 400, true);
+
+        let afresh_uncapped = stream(&uncapped, &path, 1, false);
         assert_eq!(remembered, afresh_uncapped);
     }
 
