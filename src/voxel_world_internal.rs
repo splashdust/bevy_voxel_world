@@ -218,6 +218,7 @@ where
                 )
             })
             .collect();
+        let regenerated = requests.take_regenerated();
         if cameras.is_empty() {
             // Voxel edits made while no camera plans aren't flooded from, so
             // the first plan with a camera floods afresh.
@@ -225,7 +226,8 @@ where
             return;
         }
 
-        if configuration.is_changed() || materials.is_changed() {
+        // Each of these can change any fill hint.
+        if configuration.is_changed() || materials.is_changed() || regenerated {
             flood.forget();
         }
         flood.note_edited(

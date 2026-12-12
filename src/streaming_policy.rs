@@ -1318,8 +1318,9 @@ const RECROSSED_PER_PLAN: usize = 512;
 ///   so the next flood fill starts from the chunks around each edited chunk.
 /// - The spawn cap stops the flood fill before it takes the chunks around one
 ///   it crossed. That chunk is forgotten, and the next flood fill starts there.
-/// - The configuration or the materials of the world change, which can change
-///   any fill hint. The world then calls [`forget`](Self::forget).
+/// - The configuration or the materials of the world change, or the game asks
+///   every chunk to regenerate. Each can change any fill hint, so the world
+///   then calls [`forget`](Self::forget).
 ///
 /// A chunk that spawns or despawns changes nothing the flood fill found. A
 /// spawned chunk only stops the flood fill. The policy retires a chunk only

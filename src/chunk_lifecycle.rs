@@ -683,6 +683,9 @@ pub struct ChunkRequests<C: VoxelWorldConfig> {
     /// Boxes of voxels whose chunks must regenerate: see
     /// [`regenerate`](Self::regenerate).
     regenerate: Mutex<Vec<EditedBox>>,
+    /// Whether [`regenerate`](Self::regenerate) was asked since the streaming
+    /// policy last took it: see [`take_regenerated`](Self::take_regenerated).
+    regenerated: std::sync::atomic::AtomicBool,
     /// The kind of task every chunk of every grid holding a solid voxel needs
     /// after a change of the declaration of materials: see
     /// [`redo_every_chunk`](Self::redo_every_chunk).
@@ -708,6 +711,7 @@ impl<C: VoxelWorldConfig> Default for ChunkRequests<C> {
             spawn: Vec::new(),
             retire: Vec::new(),
             regenerate: Mutex::default(),
+            regenerated: Default::default(),
             redo: None,
             #[cfg(feature = "sub_grids")]
             handover: false,
@@ -772,6 +776,20 @@ impl<C: VoxelWorldConfig> ChunkRequests<C> {
     /// can ask too; the next `apply_requests` picks the box up.
     pub(crate) fn regenerate(&self, min: IVec3, max: IVec3) {
         self.regenerate_boxes([EditedBox::world(min, max)]);
+        self.regenerated
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Whether [`regenerate`](Self::regenerate) was asked since this was last
+    /// called, which it resets.
+    ///
+    /// A regenerate request follows a change to what the voxel lookups of the
+    /// world return, so the fill hints may have changed too. The streaming
+    /// policy then forgets the hinted chunks its flood fill crossed. The boxes
+    /// of removed voxel edits don't count, since the edits reach the streaming
+    /// policy as edited chunks.
+    pub(crate) fn take_regenerated(&mut self) -> bool {
+        std::mem::take(self.regenerated.get_mut())
     }
 
     /// Asks the chunks of each box's grid including a voxel of any of `boxes`
