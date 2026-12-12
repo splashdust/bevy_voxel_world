@@ -6,7 +6,11 @@
 ///
 use std::collections::VecDeque;
 
-use bevy::{math::Affine3A, platform::collections::HashSet, prelude::*};
+use bevy::{
+    math::Affine3A,
+    platform::collections::{hash_map::Entry, HashMap, HashSet},
+    prelude::*,
+};
 use rand::{Rng, RngExt};
 
 use crate::{
@@ -291,7 +295,8 @@ pub(crate) struct StreamingPlan {
 ///
 /// `points` holds where the spawning rays of each camera go next, and carries
 /// it from one plan to the next. `rng` picks the camera of each ray, and the
-/// points of the extra rays cast near earlier hits.
+/// points of the extra rays cast near earlier hits. `flood` holds what the
+/// flood fill of `Close` spawning keeps from one plan to the next.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn plan<C: VoxelWorldConfig>(
     config: &C,
@@ -301,6 +306,7 @@ pub(crate) fn plan<C: VoxelWorldConfig>(
     lookup: &impl ChunkLookup,
     wanted: usize,
     points: &mut RayPoints,
+    flood: &mut FloodMemory,
     rng: &mut impl Rng,
 ) -> StreamingPlan {
     let mut plan = StreamingPlan::default();
@@ -309,7 +315,7 @@ pub(crate) fn plan<C: VoxelWorldConfig>(
     }
     let planner = Planner::new(config, materials, cameras, lookup);
 
-    plan.spawn = planner.chunks_to_spawn(wanted, points, rng);
+    plan.spawn = planner.chunks_to_spawn(wanted, points, flood, rng);
     if planner.coarsest == 0 && lookup.coarsest_level() == 0 {
         // Every chunk is at level 0 and level 0 is wanted everywhere, so only
         // range and view retire chunks, and the per-chunk LOD checks are skipped.
@@ -719,15 +725,43 @@ impl<'a, C: VoxelWorldConfig, L: ChunkLookup> Planner<'a, C, L> {
 
     // --- Spawning -----------------------------------------------------------
 
+    /// The settings and cameras of this plan, as the flood memory compares
+    /// them from plan to plan.
+    fn flood_inputs(&self) -> (FloodSettings, Vec<FloodCamera>) {
+        let settings = FloodSettings {
+            spawning_distance: self.spawning_distance,
+            protected_distance_squared: self.protected_distance_squared,
+            in_view_only: self.in_view_only,
+            coarsest: self.coarsest,
+        };
+        let cameras = self
+            .cameras
+            .iter()
+            .map(|camera| FloodCamera {
+                position: camera.position,
+                view: self.in_view_only.then_some((
+                    camera.world_from_view,
+                    camera.clip_from_view,
+                    camera.viewport_size,
+                )),
+            })
+            .collect();
+        (settings, cameras)
+    }
+
     fn chunks_to_spawn(
         &self,
         wanted: usize,
         points: &mut RayPoints,
+        memory: &mut FloodMemory,
         rng: &mut impl Rng,
     ) -> Vec<ChunkKey> {
         let config = self.config;
         let cameras = self.cameras;
         let spawn_strategy = config.chunk_spawn_strategy();
+        let flood = spawn_strategy == ChunkSpawnStrategy::Close;
+        let (settings, flood_cameras) = self.flood_inputs();
+        memory.start(flood, settings, flood_cameras);
         let camera_positions: Vec<CameraPosition> =
             cameras.iter().map(CameraPosition::from).collect();
 
@@ -814,11 +848,50 @@ impl<'a, C: VoxelWorldConfig, L: ChunkLookup> Planner<'a, C, L> {
             }
         }
 
-        // Then, when we have a queue of chunks, we can set them up for spawning
-        while let Some(key) = chunks_deque.pop_front() {
-            if spawn.len() >= config.max_spawn_per_frame() {
+        // The flood fill also starts where its memory says: around voxel edits,
+        // where the spawn cap stopped it last time, and at the stale crossed
+        // chunks it crosses again. The seeds queue after the chunks queued so
+        // far, and before the neighbours queued from here on. A seed looks up
+        // the chunk wanted at it only once the flood fill takes it, since the
+        // spawn cap can stop the flood fill before any seed.
+        let first_seed = chunks_deque.len();
+        let mut seeds = if flood {
+            VecDeque::from(
+                memory.take_seeds(RECROSSED_PER_PLAN, |key| self.unwanted_region(key)),
+            )
+        } else {
+            VecDeque::new()
+        };
+
+        // Then, when we have a queue of chunks, we can set them up for spawning.
+        // `taken` counts the chunks taken from the queue and the seeds, which
+        // are also the first chunks queued. Each chunk whose neighbours this
+        // plan queues is kept with whether a fill hint stands for it, and with
+        // how many chunks had been queued once its neighbours were.
+        let mut taken = 0;
+        let mut spread = Vec::new();
+        let mut capped = false;
+        loop {
+            let seed = if taken >= first_seed {
+                seeds.front().copied()
+            } else {
+                None
+            };
+            if seed.is_none() && chunks_deque.is_empty() {
                 break;
             }
+            if spawn.len() >= config.max_spawn_per_frame() {
+                capped = true;
+                break;
+            }
+            taken += 1;
+            let key = match seed {
+                Some(position) => {
+                    seeds.pop_front();
+                    self.wanted_key_at(position)
+                }
+                None => chunks_deque.pop_front().expect("a chunk is queued"),
+            };
             if !visited.insert(key) {
                 continue;
             }
@@ -830,20 +903,26 @@ impl<'a, C: VoxelWorldConfig, L: ChunkLookup> Planner<'a, C, L> {
             if self.lookup.occupancy(key) != Occupancy::Missing {
                 continue;
             }
-            if !self.hint_stands_for(key) {
+            let hinted = self.hint_stands_for(key);
+            if !hinted {
                 spawn.push((
                     StartOrder::of(key, &camera_positions, config.min_despawn_distance()),
                     key,
                 ));
             }
 
-            if spawn_strategy != ChunkSpawnStrategy::Close {
+            if !flood {
+                continue;
+            }
+            // The flood fill continues past chunks whose fill hint is used
+            // instead of spawning them, but only past those it hasn't crossed
+            // before.
+            if hinted && !memory.cross(key) {
                 continue;
             }
 
             // If we get here, we queue the neighbors, at whatever level is
-            // wanted where they are. The flood fill also continues past chunks
-            // whose fill hint is used instead of spawning them.
+            // wanted where they are.
             let extent = key.extent();
             for x in -1..=1 {
                 for y in -1..=1 {
@@ -858,6 +937,29 @@ impl<'a, C: VoxelWorldConfig, L: ChunkLookup> Planner<'a, C, L> {
                     }
                 }
             }
+            spread.push((key, hinted, taken + chunks_deque.len() + seeds.len()));
+        }
+
+        // Where the spawn cap stopped the flood fill, the chunks still queued
+        // were never taken. The next flood fill starts from the seeds this one
+        // didn't take, and again at each chunk whose neighbours weren't all
+        // taken:
+        //
+        // - A crossed chunk is forgotten, and the next flood fill starts from
+        //   it.
+        // - A spawned chunk would stop the next flood fill, so that flood fill
+        //   starts from the neighbours of the chunk instead.
+        if capped {
+            for (key, hinted, queued) in spread {
+                if queued > taken {
+                    if hinted {
+                        memory.uncross(key);
+                    } else {
+                        memory.seed_around(key);
+                    }
+                }
+            }
+            memory.seeds.extend(seeds);
         }
 
         // In start order, which is the order the chunks spawn in.
@@ -1208,6 +1310,228 @@ fn r2_point(index: u64) -> Vec2 {
     )
 }
 
+/// How many stale crossed chunks one plan crosses again: see [`FloodMemory`].
+///
+/// Crossing a chunk again costs what the flood fill spent on the chunk when it
+/// first crossed it, which is a `chunk_lod` call and a chunk lookup for each of
+/// its 26 neighbours. So this bounds what a moving camera costs the flood fill
+/// each frame. The flood fill crosses every stale chunk in range again within
+/// as many plans as those chunks number, divided by this.
+const RECROSSED_PER_PLAN: usize = 512;
+
+/// What the flood fill of `Close` spawning keeps from one plan to the next.
+///
+/// The flood fill crosses the missing chunks that a fill hint stands for, so as
+/// to reach the chunks past them, but never spawns them. Those chunks stay
+/// missing, so a flood fill that started afresh each plan would cross every
+/// one of them within the spawning distance, every frame. Instead the memory
+/// keeps the hinted chunks the flood fill has crossed, and the flood fill stops
+/// at them, since it took the chunks around them when it crossed them. Its cost
+/// then grows with what changed, not with the chunks a fill hint stands for.
+///
+/// What the flood fill found around a crossed chunk holds until one of these
+/// changes it:
+///
+/// - A camera moves, or turns while only chunks in view spawn. Which chunks
+///   are in range or in view, and at which level, can then change anywhere, so
+///   every crossed chunk turns stale. Each plan crosses the oldest stale ones
+///   again, `RECROSSED_PER_PLAN` of them, so the cost of a moving camera is
+///   bounded. Until then the flood fill still stops at a stale chunk. The
+///   spawning rays find the chunks in view in the meantime. A stale chunk now
+///   out of range is forgotten as the plans reach it, without counting
+///   against `RECROSSED_PER_PLAN`.
+/// - A voxel edit decides whether the fill hint of a chunk it reaches stands,
+///   so the next flood fill starts from the chunks around each edited chunk.
+/// - The spawn cap stops the flood fill before it takes the chunks around one
+///   it crossed. That chunk is forgotten, and the next flood fill starts there.
+/// - The configuration or the materials of the world change, or the game asks
+///   every chunk to regenerate. Each can change any fill hint, so the world
+///   then calls [`forget`](Self::forget).
+///
+/// A chunk that spawns or despawns changes nothing the flood fill found. A
+/// spawned chunk only stops the flood fill. The policy retires a chunk only
+/// beyond the spawning distance, or once the chunks wanted in its place cover
+/// it, and which chunks are wanted changes with the cameras.
+#[derive(Default)]
+pub(crate) struct FloodMemory {
+    /// What the last plan decided its range, view and levels from. A change
+    /// clears the memory.
+    settings: Option<FloodSettings>,
+    /// Where the cameras of the last plan were, and with only chunks in view
+    /// spawning, what they saw. A change makes every crossed chunk stale.
+    cameras: Vec<FloodCamera>,
+    /// How many times `cameras` changed. A crossed chunk is stale when it was
+    /// last crossed in an earlier era than this one.
+    era: u64,
+    /// Each hinted chunk the flood fill has crossed, with the era in which it
+    /// last crossed the chunk.
+    crossed: HashMap<ChunkKey, u64>,
+    /// The chunks of `crossed` in the order they were crossed, oldest first,
+    /// each with the era it was crossed in. An entry whose era no longer
+    /// matches `crossed` is left over from a chunk forgotten since, and is
+    /// dropped when it comes up.
+    order: VecDeque<(ChunkKey, u64)>,
+    /// The level-0 chunk positions the next flood fill starts from, beside the
+    /// protected radius and the spawning rays.
+    seeds: Vec<IVec3>,
+}
+
+/// The settings of a plan that decide which chunks the flood fill crosses.
+#[derive(Clone, Copy, PartialEq)]
+struct FloodSettings {
+    spawning_distance: i32,
+    protected_distance_squared: i32,
+    in_view_only: bool,
+    coarsest: LodLevel,
+}
+
+/// What the flood fill depends on of one camera: its position, and its view
+/// when only chunks in view spawn.
+#[derive(Clone, Copy, PartialEq)]
+struct FloodCamera {
+    position: Vec3,
+    view: Option<(Affine3A, Mat4, UVec2)>,
+}
+
+impl FloodMemory {
+    /// Forgets every chunk the flood fill crossed, so that the next flood fill
+    /// crosses afresh every hinted chunk it reaches.
+    pub fn forget(&mut self) {
+        let seeds = std::mem::take(&mut self.seeds);
+        *self = Self { seeds, ..default() };
+    }
+
+    /// Has the next flood fill start from the level-0 chunks around each of
+    /// `edited`, whose voxel edits changed.
+    ///
+    /// The edits of a level-0 chunk reach the chunks that contain it, and the
+    /// chunks beside it whose padding samples it. So the flood fill starts
+    /// from the 27 level-0 chunks around it, and takes the chunks wanted at
+    /// each of those.
+    pub fn note_edited(&mut self, edited: impl IntoIterator<Item = IVec3>) {
+        for chunk in edited {
+            for x in -1..=1 {
+                for y in -1..=1 {
+                    for z in -1..=1 {
+                        self.seeds.push(chunk + IVec3::new(x, y, z));
+                    }
+                }
+            }
+        }
+    }
+
+    /// Readies the memory for a plan with `settings` and `cameras`. Without a
+    /// flood fill, as with `CloseAndInView` spawning, it keeps nothing.
+    fn start(&mut self, flood: bool, settings: FloodSettings, cameras: Vec<FloodCamera>) {
+        if !flood {
+            *self = Self::default();
+            return;
+        }
+        if self.settings != Some(settings) {
+            self.forget();
+            self.settings = Some(settings);
+        } else if self.cameras != cameras {
+            self.era += 1;
+        }
+        self.cameras = cameras;
+    }
+
+    /// Records that the flood fill crosses the hinted chunk at `key`. Returns
+    /// false when it crossed the chunk before, stale or not, so that the flood
+    /// fill stops there.
+    fn cross(&mut self, key: ChunkKey) -> bool {
+        match self.crossed.entry(key) {
+            Entry::Occupied(_) => false,
+            Entry::Vacant(entry) => {
+                entry.insert(self.era);
+                self.order.push_back((key, self.era));
+                true
+            }
+        }
+    }
+
+    /// Forgets the crossed chunk at `key`, and has the next flood fill start
+    /// from it.
+    fn uncross(&mut self, key: ChunkKey) {
+        self.crossed.remove(&key);
+        self.seeds.push(key.position);
+    }
+
+    /// Has the next flood fill start from the chunks around the chunk at
+    /// `key`, which this plan spawns before the flood fill took all of its
+    /// neighbours. The chunk then exists, and would stop a flood fill that
+    /// started from it.
+    fn seed_around(&mut self, key: ChunkKey) {
+        let extent = key.extent();
+        for x in -1..=1 {
+            for y in -1..=1 {
+                for z in -1..=1 {
+                    let offset = IVec3::new(x, y, z);
+                    if offset != IVec3::ZERO {
+                        self.seeds.push(key.position + offset * extent);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Takes the positions this flood fill starts from: the seeds left by the
+    /// last plan, and those of up to `stale` stale crossed chunks, oldest
+    /// first, which it forgets so as to cross them again. Each position comes
+    /// once.
+    ///
+    /// The seeds left by the last plan count against `stale`. Under the spawn
+    /// cap a plan may take none of its seeds, and the next plan gets them
+    /// back. Without the count, each such plan would add `stale` more seeds.
+    ///
+    /// What `unwanted` rejects, such as the chunks a moving camera left out of
+    /// range, is dropped, since the flood fill would skip it anyway:
+    ///
+    /// - A seed goes when `unwanted` rejects the chunk at the coarsest level
+    ///   that holds it. Every chunk wanted at the seed lies inside that chunk,
+    ///   so `unwanted` rejects each of them too. Kept, such seeds would pile
+    ///   up for as long as the spawn cap holds.
+    /// - A stale chunk is forgotten on the way without a seed, and doesn't
+    ///   count against `stale`. Counted, those chunks would hold back the
+    ///   stale chunks still in range, and on a fast flight the memory would
+    ///   grow without bound.
+    fn take_seeds(
+        &mut self,
+        stale: usize,
+        unwanted: impl Fn(ChunkKey) -> bool,
+    ) -> Vec<IVec3> {
+        let coarsest = self.settings.map_or(0, |settings| settings.coarsest);
+        let mut seeds = std::mem::take(&mut self.seeds);
+        let mut seen = HashSet::new();
+        seeds.retain(|&position| {
+            seen.insert(position)
+                && !unwanted(ChunkKey::containing_chunk(position, coarsest))
+        });
+        let mut left = stale.saturating_sub(seeds.len());
+        while let Some(&(key, era)) = self.order.front() {
+            if self.crossed.get(&key) == Some(&era) {
+                // The order runs from older eras to newer ones, so every
+                // chunk from here on is as fresh as this one.
+                if era == self.era {
+                    break;
+                }
+                if !unwanted(key) {
+                    if left == 0 {
+                        break;
+                    }
+                    if seen.insert(key.position) {
+                        seeds.push(key.position);
+                    }
+                    left -= 1;
+                }
+                self.crossed.remove(&key);
+            }
+            self.order.pop_front();
+        }
+        seeds
+    }
+}
+
 /// Why the policy wants no chunk at a key, as [`Planner::unwanted`] finds it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Unwanted {
@@ -1468,6 +1792,10 @@ mod tests {
     use crate::translucency::Translucency;
     use bevy::{camera::CameraProjection, platform::collections::HashMap};
     use rand::{rngs::StdRng, SeedableRng};
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
 
     #[derive(Resource, Clone, Debug)]
     struct TestWorld {
@@ -1485,9 +1813,13 @@ mod tests {
         far_lod: LodLevel,
         /// Whether `chunk_lod` keeps the level a position has.
         sticky_lod: bool,
-        /// The fill hints of particular chunks, and of every other chunk.
+        /// The fill hints of particular chunks, and of every other chunk. A
+        /// rule, when set, gives the hint of every chunk instead.
         hinted: HashMap<ChunkKey, FillHint<u8>>,
         hint_elsewhere: FillHint<u8>,
+        hint_rule: Option<fn(ChunkKey) -> FillHint<u8>>,
+        /// How many fill hints were asked for.
+        hint_calls: Arc<AtomicUsize>,
         /// The materials the world declares translucent.
         translucent: Vec<(u8, Translucency)>,
     }
@@ -1506,6 +1838,8 @@ mod tests {
                 sticky_lod: false,
                 hinted: HashMap::new(),
                 hint_elsewhere: FillHint::Unknown,
+                hint_rule: None,
+                hint_calls: Arc::default(),
                 translucent: Vec::new(),
             }
         }
@@ -1567,6 +1901,10 @@ mod tests {
         }
 
         fn chunk_fill_hint(&self, key: ChunkKey) -> FillHint<u8> {
+            self.hint_calls.fetch_add(1, Ordering::Relaxed);
+            if let Some(rule) = self.hint_rule {
+                return rule(key);
+            }
             self.hinted
                 .get(&key)
                 .copied()
@@ -1698,6 +2036,7 @@ mod tests {
             occupied,
             wanted,
             &mut RayPoints::default(),
+            &mut FloodMemory::default(),
             &mut StdRng::seed_from_u64(1),
         )
     }
@@ -2504,6 +2843,7 @@ mod tests {
             &lookup,
             0,
             &mut RayPoints::default(),
+            &mut FloodMemory::default(),
             &mut StdRng::seed_from_u64(1),
         );
 
@@ -2963,6 +3303,7 @@ mod tests {
             &lookup,
             0,
             &mut RayPoints::default(),
+            &mut FloodMemory::default(),
             &mut StdRng::seed_from_u64(1),
         )
     }
@@ -3074,6 +3415,7 @@ mod tests {
                 &*occupied,
                 1000,
                 &mut points,
+                &mut FloodMemory::default(),
                 &mut rng,
             );
             for key in plan.spawn {
@@ -3131,6 +3473,7 @@ mod tests {
                     &occupied,
                     1000,
                     &mut points,
+                    &mut FloodMemory::default(),
                     &mut rng,
                 );
                 assert!(plan.retire.is_empty(), "retired {:?}", plan.retire);
@@ -3319,5 +3662,314 @@ mod tests {
             plan.spawn
         );
         assert!(!plan.spawn.contains(&existing(far_ahead)));
+    }
+
+    // --- The flood memory -----------------------------------------------------
+
+    /// A small world of general content, in rows of chunks along y: rock below
+    /// row 8, a band of mixed chunks in rows 8 and 9, air above, and floating
+    /// mixed chunks in row 12 over the first two of every four chunks along x
+    /// and z. Its fill hints declare every chunk, at any level, that is all
+    /// air or all rock, as `IslandsLodWorld` of the bench does.
+    fn floating_chunks(key: ChunkKey) -> FillHint<u8> {
+        let reaches_columns = |min: i32, extent: i32| {
+            extent >= 4 || (min..min + extent).any(|chunk| chunk.rem_euclid(4) < 2)
+        };
+        let (min, extent) = (key.position, key.extent());
+        let (bottom, top) = (min.y, min.y + extent);
+        if top <= 8 {
+            return FillHint::Uniform(WorldVoxel::Solid(1));
+        }
+        let band = bottom < 10 && top > 8;
+        let floating = bottom <= 12
+            && top > 12
+            && reaches_columns(min.x, extent)
+            && reaches_columns(min.z, extent);
+        if band || floating {
+            FillHint::Unknown
+        } else {
+            FillHint::Uniform(WorldVoxel::Air)
+        }
+    }
+
+    /// The occupancy a chunk of `config` publishes with: that of its fill hint,
+    /// or opaque in places where it has none.
+    fn published(config: &TestWorld, key: ChunkKey) -> Occupancy {
+        match config.chunk_fill_hint(key) {
+            FillHint::Uniform(WorldVoxel::Solid(_)) => Occupancy::Opaque,
+            FillHint::Uniform(_) => Occupancy::Open,
+            FillHint::Unknown => MIXED,
+        }
+    }
+
+    /// Streams `config` with a camera at each of `path` in turn, then for
+    /// `rest` plans more at the last one. Each spawned chunk publishes at once,
+    /// and each retired chunk goes. With `remember`, one flood memory carries
+    /// from plan to plan; without it, each plan floods afresh, as before the
+    /// memory. Returns the chunks that exist at the end.
+    fn stream(
+        config: &TestWorld,
+        path: &[Vec<CameraSnapshot>],
+        rest: usize,
+        remember: bool,
+    ) -> HashSet<ChunkKey> {
+        let materials = MaterialTable::of_config(config, 0);
+        let mut occupied = Occupied::new();
+        let mut points = RayPoints::default();
+        let mut memory = FloodMemory::default();
+        let mut rng = StdRng::seed_from_u64(3);
+        let last = path.last().expect("a path");
+        for cameras in path.iter().chain(std::iter::repeat_n(last, rest)) {
+            if !remember {
+                memory = FloodMemory::default();
+            }
+            let keys: Vec<_> = occupied.keys().copied().collect();
+            let plan = plan(
+                config,
+                &materials,
+                cameras,
+                keys,
+                &occupied,
+                1000,
+                &mut points,
+                &mut memory,
+                &mut rng,
+            );
+            for key in plan.spawn {
+                occupied.insert(key, published(config, key));
+            }
+            for key in plan.retire {
+                occupied.remove(&key);
+            }
+        }
+        occupied.into_keys().collect()
+    }
+
+    /// Plans with `memory` for a camera at `C` looking along -z, with
+    /// `occupied` as the chunks that exist, and counts the fill hints the plan
+    /// asked for.
+    fn plan_counting_hints(
+        config: &TestWorld,
+        occupied: &Occupied,
+        memory: &mut FloodMemory,
+    ) -> (StreamingPlan, usize) {
+        config.hint_calls.store(0, Ordering::Relaxed);
+        let plan = plan(
+            config,
+            &MaterialTable::of_config(config, 0),
+            &[camera(C, Vec3::NEG_Z)],
+            occupied.keys().copied(),
+            occupied,
+            0,
+            &mut RayPoints::default(),
+            memory,
+            &mut StdRng::seed_from_u64(1),
+        );
+        (plan, config.hint_calls.load(Ordering::Relaxed))
+    }
+
+    #[test]
+    fn with_the_cameras_still_the_flood_fill_crosses_each_hinted_chunk_once() {
+        let config = TestWorld {
+            spawning_distance: 6,
+            spawning_rays: 1,
+            hint_elsewhere: FillHint::Uniform(WorldVoxel::Air),
+            ..default()
+        };
+        let mut memory = FloodMemory::default();
+        let (first, first_hints) =
+            plan_counting_hints(&config, &Occupied::new(), &mut memory);
+        let occupied: Occupied = first
+            .spawn
+            .iter()
+            .map(|&key| (key, Occupancy::Open))
+            .collect();
+
+        let (second, second_hints) = plan_counting_hints(&config, &occupied, &mut memory);
+
+        assert!(second.spawn.is_empty(), "spawned {:?}", second.spawn);
+        assert!(
+            second_hints * 20 < first_hints,
+            "the second plan asked for {second_hints} fill hints, the first {first_hints}"
+        );
+    }
+
+    #[test]
+    fn a_voxel_edit_spawns_a_hinted_chunk_the_flood_fill_crossed_before() {
+        let config = TestWorld {
+            spawning_distance: 6,
+            hint_elsewhere: FillHint::Uniform(WorldVoxel::Air),
+            ..default()
+        };
+        // Behind the camera, where no ray goes.
+        let edited = existing(C + IVec3::new(0, 0, 3));
+        let mut memory = FloodMemory::default();
+        let (first, _) = plan_counting_hints(&config, &Occupied::new(), &mut memory);
+        assert!(!first.spawn.contains(&edited));
+        let occupied: Occupied = first
+            .spawn
+            .iter()
+            .map(|&key| (key, Occupancy::Open))
+            .collect();
+        let lookup = WithEdits {
+            occupied: &occupied,
+            edited: vec![edited],
+        };
+
+        memory.note_edited([edited.position]);
+        let second = plan(
+            &config,
+            &MaterialTable::of_config(&config, 0),
+            &[camera(C, Vec3::NEG_Z)],
+            occupied.keys().copied(),
+            &lookup,
+            0,
+            &mut RayPoints::default(),
+            &mut memory,
+            &mut StdRng::seed_from_u64(1),
+        );
+
+        assert_eq!(second.spawn, vec![edited]);
+    }
+
+    #[test]
+    fn a_moving_camera_still_spawns_out_of_view_chunks_past_hinted_ones_it_crossed() {
+        // Behind the camera, where no ray goes, and out of range until the
+        // camera backs towards it, a chunk with no hint in hinted air. The
+        // flood fill crossed the hinted chunks around it before it came into
+        // range, and more of them than one plan crosses again.
+        let far = C + IVec3::new(0, 0, 9);
+        let config = TestWorld {
+            spawning_distance: 8,
+            hint_elsewhere: FillHint::Uniform(WorldVoxel::Air),
+            hinted: [(existing(far), FillHint::Unknown)].into_iter().collect(),
+            ..default()
+        };
+        assert!(within(C, 8).len() > 2 * RECROSSED_PER_PLAN);
+        let path: Vec<_> = [0, 0, 1, 2]
+            .map(|z| vec![camera(C + IVec3::new(0, 0, z), Vec3::NEG_Z)])
+            .to_vec();
+
+        let rest = within(C, 8).len() / RECROSSED_PER_PLAN + 1;
+        let streamed = stream(&config, &path, rest, true);
+
+        assert!(streamed.contains(&existing(far)));
+    }
+
+    #[test]
+    fn under_a_spawn_cap_the_flood_fill_still_spawns_every_chunk_past_hinted_ones() {
+        let uncapped = TestWorld {
+            spawning_distance: 6,
+            hint_rule: Some(floating_chunks),
+            ..default()
+        };
+        let capped = TestWorld {
+            max_spawn_per_frame: 5,
+            ..uncapped.clone()
+        };
+        let path = vec![vec![camera(C, Vec3::NEG_Z)]];
+
+        let remembered = stream(&capped, &path, 200, true);
+
+        // A flood fill afresh each plan stops at the chunks spawned since the
+        // last plan, so under the cap it loses the band chunks below those it
+        // spawned first. The memory starts again where the cap stopped it, so
+        // it spawns what one plan without the cap spawns.
+        let afresh_capped = stream(&capped, &path, 200, false);
+        let afresh_uncapped = stream(&uncapped, &path, 200, false);
+        assert!(
+            remembered.is_superset(&afresh_capped),
+            "missing {:?}",
+            afresh_capped.difference(&remembered).collect::<Vec<_>>()
+        );
+        assert_eq!(remembered, afresh_uncapped);
+    }
+
+    /// Solid below y = 5, mixed from 5 to 10, and air above. The band chunks
+    /// from y = 6 to 8 touch no chunk that a fill hint stands for.
+    fn thick_band(key: ChunkKey) -> FillHint<u8> {
+        let (bottom, top) = (key.position.y, key.position.y + key.extent());
+        if top <= 5 {
+            FillHint::Uniform(WorldVoxel::Solid(1))
+        } else if bottom < 10 {
+            FillHint::Unknown
+        } else {
+            FillHint::Uniform(WorldVoxel::Air)
+        }
+    }
+
+    #[test]
+    fn under_a_spawn_cap_the_flood_fill_still_spawns_chunks_it_reaches_only_past_spawned_ones(
+    ) {
+        let uncapped = TestWorld {
+            spawning_distance: 6,
+            hint_rule: Some(thick_band),
+            ..default()
+        };
+        let capped = TestWorld {
+            max_spawn_per_frame: 5,
+            ..uncapped.clone()
+        };
+        let path = vec![vec![camera(C, Vec3::NEG_Z)]];
+
+        // The cap stops the flood fill after the first band chunks it spawns.
+        // Those chunks stop the next flood fill, so it starts from their
+        // neighbours instead.
+        let remembered = stream(&capped, &path, 400, true);
+
+        let afresh_uncapped = stream(&uncapped, &path, 1, false);
+        assert_eq!(remembered, afresh_uncapped);
+    }
+
+    #[test]
+    fn the_flood_memory_streams_the_chunks_a_flood_fill_afresh_each_plan_streams() {
+        let lod = TestWorld {
+            spawning_distance: 8,
+            lod_bands: vec![(3, 0), (6, 1)],
+            far_lod: 2,
+            hint_rule: Some(floating_chunks),
+            ..default()
+        };
+        let in_view = TestWorld {
+            despawn_out_of_view: true,
+            ..lod.clone()
+        };
+        // Flying along x, turning, and two cameras apart.
+        let flying: Vec<_> = (0..12)
+            .map(|x| vec![camera(C + IVec3::new(x, 0, 0), Vec3::NEG_Z)])
+            .collect();
+        let turning: Vec<_> = (0..12)
+            .map(|step| {
+                let angle = step as f32 * 0.5;
+                let direction = Vec3::new(angle.sin(), -0.2, -angle.cos());
+                vec![camera(C, direction)]
+            })
+            .collect();
+        let two: Vec<_> = (0..12)
+            .map(|x| {
+                vec![
+                    camera(C + IVec3::new(x, 0, 0), Vec3::NEG_Z),
+                    camera(C + IVec3::new(-6, 2, 4), Vec3::X),
+                ]
+            })
+            .collect();
+
+        for (config, path, name) in [
+            (&lod, &flying, "flying"),
+            (&lod, &turning, "turning"),
+            (&lod, &two, "two cameras"),
+            (&in_view, &flying, "flying, in view only"),
+            (&in_view, &turning, "turning, in view only"),
+        ] {
+            let remembered = stream(config, path, 60, true);
+            let afresh = stream(config, path, 60, false);
+
+            let missing: Vec<_> = afresh.difference(&remembered).collect();
+            let extra: Vec<_> = remembered.difference(&afresh).collect();
+            assert!(
+                missing.is_empty() && extra.is_empty(),
+                "{name}: missing {missing:?}, extra {extra:?}"
+            );
+        }
     }
 }

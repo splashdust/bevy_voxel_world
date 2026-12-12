@@ -21,7 +21,9 @@ use crate::{
     meshing::FaceGroup,
     plugin::WorldMaterial,
     pool_budget::PoolBudget,
-    streaming_policy::{self, CameraSnapshot, ChunkLookup, Occupancy, RayPoints},
+    streaming_policy::{
+        self, CameraSnapshot, ChunkLookup, FloodMemory, Occupancy, RayPoints,
+    },
     translucency::TranslucentLook,
     voxel_edits::{CommittedEdits, VoxelEdits},
     voxel_material::LoadingTexture,
@@ -184,6 +186,11 @@ where
     ///
     /// `ray_points` carries where the spawning rays of each camera go from one
     /// frame to the next, so that each frame fills the gaps the last one left.
+    /// `flood` carries the hinted chunks the flood fill of `Close` spawning
+    /// has crossed. A change of the configuration or the materials can change
+    /// any fill hint, so it makes `flood` forget them. The flood fill also
+    /// starts again around each chunk that the voxel edits of this frame
+    /// changed.
     #[allow(clippy::too_many_arguments)]
     pub fn stream_chunks(
         mut requests: ResMut<ChunkRequests<C>>,
@@ -197,6 +204,7 @@ where
         materials: Res<WorldMaterials<C>>,
         camera_info: CameraInfo<C>,
         mut ray_points: Local<RayPoints>,
+        mut flood: Local<FloodMemory>,
     ) {
         #[cfg(feature = "trace")]
         let _span = bevy::log::info_span!("stream_chunks").entered();
@@ -210,9 +218,25 @@ where
                 )
             })
             .collect();
+        let regenerated = requests.take_regenerated();
         if cameras.is_empty() {
+            // Voxel edits made while no camera plans aren't flooded from, so
+            // the first plan with a camera floods afresh.
+            flood.forget();
             return;
         }
+
+        // Each of these can change any fill hint.
+        if configuration.is_changed() || materials.is_changed() || regenerated {
+            flood.forget();
+        }
+        flood.note_edited(
+            requests
+                .edited
+                .iter()
+                .filter(|set| set.grid == GridId::WORLD)
+                .map(|set| set.chunk),
+        );
 
         let chunk_map_read_lock = chunk_map.get_read_lock();
         let committed_edits = voxel_edits.committed();
@@ -244,6 +268,7 @@ where
             budget
                 .spawn_budget(configuration.max_active_chunk_threads(), index.waiting()),
             &mut ray_points,
+            &mut flood,
             &mut rand::rng(),
         );
         let root = configuration

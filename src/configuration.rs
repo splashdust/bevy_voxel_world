@@ -115,7 +115,9 @@ pub enum ChunkSpawnStrategy {
     /// chunks outside of the viewport are still only spawned within `min_despawn_distance`,
     /// since they would be despawned right away. If this strategy is used a flood fill will
     /// be used to find unspawned chunks and therefore it might make sense to lower the
-    /// `spawning_rays` option.
+    /// `spawning_rays` option. The flood fill crosses the chunks that a
+    /// [`chunk_fill_hint`](VoxelWorldConfig::chunk_fill_hint) stands for without
+    /// spawning them: see there for what that costs.
     Close,
 }
 
@@ -288,10 +290,22 @@ pub trait VoxelWorldConfig: Resource + Default + Clone {
     ///
     /// This is called for every missing chunk a spawning ray passes through. In
     /// a world with translucent materials, it is also called for every chunk a
-    /// ray reaches that is spawned but not yet published. With [`ChunkSpawnStrategy::Close`] it is also called each frame for every
-    /// hinted chunk within the spawning distance, since the flood fill continues
-    /// past hinted chunks without spawning them. Keep it cheap: a few
+    /// ray reaches that is spawned but not yet published. Keep it cheap: a few
     /// comparisons on the key, not a noise sample.
+    ///
+    /// With [`ChunkSpawnStrategy::Close`], the flood fill also crosses the
+    /// hinted chunks within the spawning distance without spawning them, so as
+    /// to reach the chunks past them. It calls this for each chunk around a
+    /// hinted chunk it crosses. The flood fill remembers the hinted chunks it
+    /// has crossed:
+    ///
+    /// - While the cameras stay still, it crosses each hinted chunk once.
+    /// - While a camera moves, it crosses a bounded number of them again each
+    ///   frame. A chunk past them that no spawning ray reaches, such as one
+    ///   out of view, may then spawn some frames later.
+    /// - When the config resource changes, as Bevy detects changes, it crosses
+    ///   every hinted chunk afresh. A system that takes the config by `ResMut`
+    ///   every frame therefore has it cross every hinted chunk every frame.
     ///
     /// The hint must hold at every LOD level: a chunk above level 0 is uniform
     /// only when its whole extent is.
