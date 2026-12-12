@@ -853,7 +853,7 @@ impl<'a, C: VoxelWorldConfig, L: ChunkLookup> Planner<'a, C, L> {
         // chunks it crosses again.
         let first_seed = chunks_deque.len();
         let seeds = if flood {
-            memory.take_seeds(RECROSSED_PER_PLAN)
+            memory.take_seeds(RECROSSED_PER_PLAN, |key| self.unwanted_region(key))
         } else {
             Vec::new()
         };
@@ -1289,8 +1289,8 @@ fn r2_point(index: u64) -> Vec2 {
 /// Crossing a chunk again costs what the flood fill spent on the chunk when it
 /// first crossed it, which is a `chunk_lod` call and a chunk lookup for each of
 /// its 26 neighbours. So this bounds what a moving camera costs the flood fill
-/// each frame. The flood fill crosses every stale chunk again within as many
-/// plans as the crossed chunks number, divided by this.
+/// each frame. The flood fill crosses every stale chunk in range again within
+/// as many plans as those chunks number, divided by this.
 const RECROSSED_PER_PLAN: usize = 512;
 
 /// What the flood fill of `Close` spawning keeps from one plan to the next.
@@ -1311,7 +1311,9 @@ const RECROSSED_PER_PLAN: usize = 512;
 ///   every crossed chunk turns stale. Each plan crosses the oldest stale ones
 ///   again, `RECROSSED_PER_PLAN` of them, so the cost of a moving camera is
 ///   bounded. Until then the flood fill still stops at a stale chunk. The
-///   spawning rays find the chunks in view in the meantime.
+///   spawning rays find the chunks in view in the meantime. A stale chunk now
+///   out of range is forgotten as the plans reach it, without counting
+///   against `RECROSSED_PER_PLAN`.
 /// - A voxel edit decides whether the fill hint of a chunk it reaches stands,
 ///   so the next flood fill starts from the chunks around each edited chunk.
 /// - The spawn cap stops the flood fill before it takes the chunks around one
@@ -1431,7 +1433,18 @@ impl FloodMemory {
     /// Takes the positions this flood fill starts from: the seeds left by the
     /// last plan, and those of up to `stale` stale crossed chunks, oldest
     /// first, which it forgets so as to cross them again.
-    fn take_seeds(&mut self, stale: usize) -> Vec<IVec3> {
+    ///
+    /// A stale chunk that `unwanted` rejects, such as one a moving camera left
+    /// out of range, is forgotten on the way without a seed. The flood fill
+    /// would skip that chunk anyway. Such a chunk doesn't count against
+    /// `stale`, so the memory shrinks as fast as the cameras leave chunks
+    /// behind. Counted, those chunks would hold back the stale chunks still in
+    /// range, and on a fast flight the memory would grow without bound.
+    fn take_seeds(
+        &mut self,
+        stale: usize,
+        unwanted: impl Fn(ChunkKey) -> bool,
+    ) -> Vec<IVec3> {
         let mut seeds = std::mem::take(&mut self.seeds);
         let mut left = stale;
         while left > 0 {
@@ -1445,8 +1458,10 @@ impl FloodMemory {
                     break;
                 }
                 self.crossed.remove(&key);
-                seeds.push(key.position);
-                left -= 1;
+                if !unwanted(key) {
+                    seeds.push(key.position);
+                    left -= 1;
+                }
             }
             self.order.pop_front();
         }
