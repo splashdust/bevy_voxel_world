@@ -397,8 +397,16 @@ fn default_material_variant(
 
 /// Sets up giving the chunks of world `C` the default material, wrapped in
 /// the crate's light bindings if the world shows its light.
-fn add_default_material_path<C: VoxelWorldConfig>(app: &mut App, config: &C) {
-    let material = default_material::<C>(app, config);
+fn add_default_material_path<C: VoxelWorldConfig>(
+    app: &mut App,
+    config: &C,
+    texture: Option<(Handle<Image>, u32)>,
+) {
+    let texture = texture.or_else(|| {
+        let (path, layers) = config.voxel_texture()?;
+        Some((app.world().resource::<AssetServer>().load(path), layers))
+    });
+    let material = default_material::<C>(app, texture);
     #[cfg(feature = "light_propagation")]
     if let Some(light) = config.light_propagation().filter(|light| light.shown) {
         crate::light::material::add_lit_material_path::<C, _>(
@@ -520,6 +528,7 @@ where
 {
     spawn_meshes: bool,
     use_custom_material: bool,
+    voxel_texture: Option<(Handle<Image>, u32)>,
     config: C,
     material: M,
     translucent_variants: Option<VariantFn<M>>,
@@ -534,15 +543,26 @@ where
             config,
             spawn_meshes: true,
             use_custom_material: false,
+            voxel_texture: None,
             material: StandardMaterial::default(),
             translucent_variants: None,
         }
+    }
+
+    /// Overrides [`VoxelWorldConfig::voxel_texture`] for the default material.
+    ///
+    /// `layers` is the number of vertically stacked tiles. The plugin converts
+    /// the image to a texture array in place.
+    pub fn with_voxel_texture(mut self, image: Handle<Image>, layers: u32) -> Self {
+        self.voxel_texture = Some((image, layers));
+        self
     }
 
     pub fn minimal() -> Self {
         Self {
             spawn_meshes: false,
             use_custom_material: false,
+            voxel_texture: None,
             config: C::default(),
             material: StandardMaterial::default(),
             translucent_variants: None,
@@ -577,6 +597,7 @@ where
         VoxelWorldPlugin {
             spawn_meshes: self.spawn_meshes,
             use_custom_material: true,
+            voxel_texture: None,
             config: self.config,
             material,
             translucent_variants: None,
@@ -653,6 +674,7 @@ impl Default for VoxelWorldPlugin<DefaultWorld, StandardMaterial> {
         Self {
             spawn_meshes: true,
             use_custom_material: false,
+            voxel_texture: None,
             config: DefaultWorld,
             material: StandardMaterial::default(),
             translucent_variants: None,
@@ -870,7 +892,7 @@ where
                     self.translucent_variants.clone(),
                 );
             } else {
-                add_default_material_path(app, &self.config);
+                add_default_material_path(app, &self.config, self.voxel_texture.clone());
             }
         }
 
