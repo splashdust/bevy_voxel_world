@@ -1153,6 +1153,46 @@ fn assert_only_missing_texture_world_waits<Other: VoxelWorldConfig, M: Material>
 }
 
 #[test]
+fn texture_handle_overrides_configured_path() {
+    let mut app = meshing_app();
+    let handle = app.world().resource::<Assets<Image>>().reserve_handle();
+    app.add_plugins(
+        VoxelWorldPlugin::with_config(TexturedWorld)
+            .with_voxel_texture(handle.clone(), 2),
+    )
+    .add_systems(Startup, spawn_camera::<TexturedWorld>);
+
+    update_until(&mut app, "a chunk mesh", has_chunk_mesh::<TexturedWorld>);
+    assert!(chunk_materials::<TexturedWorld, DefaultVoxelMaterial>(&mut app).is_empty());
+    assert!(app
+        .world()
+        .resource::<AssetServer>()
+        .get_handle::<Image>("example_voxel_texture.png")
+        .is_none());
+
+    let mut image = Image::default();
+    image.resize(bevy::render::render_resource::Extent3d {
+        height: 2,
+        ..default()
+    });
+    app.world_mut()
+        .resource_mut::<Assets<Image>>()
+        .insert(handle.id(), image)
+        .unwrap();
+
+    let material = the_chunk_material::<TexturedWorld, DefaultVoxelMaterial>(&mut app);
+    let materials = app.world().resource::<Assets<DefaultVoxelMaterial>>();
+    assert_eq!(
+        materials.get(&material).unwrap().extension.voxels_texture,
+        handle
+    );
+    let images = app.world().resource::<Assets<Image>>();
+    let image = images.get(&handle).unwrap();
+    assert_eq!(image.texture_descriptor.size.depth_or_array_layers, 2);
+    assert_eq!(image.height(), 1);
+}
+
+#[test]
 fn worlds_with_different_voxel_textures_get_different_materials() {
     let mut app = meshing_app();
     // Normally registered by RenderPlugin.
