@@ -332,17 +332,14 @@ pub(crate) type DefaultVoxelMaterial =
 /// Makes the default material of world `C`, ready to be added as an asset.
 ///
 /// The material samples the world's voxel texture, or the built-in texture if
-/// the world has none. Chunks wait for a voxel texture loaded from a file until
-/// `prepare_texture` has made it an array texture.
+/// the world has none. For a supplied texture, chunks get their material
+/// after `prepare_texture` processes the image.
 pub(crate) fn default_material<C: VoxelWorldConfig>(
     app: &mut App,
-    config: &C,
+    texture: Option<(Handle<Image>, u32)>,
 ) -> DefaultVoxelMaterial {
-    let loading_texture: LoadingTexture<C> = match config.voxel_texture() {
-        Some((img_path, layers)) => {
-            let asset_server = app.world().resource::<AssetServer>();
-            LoadingTexture::new(false, asset_server.load(img_path), layers)
-        }
+    let loading_texture: LoadingTexture<C> = match texture {
+        Some((handle, layers)) => LoadingTexture::new(false, handle, layers),
         None => {
             let mut image = Image::from_buffer(
                 include_bytes!("shaders/default_texture.png"),
@@ -379,20 +376,16 @@ pub(crate) fn default_material<C: VoxelWorldConfig>(
 }
 
 pub(crate) fn prepare_texture<C: VoxelWorldConfig>(
-    asset_server: Res<AssetServer>,
     mut loading_texture: ResMut<LoadingTexture<C>>,
     mut images: ResMut<Assets<Image>>,
 ) {
-    if loading_texture.is_loaded
-        || !matches!(
-            asset_server.get_load_state(loading_texture.handle.clone().id()),
-            Some(bevy::asset::LoadState::Loaded)
-        )
-    {
+    if loading_texture.is_loaded {
         return;
     }
 
-    let mut image = images.get_mut(&loading_texture.handle).unwrap();
+    let Some(mut image) = images.get_mut(&loading_texture.handle) else {
+        return;
+    };
     if let Err(err) = prepare_voxel_texture(&mut image, loading_texture.layers) {
         warn_once!("Failed to prepare voxel texture as a texture array: {err}");
     }
