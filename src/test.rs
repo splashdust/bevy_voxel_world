@@ -3867,6 +3867,8 @@ mod material_looks;
 mod meshing;
 mod not_loaded;
 mod scripted_generator;
+#[cfg(feature = "world_file")]
+mod scripted_source;
 #[cfg(feature = "sub_grids")]
 mod sub_grids;
 mod sync;
@@ -3874,3 +3876,5 @@ mod translucency;
 mod translucent_streaming;
 mod waiting_for_data;
 mod warnings;
+#[cfg(feature = "world_file")]
+mod world_file;

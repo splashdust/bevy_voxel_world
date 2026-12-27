@@ -939,6 +939,9 @@ where
         #[cfg(feature = "dislodged_fragments")]
         crate::dislodged_fragments::build(app, &self.config);
 
+        #[cfg(feature = "world_file")]
+        crate::world_file::build::<C>(app);
+
         app.insert_resource(self.config.clone());
     }
 }

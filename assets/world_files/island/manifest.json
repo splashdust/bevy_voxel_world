@@ -1,0 +1,87 @@
+{
+  "example:title": "Gull Island",
+  "format_version": 1,
+  "hash_algorithm": "blake3",
+  "region_edge": 64,
+  "sections": [
+    {
+      "compression": "none",
+      "encoding": "application/json",
+      "id": 1,
+      "kind": "bvw:materials",
+      "part": {
+        "hash": "5256cd31c28cabe63bfb9f38a86f2ef408c22f349cb13b255bc2f2324ce6be81",
+        "size": 431
+      },
+      "required": true
+    },
+    {
+      "compression": "deflate",
+      "encoding": "bvw:paletted",
+      "id": 2,
+      "index": {
+        "hash": "86b82ef818b309813d5a378cb60f4e6895bfdda7ecdb8d01599baf4f1817c63f",
+        "layout": "flat",
+        "size": 3710
+      },
+      "keys": "region",
+      "kind": "bvw:voxels",
+      "required": true
+    },
+    {
+      "compression": "deflate",
+      "encoding": "bvw:hint-table",
+      "id": 3,
+      "kind": "bvw:fill-hints",
+      "part": {
+        "hash": "117e7c4bb5f65c990eb91741e3ae484fa57f785c23b9de8083586ddb4841a6b4",
+        "size": 111
+      },
+      "required": false,
+      "sources": [
+        {
+          "hash": "dc2e5e016befc30594c875ceb1056bfa5cb1a3e97f7ca389509cf6c6f341494e",
+          "section": 2
+        }
+      ]
+    },
+    {
+      "attributes": {
+        "levels": [
+          1,
+          2,
+          3
+        ]
+      },
+      "compression": "deflate",
+      "encoding": "bvw:paletted",
+      "id": 4,
+      "index": {
+        "hash": "bf0b45ec28b1a2c33505dba9c698acfba32fc208242efe3771693a92b3db1336",
+        "layout": "flat",
+        "size": 2783
+      },
+      "keys": "region",
+      "kind": "bvw:coarse-voxels",
+      "required": false,
+      "sources": [
+        {
+          "hash": "dc2e5e016befc30594c875ceb1056bfa5cb1a3e97f7ca389509cf6c6f341494e",
+          "section": 2
+        }
+      ]
+    },
+    {
+      "compression": "none",
+      "encoding": "application/json",
+      "id": 5,
+      "kind": "bvw:markers",
+      "part": {
+        "hash": "d9d34ad5dbeccf3a2daba98d796d1f82b8c96f4dafbecf6ffb682ba05c244d40",
+        "size": 256
+      },
+      "required": false
+    }
+  ],
+  "writer": "bvw_world_file 0.1.0"
+}

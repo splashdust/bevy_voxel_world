@@ -262,6 +262,8 @@ pub struct VoxelWorld<'w, 's, C: VoxelWorldConfig> {
         Res<'w, VoxelEdits<C, <C as VoxelWorldConfig>::MaterialIndex>>,
     pub(crate) generator: Res<'w, WorldGenerator<C>>,
     untextured: Res<'w, UntexturedImages<C>>,
+    #[cfg(feature = "world_file")]
+    adopted: Res<'w, crate::world_file::AdoptedLooks<C>>,
     #[cfg(feature = "light_propagation")]
     light: Option<Res<'w, crate::light::LightSettings<C>>>,
     #[cfg(feature = "light_propagation")]
@@ -820,6 +822,48 @@ impl<C: VoxelWorldConfig> VoxelWorld<'_, '_, C> {
     /// change redoes. A second call before then replaces the first.
     pub fn set_looks(&mut self, looks: Option<MaterialLooks<C::MaterialIndex>>) {
         self.chunk_requests.set_looks(looks);
+    }
+
+    /// Has the world draw with the material looks of the world file at
+    /// `path`, and with `unnamed` for every material index they don't name.
+    ///
+    /// `path` names the world file as a [`WorldFileGenerator`] opens it, so the
+    /// world adopts the looks of the file its generator reads. Once the
+    /// material table of the file is bound, its loader fetches every image a
+    /// texture of the table names, and decodes it. Once every image is in, the
+    /// world takes the looks of the file through
+    /// [`set_looks`](Self::set_looks), and keeps the looks it had until then.
+    /// It takes the looks of each new revision too, once their images are in,
+    /// and a reload that changes only looks redoes only what their change
+    /// needs.
+    ///
+    /// - The looks replace those of the world: all four hooks of the config
+    ///   that a set of material looks replaces. So a material of a fallback
+    ///   that the file doesn't name, such as the stone of a terrain, draws in
+    ///   `unnamed`.
+    /// - Where the binding gives several entries one material index, the
+    ///   entry with the lowest material ID gives its look, with one warning
+    ///   naming the others.
+    /// - A texture whose image the file lacks, whose image a texture can't
+    ///   use, or whose image fails to load for good, draws untextured, in its
+    ///   colour alone, with a warning. An image failing in passing is
+    ///   retried, and holds the looks back until it loads.
+    ///
+    /// The looks reach the world through the world, never through the
+    /// generator, which carries no material properties. A world that doesn't
+    /// call this keeps the looks of its config, and its world file fetches no
+    /// image unless another world adopts its looks. A second call replaces
+    /// the first. The world doesn't adopt the looks of a path that no
+    /// generator opens.
+    ///
+    /// [`WorldFileGenerator`]: crate::world_file::WorldFileGenerator
+    #[cfg(feature = "world_file")]
+    pub fn adopt_looks(
+        &mut self,
+        path: impl Into<bevy::asset::AssetPath<'static>>,
+        unnamed: crate::material_looks::UnnamedLook,
+    ) {
+        self.adopted.adopt(path, unnamed);
     }
 
     /// Returns each image of the set of material looks of the world that the

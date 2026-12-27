@@ -2012,7 +2012,7 @@ dependencies = [
 
 [[package]]
 name = "bevy_voxel_world"
-version = "0.20.0"
+version = "0.21.0"
 dependencies = [
  "ahash",
  "avian3d",
@@ -2020,6 +2020,7 @@ dependencies = [
  "bevy_northstar",
  "bevy_panorbit_camera",
  "block-mesh",
+ "bvw_world_file",
  "futures-lite",
  "getrandom 0.3.4",
  "getrandom 0.4.4",
@@ -2031,6 +2032,7 @@ dependencies = [
  "postcard",
  "rand 0.10.5",
  "serde",
+ "serde_json",
  "transvoxel",
  "weak-table",
  "web-sys",

@@ -47,6 +47,8 @@ mod voxel_material;
 mod voxel_traversal;
 mod voxel_world;
 mod voxel_world_internal;
+#[cfg(feature = "world_file")]
+pub mod world_file;
 
 pub mod prelude {
     pub use crate::chunk::{Chunk, ChunkKey, MAX_LOD_LEVEL};
