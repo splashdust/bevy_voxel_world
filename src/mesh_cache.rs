@@ -75,9 +75,8 @@ pub(crate) struct MeshRef(pub Arc<GroupMeshes>);
 
 pub(crate) type WeakMeshMap = WeakValueHashMap<u64, Weak<GroupMeshes>>;
 
-// TODO: Refactor this out of MeshCache. This is a bit of an afterthough, since user bundles are added via
-// the meshing delegate function, which only runs if there's no chached mesh for the chunk. Hence the need
-// to cache the user bundle here as well.
+// The meshing delegate supplies the user bundle only on a cache miss.
+// A cached mesh therefore needs its matching bundle.
 type UserBundleMap<UB> = HashMap<u64, UB>;
 
 /// MeshCache uses a weak map to keep track of mesh handles generated for a certain configuration of voxels.
