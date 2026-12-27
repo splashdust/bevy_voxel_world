@@ -9,7 +9,7 @@ use bevy::{
 use std::{marker::PhantomData, sync::Arc};
 
 use crate::{
-    blended_order::{FirstSort, Resorts},
+    blended_order::{FirstSort, Resorts, SortCopies},
     chunk::*,
     chunk_lifecycle::{ChunkIndex, ChunkRequests, SpawnRequest},
     chunk_map::*,
@@ -125,7 +125,7 @@ fn casts_no_shadow(group: FaceGroup, look: &TranslucentLook) -> bool {
 /// as a sub-grid, from touching the `NotShadowCaster` of the child. Without
 /// it, removing that `Propagate` would remove `NotShadowCaster` from every
 /// entity it reached, and the glass would start casting a full shadow.
-fn no_shadow() -> (NotShadowCaster, PropagateOver<NotShadowCaster>) {
+pub(crate) fn no_shadow() -> (NotShadowCaster, PropagateOver<NotShadowCaster>) {
     (NotShadowCaster, PropagateOver::default())
 }
 
@@ -210,6 +210,7 @@ where
         let _span = bevy::log::info_span!("stream_chunks").entered();
         let cameras: Vec<_> = camera_info
             .iter()
+            .filter(|(camera, _)| camera.is_active)
             .map(|(camera, transform)| {
                 CameraSnapshot::new(
                     transform.affine(),
@@ -532,7 +533,8 @@ where
     }
 
     /// Copies the `MeshTag` of each chunk of this world to the children that
-    /// draw its face groups, when the tag or the children change.
+    /// draw its face groups, and their copies for each camera, when the tag
+    /// or the children change. A copy made later takes the tag of its child.
     ///
     /// The tag is set in several places: as a chunk shows its mesh, as its
     /// light lands, as light settings change and as the tag map of sub-grids
@@ -548,10 +550,17 @@ where
                 Or<(Changed<MeshTag>, Changed<GroupChildren>)>,
             ),
         >,
+        sort_copies: Query<&SortCopies<C>>,
     ) {
         for (tag, children) in &chunks {
             for &(_, child) in &children.0 {
-                commands.entity(child).try_insert(MeshTag::new(tag.value));
+                let copies = sort_copies
+                    .get(child)
+                    .into_iter()
+                    .flat_map(SortCopies::entities);
+                for drawn in std::iter::once(child).chain(copies) {
+                    commands.entity(drawn).try_insert(MeshTag::new(tag.value));
+                }
             }
         }
     }

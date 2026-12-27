@@ -114,7 +114,7 @@ fn a_world_returning_no_light_config_spawns_the_same_chunks_with_the_same_compon
         .count();
     assert_eq!(
         (keys.len(), shown),
-        (7, 1),
+        (10, 3),
         "the world spawned or showed other chunks than before"
     );
 
@@ -366,8 +366,8 @@ mod with_feature {
                 .query_filtered::<(), (With<Chunk<LitFloorWorld>>, With<Mesh3d>)>()
                 .iter(app.world())
                 .count();
-            keys.len() == 7
-                && shown == 1
+            keys.len() == 10
+                && shown == 3
                 && keys.iter().all(|key| {
                     chunk_status_of::<LitFloorWorld>(app, *key)
                         == Some(ChunkStatus::Ready)

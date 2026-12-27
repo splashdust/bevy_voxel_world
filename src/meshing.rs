@@ -38,11 +38,15 @@
 //! for faces at many distances. Multiplied faces give the same picture in any
 //! order, so they merge as opaque faces do.
 
-use std::{hash::Hash, sync::Arc};
+use std::{
+    hash::Hash,
+    sync::{Arc, Mutex},
+};
 
 use bevy::{
     asset::RenderAssetUsages,
     mesh::{Indices, VertexAttributeValues},
+    platform::collections::HashMap,
     prelude::*,
     render::render_resource::PrimitiveTopology,
 };
@@ -54,7 +58,7 @@ use crate::{
     material_table::{Drawn, MaterialTable, Seen},
     prelude::TextureIndexMapperFn,
     voxel::WorldVoxel,
-    voxel_material::ATTRIBUTE_TEX_INDEX,
+    voxel_material::{ATTRIBUTE_MATERIAL_SLOT_AND_AO, ATTRIBUTE_TEX_INDEX},
 };
 
 /// Everything a mesher gets to mesh one chunk.
@@ -80,11 +84,153 @@ pub struct MeshingInput<I> {
     pub mesh_shape: UVec3,
     /// The LOD level of the chunk.
     pub lod_level: LodLevel,
-    /// The texture indices of each material, from
+    /// The texture indices of each material: those of the set of material
+    /// looks of the world, where it has one, or else those of
     /// [`texture_index_mapper`](crate::prelude::VoxelWorldConfig::texture_index_mapper).
+    /// A face with no image has
+    /// [`UNTEXTURED_LAYER`](crate::material_looks::UNTEXTURED_LAYER).
     pub texture_index_mapper: TextureIndexMapperFn<I>,
     /// The face rules of the world.
     pub materials: MeshingMaterials<I>,
+    /// The material slot of each material, which a mesher writes into
+    /// [`ATTRIBUTE_MATERIAL_SLOT_AND_AO`](crate::rendering::ATTRIBUTE_MATERIAL_SLOT_AND_AO)
+    /// so the shader finds the colour of the material. A mesher asks it for the
+    /// slot of each face it writes, so the world knows which materials a
+    /// mesh drew in slot 0 for want of a slot.
+    pub material_slots: MaterialSlots<I>,
+}
+
+/// The material slot of each material of a world: the place of its colour in
+/// the colour table the default material reads.
+///
+/// A mesh carries the material slot of each face rather than its colour, so a
+/// change of colour shows on the next frame with no remesh. Slots are only
+/// ever appended for the life of a world, never reused or moved, so giving a
+/// material a slot changes no mesh already made. A material with no slot is
+/// in slot 0, which is kept for every such material, so its colour is theirs:
+/// the colour of the unnamed look in the set of material looks of the world.
+/// Until a world takes a set of material looks, every face is in slot 0,
+/// whose colour is white.
+///
+/// The map is shared, so cloning it costs one reference count.
+pub struct MaterialSlots<I> {
+    slots: Arc<HashMap<I, u32>>,
+    /// Whether the slots of a chunk task note each material they found no
+    /// slot for, which a world with a set of material looks needs.
+    notes_missing: bool,
+    /// The materials found with no slot, in the copy a chunk task meshes
+    /// with while `notes_missing` is set.
+    missing: Option<Arc<Mutex<Vec<I>>>>,
+}
+
+impl<I> Default for MaterialSlots<I> {
+    fn default() -> Self {
+        Self {
+            slots: Arc::new(HashMap::default()),
+            notes_missing: false,
+            missing: None,
+        }
+    }
+}
+
+impl<I> Clone for MaterialSlots<I> {
+    fn clone(&self) -> Self {
+        Self {
+            slots: Arc::clone(&self.slots),
+            notes_missing: self.notes_missing,
+            missing: self.missing.clone(),
+        }
+    }
+}
+
+impl<I: Copy + Eq + Hash> MaterialSlots<I> {
+    /// Returns the material slot of `material`, or 0 if it has none.
+    #[inline]
+    pub fn slot(&self, material: I) -> u32 {
+        if !self.slots.is_empty() {
+            if let Some(&slot) = self.slots.get(&material) {
+                return slot;
+            }
+        }
+        if let Some(missing) = &self.missing {
+            let mut missing = missing.lock().unwrap();
+            if !missing.contains(&material) {
+                missing.push(material);
+            }
+        }
+        0
+    }
+
+    /// Gives `material` the next slot, after the last one handed out, and
+    /// returns it. A material that has a slot keeps it.
+    ///
+    /// A chunk meshed before a material in it got its slot keeps slot 0 for
+    /// it until the chunk remeshes.
+    pub(crate) fn append(&mut self, material: I) -> u32 {
+        let next = self.slots.len() as u32 + 1;
+        *Arc::make_mut(&mut self.slots)
+            .entry(material)
+            .or_insert(next)
+    }
+
+    /// Returns how many slots have been handed out. Slots are only appended,
+    /// so the slots handed out after a count are those above it.
+    pub(crate) fn count(&self) -> u32 {
+        self.slots.len() as u32
+    }
+
+    /// Returns each material with its slot, in no order.
+    pub(crate) fn iter(&self) -> impl Iterator<Item = (I, u32)> + '_ {
+        self.slots.iter().map(|(material, slot)| (*material, *slot))
+    }
+
+    /// Returns each material given a slot after the first `count` were handed
+    /// out.
+    pub(crate) fn given_after(&self, count: u32) -> impl Iterator<Item = I> + '_ {
+        self.slots
+            .iter()
+            .filter(move |(_, slot)| **slot > count)
+            .map(|(material, _)| *material)
+    }
+
+    /// Sets whether chunk tasks note the materials they find with no slot.
+    pub(crate) fn set_notes_missing(&mut self, notes: bool) {
+        self.notes_missing = notes;
+    }
+
+    /// Returns a copy for one chunk task, which notes the materials it finds
+    /// with no slot if the world asks it to.
+    pub(crate) fn for_task(&self) -> Self {
+        Self {
+            slots: Arc::clone(&self.slots),
+            notes_missing: self.notes_missing,
+            missing: self.notes_missing.then(Arc::default),
+        }
+    }
+
+    /// Returns the hash of each material this copy found with no slot, in no
+    /// order. See [`hash_material`].
+    pub(crate) fn missing_hashes(&self) -> Box<[u64]> {
+        self.missing
+            .as_ref()
+            .map(|missing| {
+                missing
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .map(|material| hash_material(*material))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+}
+
+/// The hash by which the meshes of a chunk note each material they drew in
+/// slot 0, so the notes need no type of material. Two materials with one
+/// hash only remesh a chunk more than they need.
+pub(crate) fn hash_material<I: Hash>(material: I) -> u64 {
+    use std::hash::BuildHasher;
+    bevy::platform::hash::FixedHasher.hash_one(material)
 }
 
 /// The face rules of a world, which say which faces of a voxel show, which
@@ -386,6 +532,7 @@ pub fn generate_chunk_mesh<I: Copy + Eq + Hash>(input: &MeshingInput<I>) -> Chun
         &shape,
         &input.texture_index_mapper,
         &input.materials,
+        &input.material_slots,
         texture_scale,
     )
 }
@@ -575,6 +722,7 @@ pub(crate) fn binary_chunk_mesh<I: Copy + Eq + Hash>(
     shape: &RuntimeShape<u32, 3>,
     texture_index_mapper: &TextureIndexMapperFn<I>,
     materials: &MeshingMaterials<I>,
+    material_slots: &MaterialSlots<I>,
     texture_scale: f32,
 ) -> ChunkMeshes {
     let extents = shape.as_array().map(|extent| extent as usize);
@@ -908,9 +1056,9 @@ pub(crate) fn binary_chunk_mesh<I: Copy + Eq + Hash>(
         })
         .collect();
     for (face, quad, look, back) in quads {
-        let mut material_type = match look.voxel {
-            WorldVoxel::Solid(mt) => texture_index_mapper(mt),
-            _ => [0, 0, 0],
+        let (mut material_type, slot) = match look.voxel {
+            WorldVoxel::Solid(mt) => (texture_index_mapper(mt), material_slots.slot(mt)),
+            _ => ([0, 0, 0], 0),
         };
         // A shader picks the texture layer by the normal. The back face of the
         // top faces down, so the layers of the top and the bottom swap for it
@@ -932,7 +1080,7 @@ pub(crate) fn binary_chunk_mesh<I: Copy + Eq + Hash>(
             casts(6),
         ]);
         if let Some(buffers) = &mut buffers[look.group.index()] {
-            buffers.push_quad(&faces[face], &quad, ao, material_type);
+            buffers.push_quad(&faces[face], &quad, ao, material_type, slot);
         }
     }
     let mut meshes = ChunkMeshes::default();
@@ -1002,7 +1150,9 @@ struct MeshBuffers {
     normals: Vec<[f32; 3]>,
     tex_coords: Vec<[f32; 2]>,
     material_types: Vec<[u32; 3]>,
-    colors: Vec<[f32; 4]>,
+    /// The material slot and ambient occlusion level of each vertex, packed
+    /// as [`ATTRIBUTE_MATERIAL_SLOT_AND_AO`] holds them.
+    slots_and_ao: Vec<u32>,
 }
 
 impl MeshBuffers {
@@ -1018,18 +1168,20 @@ impl MeshBuffers {
             normals: Vec::with_capacity(vertex_count),
             tex_coords: Vec::with_capacity(vertex_count),
             material_types: Vec::with_capacity(vertex_count),
-            colors: Vec::with_capacity(vertex_count),
+            slots_and_ao: Vec::with_capacity(vertex_count),
         }
     }
 
     /// Adds `quad`, facing the direction of `face`, with the ambient occlusion
-    /// `ao` at its corners and the texture indices `material_type`.
+    /// levels `ao` at its corners, the texture indices `material_type` and the
+    /// material slot `slot`.
     fn push_quad(
         &mut self,
         face: &FaceNumbers,
         quad: &Quad,
         ao: [u32; 4],
         material_type: [u32; 3],
+        slot: u32,
     ) {
         let direction = face.direction;
         let [normal_axis, u_axis, v_axis] = direction.axes;
@@ -1084,7 +1236,8 @@ impl MeshBuffers {
 
         self.material_types
             .extend(std::iter::repeat_n(material_type, 4));
-        self.colors.extend(ao.map(ao_color));
+        self.slots_and_ao
+            .extend(ao.map(|ao| pack_slot_and_ao(slot, ao)));
     }
 
     fn into_mesh(self) -> Mesh {
@@ -1109,8 +1262,10 @@ impl MeshBuffers {
             ATTRIBUTE_TEX_INDEX,
             VertexAttributeValues::Uint32x3(self.material_types),
         );
-        // Ambient occlusion
-        render_mesh.insert_attribute(Mesh::ATTRIBUTE_COLOR, self.colors);
+        render_mesh.insert_attribute(
+            ATTRIBUTE_MATERIAL_SLOT_AND_AO,
+            VertexAttributeValues::Uint32(self.slots_and_ao),
+        );
         render_mesh.insert_indices(Indices::U32(self.indices));
 
         render_mesh
@@ -1133,14 +1288,10 @@ pub fn scale_texture_coordinates(mesh: &mut Mesh, factor: f32) {
     }
 }
 
-/// The vertex color of a corner with the ambient occlusion `ao`.
-fn ao_color(ao: u32) -> [f32; 4] {
-    match ao {
-        0 => [0.1, 0.1, 0.1, 1.0],
-        1 => [0.3, 0.3, 0.3, 1.0],
-        2 => [0.5, 0.5, 0.5, 1.0],
-        _ => [1.0, 1.0, 1.0, 1.0],
-    }
+/// The value of [`ATTRIBUTE_MATERIAL_SLOT_AND_AO`] for a corner in the
+/// material slot `slot` with the ambient occlusion level `ao`, from 0 to 3.
+fn pack_slot_and_ao(slot: u32, ao: u32) -> u32 {
+    slot << 2 | ao
 }
 
 #[inline]

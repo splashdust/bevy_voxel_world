@@ -73,6 +73,8 @@ struct OrderWorld {
     voxels: fn(IVec3) -> WorldVoxel,
     cameras: Vec<Vec3>,
     order: BlendedOrder,
+    /// Whether the cameras are orthographic, looking along -Z.
+    orthographic: bool,
 }
 
 impl Default for OrderWorld {
@@ -87,6 +89,7 @@ impl OrderWorld {
             voxels,
             cameras: vec![camera],
             order: BlendedOrder::Sorted,
+            orthographic: false,
         }
     }
 
@@ -129,16 +132,44 @@ impl VoxelWorldConfig for OrderWorld {
 
 /// Spawns the cameras of the world. Each camera has its global transform
 /// from the start, as it would after a frame of transform propagation.
-fn spawn_cameras(mut commands: Commands, world: Res<OrderWorld>) {
-    for &camera in &world.cameras {
-        let transform = Transform::from_translation(camera);
-        commands.spawn((
-            Camera3d::default(),
-            transform,
-            GlobalTransform::from(transform),
-            VoxelWorldCamera::<OrderWorld>::default(),
-        ));
+fn spawn_cameras(world: &mut World) {
+    let order = world.resource::<OrderWorld>().clone();
+    for camera in order.cameras {
+        spawn_camera(
+            world,
+            Transform::from_translation(camera),
+            order.orthographic,
+        );
     }
+}
+
+/// Spawns a camera of the world at `transform`, with its global transform.
+///
+/// An orthographic camera gets the render target and projection matrix that
+/// Bevy would compute for it, since nothing computes them headless.
+fn spawn_camera(world: &mut World, transform: Transform, orthographic: bool) -> Entity {
+    let mut entity = world.spawn((
+        Camera3d::default(),
+        transform,
+        GlobalTransform::from(transform),
+        VoxelWorldCamera::<OrderWorld>::default(),
+    ));
+    if orthographic {
+        use bevy::camera::CameraProjection;
+        let mut projection = OrthographicProjection {
+            near: -1000.0,
+            ..OrthographicProjection::default_3d()
+        };
+        projection.update(1280.0, 720.0);
+        let mut camera = Camera::default();
+        camera.computed.target_info = Some(bevy::camera::RenderTargetInfo {
+            physical_size: UVec2::new(1280, 720),
+            scale_factor: 1.0,
+        });
+        camera.computed.clip_from_view = projection.get_clip_from_view();
+        entity.insert((camera, Projection::Orthographic(projection)));
+    }
+    entity.id()
 }
 
 fn app_of(world: OrderWorld) -> App {
@@ -270,6 +301,15 @@ fn normal(triangle: &[Vec3; 3]) -> Vec3 {
 fn back_to_front(triangles: &[[Vec3; 3]], camera: Vec3) -> bool {
     triangles.windows(2).all(|pair| {
         let [before, after] = [&pair[0], &pair[1]].map(|t| centroid(t).distance(camera));
+        before + 1e-4 >= after
+    })
+}
+
+/// Whether the triangles draw deepest first along the view direction
+/// `forward`, by the centre of each triangle.
+fn back_to_front_along(triangles: &[[Vec3; 3]], forward: Vec3) -> bool {
+    triangles.windows(2).all(|pair| {
+        let [before, after] = [&pair[0], &pair[1]].map(|t| centroid(t).dot(forward));
         before + 1e-4 >= after
     })
 }
@@ -407,21 +447,285 @@ fn a_new_chunk_shows_its_blended_faces_sorted_from_its_first_frame() {
     assert_eq!(handles.len(), seen.len());
 }
 
+/// The entities below `chunk` that draw a mesh: its children, and the copies
+/// of its blended child that each sort for a camera of their own.
+fn drawing_entities(app: &App, chunk: Entity) -> Vec<Entity> {
+    let world = app.world();
+    let mut found = Vec::new();
+    let mut below = vec![chunk];
+    while let Some(entity) = below.pop() {
+        for &child in world.get::<Children>(entity).into_iter().flatten() {
+            if world.get::<Mesh3d>(child).is_some() {
+                found.push(child);
+            }
+            below.push(child);
+        }
+    }
+    found
+}
+
+/// The triangles of the blended faces of the chunk at `position` that
+/// `camera` draws, in the order it draws them. Exactly one mesh of the chunk
+/// is in its view.
+fn drawn_for(app: &mut App, camera: Entity, position: IVec3) -> Vec<[Vec3; 3]> {
+    use bevy::camera::visibility::VisibleEntities;
+    let chunk = chunk_entity(app, position);
+    let visible = app
+        .world()
+        .get::<VisibleEntities>(camera)
+        .expect("the camera has visible entities")
+        .get(std::any::TypeId::of::<Mesh3d>());
+    let drawn: Vec<Entity> = drawing_entities(app, chunk)
+        .into_iter()
+        .filter(|entity| visible.contains(entity))
+        .collect();
+    assert_eq!(
+        drawn.len(),
+        1,
+        "camera {camera} draws {} blended meshes of the chunk at {position}",
+        drawn.len()
+    );
+    let handle = app.world().get::<Mesh3d>(drawn[0]).unwrap().0.clone();
+    triangles(app, &handle, position)
+}
+
+/// The middle of the glass box of the chunk at the origin.
+const BOX_MIDDLE: Vec3 = Vec3::splat(8.5);
+/// Eyes outside the glass box of the chunk at the origin, on either side of
+/// it along x, from which its walls draw in different orders.
+const WEST: Vec3 = Vec3::new(2.5, 8.5, 8.5);
+const EAST: Vec3 = Vec3::new(14.5, 8.5, 8.5);
+
+fn looking_at_the_box(eye: Vec3) -> Transform {
+    Transform::from_translation(eye).looking_at(BOX_MIDDLE, Vec3::Y)
+}
+
+/// A world of glass boxes, in `order`, seen by perspective cameras at each
+/// of `eyes`, each looking at the box of the chunk at the origin.
+fn seen_from(
+    voxels: fn(IVec3) -> WorldVoxel,
+    order: BlendedOrder,
+    eyes: &[Vec3],
+) -> (App, Vec<Entity>) {
+    let mut app = app_of(OrderWorld {
+        cameras: Vec::new(),
+        ..OrderWorld::of(voxels, Vec3::ZERO).in_order(order)
+    });
+    let cameras = eyes
+        .iter()
+        .map(|eye| spawn_camera(app.world_mut(), looking_at_the_box(*eye), false))
+        .collect();
+    (app, cameras)
+}
+
 #[test]
-fn with_two_cameras_a_chunk_sorts_for_the_nearer() {
-    let near = Vec3::new(5.5, 8.5, 8.5);
-    let far = Vec3::new(80.0, 8.5, 8.5);
-    let mut app = settled(OrderWorld {
-        voxels: glass_boxes,
-        cameras: vec![near, far],
-        order: BlendedOrder::Sorted,
+fn each_camera_draws_the_blended_faces_of_a_chunk_sorted_for_its_own_eye() {
+    let (mut app, cameras) = seen_from(glass_boxes, BlendedOrder::Sorted, &[WEST, EAST]);
+    settle(&mut app);
+
+    update_until(&mut app, "each camera to draw its own order", |app| {
+        back_to_front(&drawn_for(app, cameras[0], IVec3::ZERO), WEST)
+            && back_to_front(&drawn_for(app, cameras[1], IVec3::ZERO), EAST)
+    });
+    let west = drawn_for(&mut app, cameras[0], IVec3::ZERO);
+    assert!(!back_to_front(&west, EAST), "one order suits both eyes");
+}
+
+#[test]
+fn an_orthographic_camera_beside_a_perspective_one_draws_its_own_order_by_depth() {
+    let (mut app, cameras) = seen_from(glass_boxes, BlendedOrder::Sorted, &[WEST]);
+    // In front of the box, looking along -Z, near enough that its distance
+    // to each face orders them otherwise.
+    let eye = Vec3::new(8.5, 8.5, 14.5);
+    let orthographic =
+        spawn_camera(app.world_mut(), Transform::from_translation(eye), true);
+    settle(&mut app);
+
+    update_until(&mut app, "each camera to draw its own order", |app| {
+        back_to_front(&drawn_for(app, cameras[0], IVec3::ZERO), WEST)
+            && back_to_front_along(
+                &drawn_for(app, orthographic, IVec3::ZERO),
+                Vec3::NEG_Z,
+            )
+    });
+    let along = drawn_for(&mut app, orthographic, IVec3::ZERO);
+    assert!(!back_to_front(&along, eye), "depth and distance agree here");
+}
+
+#[test]
+fn with_one_camera_each_chunk_draws_its_blended_faces_from_one_mesh() {
+    let (mut app, cameras) = seen_from(glass_boxes, BlendedOrder::Sorted, &[WEST]);
+    settle(&mut app);
+
+    for key in chunk_keys::<OrderWorld>(&mut app) {
+        let chunk = chunk_entity(&mut app, key.position);
+        assert_eq!(
+            drawing_entities(&app, chunk).len(),
+            1,
+            "at {}",
+            key.position
+        );
+    }
+    assert!(back_to_front(
+        &drawn_for(&mut app, cameras[0], IVec3::ZERO),
+        WEST
+    ));
+}
+
+#[test]
+fn meshes_that_never_resort_and_the_fixed_and_order_independent_orders_draw_one_mesh_for_every_camera(
+) {
+    let eyes = [WEST, EAST];
+    type Voxels = fn(IVec3) -> WorldVoxel;
+    let cases: [(Voxels, BlendedOrder, usize); 3] = [
+        (sheets, BlendedOrder::Sorted, 1),
+        (glass_tanks, BlendedOrder::Fixed, 2),
+        (glass_tanks, BlendedOrder::OrderIndependent, 1),
+    ];
+    for (voxels, order, meshes) in cases {
+        let (mut app, cameras) = seen_from(voxels, order, &eyes);
+        if order == BlendedOrder::OrderIndependent {
+            on_a_device_that_runs_oit(&mut app);
+        }
+        settle(&mut app);
+        for _ in 0..5 {
+            app.update();
+        }
+
+        let chunk = chunk_entity(&mut app, IVec3::ZERO);
+        let drawing = drawing_entities(&app, chunk);
+        assert_eq!(drawing.len(), meshes, "under {order:?}");
+        for camera in cameras {
+            let visible = app
+                .world()
+                .get::<bevy::camera::visibility::VisibleEntities>(camera)
+                .unwrap()
+                .get(std::any::TypeId::of::<Mesh3d>());
+            assert!(
+                drawing.iter().all(|entity| visible.contains(entity)),
+                "under {order:?}, camera {camera} misses a mesh"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_camera_gets_its_own_order_while_it_is_active_and_carries_the_camera_component() {
+    let (mut app, cameras) = seen_from(glass_boxes, BlendedOrder::Sorted, &[WEST]);
+    settle(&mut app);
+    let chunk = chunk_entity(&mut app, IVec3::ZERO);
+    let meshes = |app: &App| drawing_entities(app, chunk).len();
+    assert_eq!(meshes(&app), 1);
+
+    let east = spawn_camera(app.world_mut(), looking_at_the_box(EAST), false);
+    update_until(&mut app, "the new camera to draw its own order", |app| {
+        back_to_front(&drawn_for(app, east, IVec3::ZERO), EAST)
+    });
+    assert_eq!(meshes(&app), 2);
+    assert!(back_to_front(
+        &drawn_for(&mut app, cameras[0], IVec3::ZERO),
+        WEST
+    ));
+
+    let set_active = |app: &mut App, camera: Entity, active: bool| {
+        app.world_mut().get_mut::<Camera>(camera).unwrap().is_active = active;
+    };
+    set_active(&mut app, east, false);
+    update_until(&mut app, "the inactive camera's copy to go", |app| {
+        meshes(app) == 1
+    });
+    set_active(&mut app, east, true);
+    update_until(&mut app, "the active camera to draw its own order", |app| {
+        meshes(app) == 2 && back_to_front(&drawn_for(app, east, IVec3::ZERO), EAST)
     });
 
+    app.world_mut()
+        .entity_mut(east)
+        .remove::<VoxelWorldCamera<OrderWorld>>();
+    update_until(&mut app, "the uncounted camera's copy to go", |app| {
+        meshes(app) == 1
+    });
+    // A camera that doesn't count draws the one mesh of the chunk.
+    drawn_for(&mut app, east, IVec3::ZERO);
+    app.world_mut()
+        .entity_mut(east)
+        .insert(VoxelWorldCamera::<OrderWorld>::default());
+    update_until(
+        &mut app,
+        "the counted camera to draw its own order",
+        |app| meshes(app) == 2 && back_to_front(&drawn_for(app, east, IVec3::ZERO), EAST),
+    );
+
+    // An entity that carries the camera component but is no camera doesn't
+    // count.
+    let no_camera = looking_at_the_box(EAST);
+    app.world_mut().spawn((
+        no_camera,
+        GlobalTransform::from(no_camera),
+        VoxelWorldCamera::<OrderWorld>::default(),
+    ));
+    for _ in 0..10 {
+        app.update();
+    }
+    assert_eq!(meshes(&app), 2);
+
+    // The camera that the blended child of the chunk sorts for goes. The
+    // other takes the child, with the order of its copy, so it never draws
+    // another.
+    let visible = |app: &App, camera: Entity| {
+        app.world()
+            .get::<bevy::camera::visibility::VisibleEntities>(camera)
+            .unwrap()
+            .get(std::any::TypeId::of::<Mesh3d>())
+            .to_vec()
+    };
+    let child = blended_child(&mut app, chunk).unwrap();
+    let (gone, left, eye) = if visible(&app, east).contains(&child) {
+        (east, cameras[0], WEST)
+    } else {
+        (cameras[0], east, EAST)
+    };
+    app.world_mut().despawn(gone);
+    app.update();
+    assert_eq!(meshes(&app), 1);
+    assert!(visible(&app, left).contains(&child));
+    assert!(back_to_front(&drawn_for(&mut app, left, IVec3::ZERO), eye));
+}
+
+#[test]
+fn an_orthographic_camera_sorts_by_depth_along_its_view_and_a_pan_sorts_nothing_again() {
+    use crate::blended_order::ResortStarts;
+
+    // In front of the box of the chunk at the origin, looking along -Z, near
+    // enough that its distance to each face orders them otherwise.
+    let eye = Vec3::new(8.5, 8.5, 14.5);
+    let mut app = settled(OrderWorld {
+        orthographic: true,
+        ..OrderWorld::of(glass_boxes, eye)
+    });
     let order = blended_triangles(&mut app, IVec3::ZERO);
-    assert!(back_to_front(&order, near));
-    assert!(!back_to_front(&order, far));
-    let beside_far = blended_triangles(&mut app, IVec3::new(2, 0, 0));
-    assert!(back_to_front(&beside_far, far));
+    assert!(back_to_front_along(&order, Vec3::NEG_Z));
+    assert!(!back_to_front(&order, eye), "depth and distance agree here");
+
+    // A pan, to another voxel of the chunk and out of it.
+    app.init_resource::<ResortStarts<OrderWorld>>();
+    for pan in [Vec3::new(3.5, 12.5, 14.5), Vec3::new(-40.0, 8.5, 14.5)] {
+        move_cameras::<OrderWorld>(&mut app, Transform::from_translation(pan));
+        for _ in 0..10 {
+            app.update();
+        }
+        let started = &app.world().resource::<ResortStarts<OrderWorld>>().children;
+        assert!(started.is_empty(), "a pan to {pan} resorted {started:?}");
+    }
+    assert_eq!(blended_triangles(&mut app, IVec3::ZERO), order);
+
+    // A turn, to look along -X.
+    let turned = Transform::from_translation(Vec3::new(20.5, 8.5, 8.5))
+        .looking_to(Vec3::NEG_X, Vec3::Y);
+    move_cameras::<OrderWorld>(&mut app, turned);
+    update_until(&mut app, "the chunk to resort", |app| {
+        back_to_front_along(&blended_triangles(app, IVec3::ZERO), Vec3::NEG_X)
+    });
 }
 
 #[test]

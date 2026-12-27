@@ -12,12 +12,17 @@
 //! cargo test --release --test translucency_render
 //! ```
 //!
-//! It checks two pictures:
+//! It checks three pictures:
 //!
 //! - By default, the shadow of the leaves has holes, lit as the open floor
 //!   is, and the glass casts no shadow.
 //! - Once the world turns `blended_shadows` on, the glass casts a full
 //!   shadow, as the stone does, two frames after the change.
+//! - Once the world turns `blended_shadows` off again and takes a set of
+//!   material looks built in code, the leaves are textured from the image of
+//!   the set, whose holes still mask their shadow. The glass is an
+//!   untextured red pane, which casts no shadow and shows the floor through
+//!   it by the alpha of its colour.
 //!
 //! It exits with a failure if a check fails. With a directory as its argument,
 //! it also saves each picture there.
@@ -130,6 +135,8 @@ struct Plan {
     last_unready_frame: u32,
     /// The frame `blended_shadows` was turned on in, once it has been.
     turned_on_at: Option<u32>,
+    /// The frame the world took its set of material looks in, once it has.
+    looks_at: Option<u32>,
     /// Pictures taken so far, and whether a picture is still on its way.
     taken: u32,
     waiting: bool,
@@ -199,6 +206,7 @@ fn setup(mut commands: Commands, mut images: ResMut<Assets<Image>>) {
         frame: 0,
         last_unready_frame: 0,
         turned_on_at: None,
+        looks_at: None,
         taken: 0,
         waiting: false,
         failed: false,
@@ -210,7 +218,9 @@ fn setup(mut commands: Commands, mut images: ResMut<Assets<Image>>) {
 type Judge = fn(&Shadows) -> Result<String, String>;
 
 /// Waits for the world to settle, judges the default shadows, turns
-/// `blended_shadows` on, and judges the shadows two frames later.
+/// `blended_shadows` on, and judges the shadows two frames later. Then turns
+/// it off, gives the world [`set_looks`], and judges the picture once the
+/// world has settled again.
 #[allow(clippy::too_many_arguments)]
 fn run_checks(
     mut commands: Commands,
@@ -218,7 +228,7 @@ fn run_checks(
     mut world: ResMut<ShadowWorld>,
     cameras: Query<(&Camera, &GlobalTransform), With<VoxelWorldCamera<ShadowWorld>>>,
     chunks: Query<&Chunk<ShadowWorld>>,
-    voxel_world: VoxelWorld<ShadowWorld>,
+    mut voxel_world: VoxelWorld<ShadowWorld>,
     renderer_ready: Res<RendererReady>,
     mut exit: MessageWriter<AppExit>,
 ) {
@@ -243,6 +253,14 @@ fn run_checks(
             return;
         }
         (1, Some(at)) => frame == at + 2,
+        (2, _) if plan.looks_at.is_none() => {
+            world.blended_shadows = false;
+            voxel_world.set_looks(Some(set_looks()));
+            plan.looks_at = Some(frame);
+            plan.last_unready_frame = frame;
+            return;
+        }
+        (2, _) => frame - plan.last_unready_frame >= 60,
         _ => {
             if plan.failed {
                 println!("Some checks FAILED");
@@ -271,7 +289,8 @@ fn run_checks(
     let (camera, global) = (camera.clone(), *global);
     let (name, file, judge): (_, _, Judge) = match plan.taken {
         0 => ("default shadows", "shadows_default.png", default_shadows),
-        _ => ("blended shadows", "shadows_blended.png", blended_shadows),
+        1 => ("blended shadows", "shadows_blended.png", blended_shadows),
+        _ => ("a set of looks", "shadows_looks.png", looks_shadows),
     };
     let mut screenshot = commands.spawn(Screenshot::image(plan.target.clone()));
     if let Some(directory) = &plan.directory {
@@ -299,6 +318,10 @@ fn run_checks(
 /// spread over the middle of the shadow of each slab.
 struct Shadows {
     open: u8,
+    /// The colour of the open floor, and of the floor seen through the top
+    /// of the glass.
+    open_color: [u8; 3],
+    through_glass: [u8; 3],
     stone: Vec<u8>,
     leaves: Vec<u8>,
     glass: Vec<u8>,
@@ -329,8 +352,16 @@ impl Shadows {
             }
             Ok(samples)
         };
+        let top = (SLAB_HEIGHT + 1) as f32;
         Ok(Self {
             open: brightness_at(image, camera, global, Vec3::new(12.0, 0.0, 20.0))?,
+            open_color: color_at(image, camera, global, Vec3::new(12.0, 0.0, 20.0))?,
+            through_glass: color_at(
+                image,
+                camera,
+                global,
+                Vec3::new(GLASS_SLAB.x as f32 + 4.0, top, GLASS_SLAB.z as f32 + 2.0),
+            )?,
             stone: shadow(STONE_SLAB)?,
             leaves: shadow(LEAVES_SLAB)?,
             glass: shadow(GLASS_SLAB)?,
@@ -386,14 +417,24 @@ fn blended_shadows(shadows: &Shadows) -> Result<String, String> {
     Ok(note)
 }
 
-/// Returns the brightest channel at the pixel `point` projects to, and the
-/// eight pixels around it.
+/// Returns the brightest channel at the pixel `point` projects to.
 fn brightness_at(
     image: &Image,
     camera: &Camera,
     global: &GlobalTransform,
     point: Vec3,
 ) -> Result<u8, String> {
+    let [r, g, b] = color_at(image, camera, global, point)?;
+    Ok(r.max(g).max(b))
+}
+
+/// Returns the sRGB colour of the pixel `point` projects to.
+fn color_at(
+    image: &Image,
+    camera: &Camera,
+    global: &GlobalTransform,
+    point: Vec3,
+) -> Result<[u8; 3], String> {
     let data = image.data.as_ref().ok_or("no pixels")?;
     let at = camera
         .world_to_viewport(global, point)
@@ -403,7 +444,72 @@ fn brightness_at(
         return Err(format!("{point} isn't in view"));
     }
     let index = (y * WIDTH as usize + x) * 4;
-    Ok(data[index].max(data[index + 1]).max(data[index + 2]))
+    Ok([data[index], data[index + 1], data[index + 2]])
+}
+
+/// The set of material looks of the world for the third picture, built in
+/// code: grey stone, leaves whose image has a square hole in the middle, a
+/// quarter of its area, and an untextured red pane of glass with a colour
+/// whose alpha lets most of the floor show through.
+fn set_looks() -> MaterialLooks<u8> {
+    let side = 16;
+    let texels: Vec<u8> = (0..side * side)
+        .flat_map(|at| {
+            let (x, y) = (at % side, at / side);
+            let hole = (4..12).contains(&x) && (4..12).contains(&y);
+            if hole {
+                [0, 0, 0, 0]
+            } else {
+                [40, 120, 30, 255]
+            }
+        })
+        .collect();
+    let mut looks = MaterialLooks::new(UnnamedLook::default());
+    let leaves = looks.add_image(LookImage::from_rgba8(side, side, texels).unwrap());
+    looks.insert(
+        STONE,
+        MaterialLook {
+            color: LinearRgba::gray(0.5),
+            ..default()
+        },
+    );
+    looks.insert(
+        LEAVES,
+        MaterialLook {
+            texture: FaceImages::all(leaves),
+            translucency: Some(Translucency::cutout()),
+            ..default()
+        },
+    );
+    looks.insert(
+        GLASS,
+        MaterialLook {
+            color: LinearRgba::new(1.0, 0.0, 0.0, 0.3),
+            translucency: Some(Translucency::blended()),
+            ..default()
+        },
+    );
+    looks
+}
+
+/// Under the set of looks, the shadow of the leaves still has the holes of
+/// the image of the set, the glass casts no shadow, and the floor shows
+/// through the glass, tinted red.
+fn looks_shadows(shadows: &Shadows) -> Result<String, String> {
+    let note = default_shadows(shadows)?;
+    let [r, g, b] = shadows.through_glass;
+    let open = shadows.open_color;
+    let note = format!(
+        "{note}, open floor {open:?}, floor through the glass {:?}",
+        shadows.through_glass
+    );
+    if g < 15 || (g as u32) * 10 < (open[1] as u32) * 4 {
+        return Err(format!("the floor doesn't show through the glass: {note}"));
+    }
+    if r < g.saturating_add(15) || r < b.saturating_add(15) {
+        return Err(format!("the glass isn't red: {note}"));
+    }
+    Ok(note)
 }
 
 /// Whether every pipeline but those Bevy specializes for the meshes of a

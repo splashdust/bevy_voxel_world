@@ -10,11 +10,15 @@ use bevy::ecs::system::RunSystemOnce;
 use bevy::prelude::*;
 use bevy::render::render_resource::AsBindGroup;
 
-use super::{chunk_keys, chunk_status, meshing_app, update_until, DefaultVoxelMaterial};
+use super::{
+    chunk_keys, chunk_status, meshing_app, record_chunk_messages, recorded, update_until,
+    DefaultVoxelMaterial,
+};
+use crate::material_table::WorldMaterials;
 use crate::prelude::*;
 use crate::rendering::VoxelWorldMaterialHandle;
 use crate::texture_mips::{coverage, level_bytes, tests::holed_texture};
-use crate::voxel_material::LoadingTexture;
+use crate::voxel_material::{LoadingTexture, MaterialColors};
 
 const STONE: u8 = 1;
 const LEAVES: u8 = 2;
@@ -24,8 +28,8 @@ const WATER: u8 = 5;
 #[cfg(feature = "light_propagation")]
 const LAMP: u8 = 6;
 
-/// Where [`mixed`] puts a voxel of each translucent kind, on top of the
-/// stone in the chunk below the origin.
+/// Where [`mixed`] puts a voxel of each way a translucent material draws, on
+/// top of the stone in the chunk below the origin.
 const LEAVES_AT: IVec3 = IVec3::new(1, -1, 1);
 const GLASS_AT: IVec3 = IVec3::new(3, -1, 1);
 const TINT_AT: IVec3 = IVec3::new(5, -1, 1);
@@ -87,6 +91,7 @@ struct FaceWorld {
     /// for one added by hand.
     init_custom_materials: bool,
     look: TranslucentLook,
+    filtering: bevy::image::ImageFilterMode,
     #[cfg(feature = "light_propagation")]
     light: Option<LightPropagation>,
 }
@@ -105,6 +110,7 @@ impl FaceWorld {
             camera: Vec3::splat(10.0),
             init_custom_materials: true,
             look: TranslucentLook::default(),
+            filtering: Default::default(),
             #[cfg(feature = "light_propagation")]
             light: None,
         }
@@ -146,6 +152,10 @@ impl VoxelWorldConfig for FaceWorld {
 
     fn translucent_look(&self) -> TranslucentLook {
         self.look.clone()
+    }
+
+    fn texture_filtering(&self) -> bevy::image::ImageFilterMode {
+        self.filtering
     }
 
     /// Leaves draw layer 1, which stone shares on its sides, and glass, tint
@@ -787,6 +797,53 @@ fn mips_are_off_by_default_and_the_chunks_draw_the_texture_as_loaded() {
     assert_eq!(sampler, bevy::image::ImageFilterMode::Nearest);
 }
 
+/// The minifying and magnifying filters of the one texture every instance
+/// of the default material draws.
+fn drawn_filters(
+    app: &mut App,
+) -> (bevy::image::ImageFilterMode, bevy::image::ImageFilterMode) {
+    let drawn = drawn_textures(app, default_texture);
+    assert_eq!(
+        drawn.len(),
+        1,
+        "the instances draw {} textures",
+        drawn.len()
+    );
+    let handle = drawn.into_iter().next().unwrap();
+    let image = app
+        .world()
+        .resource::<Assets<Image>>()
+        .get(&handle)
+        .unwrap();
+    match &image.sampler {
+        bevy::image::ImageSampler::Descriptor(sampler) => {
+            (sampler.min_filter, sampler.mag_filter)
+        }
+        bevy::image::ImageSampler::Default => {
+            panic!("the texture has the default sampler")
+        }
+    }
+}
+
+#[test]
+fn the_configs_voxel_texture_samples_by_the_worlds_filtering() {
+    use bevy::image::ImageFilterMode::{Linear, Nearest};
+    let mut app = settled(FaceWorld::default());
+    assert_eq!(drawn_filters(&mut app), (Nearest, Nearest));
+
+    let mut app = settled(FaceWorld {
+        filtering: Linear,
+        ..default()
+    });
+    assert_eq!(drawn_filters(&mut app), (Linear, Linear));
+
+    app.world_mut().resource_mut::<FaceWorld>().filtering = Nearest;
+    for _ in 0..3 {
+        app.update();
+    }
+    assert_eq!(drawn_filters(&mut app), (Nearest, Nearest));
+}
+
 #[test]
 fn a_change_of_mips_builds_a_new_image_that_every_instance_draws() {
     let mut app = settled(FaceWorld::default());
@@ -1303,4 +1360,91 @@ mod lit {
             tag(app, chunk) != retagged
         });
     }
+}
+
+fn colour_table(material: &DefaultVoxelMaterial) -> Handle<Image> {
+    material.extension.material_colors.clone()
+}
+
+/// The colour in `image`, a colour table, of the material slot `slot`. The
+/// table holds the slots in order, row after row, as `Rgba32Float`.
+fn table_color(image: &Image, slot: u32) -> LinearRgba {
+    let texel = slot as usize * 16;
+    let bytes = &image.data.as_ref().unwrap()[texel..texel + 16];
+    let channel = |at: usize| f32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
+    LinearRgba::new(channel(0), channel(4), channel(8), channel(12))
+}
+
+/// The colour of a material slot lands in the colour table that every
+/// instance of the default material reads, opaque and translucent, on the
+/// next frame. It keeps the version of the material table, and no chunk
+/// remeshes or starts a task.
+#[test]
+fn a_change_of_colour_writes_the_colour_table_with_no_remesh() {
+    let mut app = settled(FaceWorld::default());
+    record_chunk_messages::<ChunkWillRemesh<FaceWorld>>(&mut app);
+    // A new reader reads the messages of the last frames too, from before
+    // the world settled.
+    app.update();
+    app.update();
+    app.world_mut()
+        .resource_mut::<super::Recorded<ChunkWillRemesh<FaceWorld>>>()
+        .messages
+        .clear();
+    let version = app
+        .world()
+        .resource::<WorldMaterials<FaceWorld>>()
+        .table
+        .version();
+
+    app.world_mut()
+        .resource_mut::<MaterialColors<FaceWorld>>()
+        .set(3, LinearRgba::new(1.0, 0.25, 0.0, 0.5));
+    app.update();
+
+    let drawn = drawn_textures(&mut app, colour_table);
+    assert_eq!(drawn.len(), 1, "the instances draw {} tables", drawn.len());
+    let images = app.world().resource::<Assets<Image>>();
+    let table = images.get(drawn.iter().next().unwrap()).unwrap();
+    assert_eq!(table_color(table, 3), LinearRgba::new(1.0, 0.25, 0.0, 0.5));
+    assert_eq!(table_color(table, 0), LinearRgba::WHITE);
+    assert_eq!(table_color(table, 4), LinearRgba::WHITE);
+
+    let world = app.world();
+    assert_eq!(
+        world
+            .resource::<WorldMaterials<FaceWorld>>()
+            .table
+            .version(),
+        version
+    );
+    assert_eq!(
+        recorded::<ChunkWillRemesh<FaceWorld>>(&app).keys().count(),
+        0
+    );
+    for key in chunk_keys::<FaceWorld>(&mut app) {
+        assert_eq!(
+            super::chunk_status_of::<FaceWorld>(&mut app, key),
+            Some(ChunkStatus::Ready)
+        );
+    }
+}
+
+/// A colour past the first row of the table grows it, and every instance
+/// draws the grown table, with the colours it held.
+#[test]
+fn a_slot_past_the_table_grows_it_for_every_instance() {
+    let mut app = settled(FaceWorld::default());
+    let mut colors = app.world_mut().resource_mut::<MaterialColors<FaceWorld>>();
+    colors.set(1, LinearRgba::RED);
+    colors.set(700, LinearRgba::BLUE);
+    app.update();
+
+    let drawn = drawn_textures(&mut app, colour_table);
+    assert_eq!(drawn.len(), 1, "the instances draw {} tables", drawn.len());
+    let images = app.world().resource::<Assets<Image>>();
+    let table = images.get(drawn.iter().next().unwrap()).unwrap();
+    assert_eq!(table_color(table, 1), LinearRgba::RED);
+    assert_eq!(table_color(table, 700), LinearRgba::BLUE);
+    assert_eq!(table_color(table, 699), LinearRgba::WHITE);
 }

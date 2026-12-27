@@ -15,13 +15,19 @@ struct VoxelVertex {
     @location(3) uv_b: vec2<f32>,
     @if(VERTEX_TANGENTS)
     @location(4) tangent: vec4<f32>,
+    // A vertex colour, from a mesher of the game's own. A mesh that has
+    // one draws in material slot 0.
     @if(VERTEX_COLORS)
     @location(5) color: vec4<f32>,
     @if(MORPH_TARGETS)
     @builtin(vertex_index) index: u32,
 
     // The three texture indices from the world's `texture_index_mapper`.
-    @location(8) tex_idx: vec3<u32>
+    @location(8) tex_idx: vec3<u32>,
+    // The crate mesher's `ATTRIBUTE_MATERIAL_SLOT_AND_AO`: the ambient
+    // occlusion level in the low 2 bits and the material slot in the rest.
+    @if(!VERTEX_COLORS)
+    @location(9) material_slot_and_ao: u32,
 };
 
 struct VoxelVertexOutput {
@@ -34,7 +40,7 @@ struct VoxelVertexOutput {
     @location(3) uv_b: vec2<f32>,
     @if(VERTEX_TANGENTS)
     @location(4) world_tangent: vec4<f32>,
-    @if(VERTEX_COLORS)
+    // The vertex colour, or the crate mesher's ambient occlusion as grey.
     @location(5) color: vec4<f32>,
     @if(VERTEX_OUTPUT_INSTANCE_INDEX)
     @location(6) @interpolate(flat) instance_index: u32,
@@ -58,4 +64,14 @@ struct VoxelVertexOutput {
     // module to read the world's light at a sub-grid's face.
     @if(SUB_GRIDS)
     @location(12) @interpolate(perspective, centroid) world_grid_position: vec3<f32>,
+    // The face's material slot, whose colour the default material's colour
+    // table holds. 0 for a mesh with a vertex colour.
+    @location(13) @interpolate(flat) material_slot: u32,
+}
+
+// The grey of the crate mesher's ambient occlusion `level`, from 0, the
+// darkest, to 3, none.
+fn ao_shade(level: u32) -> vec4<f32> {
+    let shade = select(select(select(1.0, 0.5, level == 2u), 0.3, level == 1u), 0.1, level == 0u);
+    return vec4<f32>(shade, shade, shade, 1.0);
 }

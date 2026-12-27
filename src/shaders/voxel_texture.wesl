@@ -1,4 +1,4 @@
-import bevy_voxel_world::voxel_io::{VoxelVertex, VoxelVertexOutput};
+import bevy_voxel_world::voxel_io::{VoxelVertex, VoxelVertexOutput, ao_shade};
 import bevy_pbr::render::{
     pbr_fragment::pbr_input_from_standard_material,
     pbr_functions::alpha_discard,
@@ -32,6 +32,28 @@ var mat_array_texture: texture_2d_array<f32>;
 @group(constants::MATERIAL_BIND_GROUP) @binding(101)
 var mat_array_texture_sampler: sampler;
 
+// The colour of each material slot, the slots in order, row after row.
+@group(constants::MATERIAL_BIND_GROUP) @binding(102)
+var mat_colors: texture_2d<f32>;
+
+// The colour of the material slot `slot`.
+fn material_color(slot: u32) -> vec4<f32> {
+    let width = textureDimensions(mat_colors).x;
+    return textureLoad(mat_colors, vec2<u32>(slot % width, slot / width), 0);
+}
+
+// The layer of a face with no image, `UNTEXTURED_LAYER` in Rust.
+const UNTEXTURED_LAYER: u32 = 0xffffffffu;
+
+// The texel of the array texture at `uv` in `layer`, or white for a face
+// with no image. The texture is sampled either way, at a layer it holds, so
+// the sample stays in uniform control flow.
+fn face_texture(uv: vec2<f32>, layer: u32) -> vec4<f32> {
+    let last = textureNumLayers(mat_array_texture) - 1u;
+    let texel = textureSample(mat_array_texture, mat_array_texture_sampler, uv, min(layer, last));
+    return select(texel, vec4<f32>(1.0), layer == UNTEXTURED_LAYER);
+}
+
 @vertex
 fn vertex(vertex: VoxelVertex) -> VoxelVertexOutput {
     var out: VoxelVertexOutput;
@@ -55,7 +77,12 @@ fn vertex(vertex: VoxelVertex) -> VoxelVertexOutput {
         vertex.instance_index
     );
 
+@if(VERTEX_COLORS)
     out.color = vertex.color;
+@if(!VERTEX_COLORS) {
+    out.color = ao_shade(vertex.material_slot_and_ao & 3u);
+    out.material_slot = vertex.material_slot_and_ao >> 2u;
+}
 
 @if(VERTEX_OUTPUT_INSTANCE_INDEX)
     out.instance_index = vertex.instance_index;
@@ -82,6 +109,7 @@ fn fragment(
     standard_in.world_normal = in.world_normal;
     standard_in.world_position = in.world_position;
     standard_in.uv = in.uv;
+@if(VERTEX_COLORS)
     standard_in.color = in.color;
     standard_in.instance_index = in.instance_index;
     var pbr_input = pbr_input_from_standard_material(standard_in, is_front);
@@ -96,7 +124,10 @@ fn fragment(
         tex_face = 2;
     }
 
-    pbr_input.material.base_color = textureSample(mat_array_texture, mat_array_texture_sampler, in.uv, in.tex_idx[tex_face]);
+    // The colour of the face's material multiplies the texture, alpha
+    // included. A face with no image draws in its colour alone.
+    pbr_input.material.base_color = face_texture(in.uv, in.tex_idx[tex_face])
+        * material_color(in.material_slot);
     // The vertex colour holds the mesher's ambient occlusion. With light, it
     // darkens ambient and voxel light instead of the base colour.
     @if(!VOXEL_LIGHT)

@@ -15,13 +15,13 @@ use crate::{
     chunk_lifecycle::ChunkLifecycle,
     configuration::{DefaultWorld, VoxelWorldConfig},
     edits::EditsCommitted,
-    material_table::WorldMaterials,
+    material_table::{DrawnLooks, UntexturedImages, WorldMaterials},
     meshing::FaceGroup,
     translucency::TranslucentLook,
     voxel_material::{
-        add_shaders, default_material, follow_mips, prepare_texture,
-        DefaultVoxelMaterial, LoadingTexture, VoxelTextureMaterial,
-        VOXEL_TEXTURE_SHADER_HANDLE,
+        add_shaders, default_material, follow_look_colors, follow_mips, prepare_texture,
+        write_material_colors, DefaultVoxelMaterial, LoadingTexture, MaterialColors,
+        VoxelTextureMaterial, VOXEL_TEXTURE_SHADER_HANDLE,
     },
     voxel_world::*,
     voxel_world_internal::{GroupChildren, Internals, SpawnMeshes},
@@ -355,6 +355,15 @@ pub(crate) fn add_material_path<C: VoxelWorldConfig, M: Material>(
         Last,
         Internals::<C>::mirror_mesh_tags.run_if(any_with_component::<GroupChildren>),
     );
+    // Before transforms propagate, so a copy made for a camera has its
+    // transform and visibility in the frame it appears, and before the
+    // resorts start, which read the camera of each mesh.
+    app.add_systems(
+        PostUpdate,
+        crate::blended_order::follow_sort_cameras::<C, M>
+            .run_if(crate::blended_order::sorts_blended_meshes::<C>)
+            .before(TransformSystems::Propagate),
+    );
 }
 
 /// Warns once when cutout faces of world `C` should draw with alpha to
@@ -411,6 +420,10 @@ fn add_default_material_path<C: VoxelWorldConfig>(app: &mut App, config: &C) {
         add_mips::<C, crate::light::material::VoxelWorldMaterial<DefaultVoxelMaterial>>(
             app,
         );
+        add_material_colors::<
+            C,
+            crate::light::material::VoxelWorldMaterial<DefaultVoxelMaterial>,
+        >(app);
         return;
     }
     if app
@@ -430,6 +443,25 @@ fn add_default_material_path<C: VoxelWorldConfig>(app: &mut App, config: &C) {
         false,
     );
     add_mips::<C, DefaultVoxelMaterial>(app);
+    add_material_colors::<C, DefaultVoxelMaterial>(app);
+}
+
+/// Sets up writing the material colours of world `C`, whose default material
+/// has type `M`, into its colour table whenever they change.
+///
+/// The colours follow the set of material looks of the world, so a change of
+/// colour reaches the table in the frame the world takes the set.
+fn add_material_colors<C: VoxelWorldConfig, M: VoxelTextureMaterial>(app: &mut App) {
+    app.insert_resource(DrawnLooks::<C>::new(false));
+    app.add_systems(
+        Update,
+        (
+            follow_look_colors::<C>.run_if(resource_changed::<WorldMaterials<C>>),
+            write_material_colors::<C, M>.run_if(resource_changed::<MaterialColors<C>>),
+        )
+            .chain()
+            .before(Internals::<C>::assign_material::<M>),
+    );
 }
 
 /// Sets up the mips of the voxel texture of world `C`, whose default
@@ -480,6 +512,7 @@ fn add_custom_material_path<C: VoxelWorldConfig, M: Material>(
     });
     let make_variant = make_variant.or_else(standard_material_variant);
     add_material_path::<C, M>(app, handle, make_variant, true);
+    app.insert_resource(DrawnLooks::<C>::new(true));
 }
 
 /// [`add_custom_material_path`], wrapping the material in the crate's light
@@ -498,6 +531,7 @@ fn add_custom_material_path_or_lit<C: VoxelWorldConfig, M: Material>(
         add_custom_material_path(app, config, material, make_variant);
         return;
     };
+    app.insert_resource(DrawnLooks::<C>::new(true));
     let base = config.init_custom_materials().then(|| material.clone());
     let handle = crate::light::material::add_lit_material_path::<C, M>(
         app,
@@ -587,9 +621,9 @@ where
     /// in an alpha mode, so that translucent faces draw with your shader.
     ///
     /// The faces of cutout, blended and multiplied materials draw from meshes
-    /// of their own, and each kind needs a material in its own alpha mode. The
-    /// closure gets the material of [`with_material`](Self::with_material)
-    /// and one of these modes:
+    /// of their own, and each way of drawing needs a material in its own alpha
+    /// mode. The closure gets the material of
+    /// [`with_material`](Self::with_material) and one of these modes:
     ///
     /// - `AlphaMode::Mask(0.5)` for cutout faces, or
     ///   `AlphaMode::AlphaToCoverage` when the
@@ -702,6 +736,7 @@ where
         app.init_resource::<C>()
             .insert_resource(ConfigCopy(Arc::new(self.config.clone())))
             .insert_resource(WorldMaterials::new(&self.config))
+            .init_resource::<UntexturedImages<C>>()
             .add_systems(
                 First,
                 (ConfigCopy::<C>::follow, WorldMaterials::<C>::follow)
@@ -731,6 +766,10 @@ where
             .add_systems(
                 PreUpdate,
                 (
+                    // A set of material looks is taken before finished tasks
+                    // are collected, which catches those that meshed before
+                    // a material got its slot.
+                    WorldMaterials::<C>::take_looks,
                     ChunkLifecycle::<C>::forget_despawned_chunks,
                     Internals::<C>::commit_voxel_edits,
                     // Finished tasks are published before the chunks are streamed, so
@@ -839,6 +878,14 @@ where
                     resort_blended_faces::<C>
                         .run_if(any_with_component::<crate::blended_order::Resorts<C>>)
                         .after(TransformSystems::Propagate),
+                )
+                .add_systems(
+                    PostUpdate,
+                    crate::blended_order::keep_sort_copies_to_their_cameras::<C>
+                        .run_if(any_with_component::<crate::blended_order::SortCopy<C>>)
+                        .after(
+                            bevy::camera::visibility::VisibilitySystems::CheckVisibility,
+                        ),
                 )
                 .add_systems(
                     Update,

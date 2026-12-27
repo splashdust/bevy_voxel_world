@@ -3,7 +3,8 @@
 // The prepass shader of `StandardMaterial` masks by `base_color_texture`
 // alone, which the default material leaves empty, so cutout faces would
 // write depth over their holes. This shader masks by the texture array of
-// the default material instead, with the cutoff of the cutout variants, so
+// the default material instead, times the alpha of the face's material
+// colour, with the cutoff of the cutout variants, so
 // leaves cast shadows with the holes of their texture and a depth prepass
 // shows what lies behind those holes. It writes the normal and motion vector
 // prepasses as the prepass shader of Bevy does. The deferred prepass keeps
@@ -24,17 +25,30 @@ var mat_array_texture: texture_2d_array<f32>;
 @group(constants::MATERIAL_BIND_GROUP) @binding(101)
 var mat_array_texture_sampler: sampler;
 
+// The colour of each material slot, as the main pass reads it.
+@group(constants::MATERIAL_BIND_GROUP) @binding(102)
+var mat_colors: texture_2d<f32>;
+
+// The colour of the material slot `slot`.
+fn material_color(slot: u32) -> vec4<f32> {
+    let width = textureDimensions(mat_colors).x;
+    return textureLoad(mat_colors, vec2<u32>(slot % width, slot / width), 0);
+}
+
 // The cutoff of `AlphaMode::Mask` on the cutout variants of the material.
 const ALPHA_CUTOFF: f32 = 0.5;
 
 // The attributes at the locations `vertex_layout()` gives them, without the
-// vertex colour, which a prepass doesn't read.
+// vertex colour, which a prepass doesn't read. A mesh with a vertex colour
+// has no material slot, and draws in slot 0.
 struct Vertex {
     @builtin(instance_index) instance_index: u32,
     @location(0) position: vec3<f32>,
     @location(1) normal: vec3<f32>,
     @location(2) uv: vec2<f32>,
     @location(8) tex_idx: vec3<u32>,
+    @if(!VERTEX_COLORS)
+    @location(9) material_slot_and_ao: u32,
 };
 
 struct VertexOutput {
@@ -48,6 +62,7 @@ struct VertexOutput {
     @location(5) previous_world_position: vec4<f32>,
     @if(UNCLIPPED_DEPTH_ORTHO_EMULATION)
     @location(6) unclipped_depth: f32,
+    @location(7) @interpolate(flat) material_slot: u32,
 };
 
 // WGSL has no empty structs, so a shadow pass, which writes depth alone,
@@ -75,6 +90,8 @@ fn vertex(vertex: Vertex) -> VertexOutput {
 }
     out.uv = vertex.uv;
     out.tex_idx = vertex.tex_idx;
+@if(!VERTEX_COLORS)
+    out.material_slot = vertex.material_slot_and_ao >> 2u;
     out.local_normal = vertex.normal;
     out.world_normal = mesh_functions::mesh_normal_local_to_world(
         vertex.normal, vertex.instance_index);
@@ -87,8 +104,8 @@ fn vertex(vertex: Vertex) -> VertexOutput {
     return out;
 }
 
-// Discards the fragment where the texture of the face is more transparent
-// than the cutoff.
+// Discards the fragment where the texture of the face, times the colour of
+// its material, is more transparent than the cutoff.
 fn mask(in: VertexOutput) {
     // Top, side or bottom from the local normal, as the fragment shader of
     // the main pass picks the texture.
@@ -98,8 +115,14 @@ fn mask(in: VertexOutput) {
     } else if in.local_normal.y < 0.0 {
         tex_face = 2;
     }
-    let alpha = textureSample(
-        mat_array_texture, mat_array_texture_sampler, in.uv, in.tex_idx[tex_face]).a;
+    // A face with no image masks by its colour's alpha alone, as the main
+    // pass draws it.
+    let layer = in.tex_idx[tex_face];
+    let last = textureNumLayers(mat_array_texture) - 1u;
+    let texel = textureSample(
+        mat_array_texture, mat_array_texture_sampler, in.uv, min(layer, last)).a;
+    let alpha = select(texel, 1.0, layer == 0xffffffffu)
+        * material_color(in.material_slot).a;
     if alpha < ALPHA_CUTOFF {
         discard;
     }

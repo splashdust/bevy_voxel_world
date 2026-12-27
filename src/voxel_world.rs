@@ -24,6 +24,8 @@ use crate::{
     configuration::VoxelWorldConfig,
     edits::{EditDelta, EditGap},
     level_0_reader::{edit_step, hint_step},
+    material_looks::{MaterialLooks, UntexturedImage},
+    material_table::UntexturedImages,
     voxel::WorldVoxel,
     voxel_edits::{VoxelEditReader, VoxelEdits},
 };
@@ -260,6 +262,7 @@ pub struct VoxelWorld<'w, 's, C: VoxelWorldConfig> {
     pub(crate) voxel_edits:
         Res<'w, VoxelEdits<C, <C as VoxelWorldConfig>::MaterialIndex>>,
     pub(crate) configuration: Res<'w, ConfigCopy<C>>,
+    untextured: Res<'w, UntexturedImages<C>>,
     #[cfg(feature = "light_propagation")]
     light: Option<Res<'w, crate::light::LightSettings<C>>>,
     #[cfg(feature = "light_propagation")]
@@ -771,6 +774,38 @@ impl<C: VoxelWorldConfig> VoxelWorld<'_, '_, C> {
         self.chunk_requests.regenerate(IVec3::MIN, IVec3::MAX);
         #[cfg(feature = "light_propagation")]
         self.reset_light();
+    }
+
+    /// Gives the world the set of material looks `looks`, in place of the
+    /// looks it draws and lights its materials with, or with `None` goes back
+    /// to the looks of the hooks of its config.
+    ///
+    /// A set replaces four hooks of the config: `voxel_texture`,
+    /// `texture_index_mapper`, `translucent_materials` and
+    /// `emissive_materials`. The world takes the set at the start of the next
+    /// run of the chunk lifecycle, in [`VoxelWorldSet`], and compares it with
+    /// the set it has, redoing only what the difference needs: a change of
+    /// colour shows on the next frame with no chunk task, and a change of how
+    /// a material draws remeshes. The
+    /// [`material_looks`](crate::material_looks) module docs say what each
+    /// change redoes. A second call before then replaces the first.
+    pub fn set_looks(&mut self, looks: Option<MaterialLooks<C::MaterialIndex>>) {
+        self.chunk_requests.set_looks(looks);
+    }
+
+    /// Returns each image of the set of material looks of the world that the
+    /// world draws untextured, since its array texture wouldn't fit the
+    /// render device with it, and why, in the order images take layers.
+    ///
+    /// It follows the set the world took last, so a set given with
+    /// [`set_looks`](Self::set_looks) shows here from the next run of the
+    /// chunk lifecycle. It answers nothing for a world with no set, a world
+    /// with a custom material, or an app with no render device, such as a
+    /// headless one, where nothing is checked. The
+    /// [`material_looks`](crate::material_looks) module docs say which images
+    /// draw untextured.
+    pub fn untextured_images(&self) -> &[UntexturedImage] {
+        &self.untextured.images
     }
 
     /// Set the voxel at the given position. It replaces the generated voxel there

@@ -9,6 +9,7 @@ use crate::light::config::{Emission, LightPropagation};
 use crate::meshing::{generate_chunk_mesh, ChunkMeshes, MeshingInput};
 use crate::translucency::{Translucency, TranslucentLook};
 use crate::voxel::WorldVoxel;
+use bevy::image::ImageFilterMode;
 use bevy::prelude::*;
 
 pub type VoxelLookupFn<I = u8> =
@@ -332,6 +333,10 @@ pub trait VoxelWorldConfig: Resource + Default + Clone {
     ///
     /// With the `sub_grids` feature it maps the voxels of sub-grids' chunks
     /// too, with no word of which grid they are on.
+    ///
+    /// A world given a set of material looks by
+    /// [`VoxelWorld::set_looks`](crate::prelude::VoxelWorld::set_looks) takes
+    /// this from the set instead, until it is given `None`.
     fn texture_index_mapper(&self) -> TextureIndexMapperFn<Self::MaterialIndex> {
         Arc::new(|_mat| [0, 0, 0])
     }
@@ -384,6 +389,10 @@ pub trait VoxelWorldConfig: Resource + Default + Clone {
     }
 
     /// A tuple of the path to the texture and the number of indexes in the texture. `None` if no texture is used.
+    ///
+    /// A world given a set of material looks by
+    /// [`VoxelWorld::set_looks`](crate::prelude::VoxelWorld::set_looks) takes
+    /// this from the set instead, until it is given `None`.
     fn voxel_texture(&self) -> Option<(String, u32)> {
         None
     }
@@ -520,6 +529,10 @@ pub trait VoxelWorldConfig: Resource + Default + Clone {
     /// Used only by a world whose
     /// [`light_propagation`](Self::light_propagation) returns a config.
     #[cfg(feature = "light_propagation")]
+    ///
+    /// A world given a set of material looks by
+    /// [`VoxelWorld::set_looks`](crate::prelude::VoxelWorld::set_looks) takes
+    /// this from the set instead, until it is given `None`.
     fn emissive_materials(&self) -> Vec<(Self::MaterialIndex, Emission)> {
         Vec::new()
     }
@@ -530,7 +543,7 @@ pub trait VoxelWorldConfig: Resource + Default + Clone {
     ///
     /// A translucent voxel shows the faces of the voxels beside it, as air does,
     /// and its own faces draw with the alpha of its texture: see [`Translucency`]
-    /// for the kinds and for which faces show. Spawning rays pass translucent
+    /// for how each draws and which faces show. Spawning rays pass translucent
     /// voxels, so chunks seen through glass or water spawn. In every other way a
     /// translucent voxel is solid. Ray casts hit it, unless the filter of the ray
     /// cast skips its material, and edits, edit deltas, fill hints and dislodged
@@ -566,6 +579,10 @@ pub trait VoxelWorldConfig: Resource + Default + Clone {
     /// The first time a running world switches between light filters that are all
     /// colourless and light filters with a colour, its chunk shaders compile for
     /// the new case, and that frame waits for them.
+    ///
+    /// A world given a set of material looks by
+    /// [`VoxelWorld::set_looks`](crate::prelude::VoxelWorld::set_looks) takes
+    /// this from the set instead, until it is given `None`.
     fn translucent_materials(&self) -> Vec<(Self::MaterialIndex, Translucency)> {
         Vec::new()
     }
@@ -576,6 +593,32 @@ pub trait VoxelWorldConfig: Resource + Default + Clone {
     /// each setting does, and what a change of it redoes.
     fn translucent_look(&self) -> TranslucentLook {
         TranslucentLook::default()
+    }
+
+    /// How the default material samples the voxel texture of the world, whether
+    /// it comes from [`voxel_texture`](Self::voxel_texture) or from a set of
+    /// material looks: `Nearest`, the default, keeps each texel sharp, and
+    /// `Linear` blends between them. It sets the minifying and magnifying
+    /// filters, in place of any sampler the image of the texture has. A custom
+    /// material samples its own textures, and ignores it.
+    ///
+    /// Read again each time the config changes. A change builds the voxel
+    /// texture again, with no remesh.
+    fn texture_filtering(&self) -> ImageFilterMode {
+        ImageFilterMode::Nearest
+    }
+
+    /// The largest side of a layer of the array texture the world builds from
+    /// a set of material looks, 1024 by default. A larger image is scaled
+    /// down to it by averaging, so one large image doesn't make every layer
+    /// large. A cap that isn't a power of two counts as the power of two
+    /// below it.
+    ///
+    /// Read again each time the config changes. A change builds the array
+    /// texture again. The [`material_looks`](crate::material_looks) module
+    /// docs say what happens to images past the limits of the render device.
+    fn texture_side_cap(&self) -> u32 {
+        1024
     }
 
     /// The world's settings for finding dislodged fragments, or `None` for

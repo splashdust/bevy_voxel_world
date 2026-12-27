@@ -12,11 +12,11 @@ use std::{
 };
 
 use crate::{
-    blended_order::{self, BlendedTriangles, FirstSort},
+    blended_order::{self, BlendedTriangles, FirstSort, SortCamera},
     grid::{GridId, GridKey},
     material_table::{MaterialLookup, MaterialTable, Seen},
     mesh_cache::WeakMeshMap,
-    meshing::{FaceGroup, MeshingInput, MeshingMaterials},
+    meshing::{FaceGroup, MaterialSlots, MeshingInput, MeshingMaterials},
     prelude::{
         ChunkMeshingFn, FillHint, LodLevel, RayPassage, TextureIndexMapperFn,
         VoxelWorldConfig,
@@ -889,6 +889,12 @@ where
     /// mesh cache.
     pub first_sort: Option<FirstSort>,
     pub user_bundle: Option<C::ChunkUserBundle>,
+    /// How many material slots the world had handed out when the task
+    /// started, which its mesher wrote.
+    pub slots_count: u32,
+    /// The hash of each material the mesher drew in slot 0 for want of a
+    /// slot, noted only in a world with a set of material looks.
+    pub missing_slots: Box<[u64]>,
     /// What the task needs to solve the chunk's light, in a world with light
     /// propagation.
     #[cfg(feature = "light_propagation")]
@@ -929,6 +935,8 @@ impl<C: VoxelWorldConfig + Send + Sync + 'static, I: Hash + Copy + Eq> ChunkTask
             blended_triangles: None,
             first_sort: None,
             user_bundle: None,
+            slots_count: 0,
+            missing_slots: Box::default(),
             #[cfg(feature = "light_propagation")]
             light: None,
             #[cfg(feature = "light_propagation")]
@@ -1126,6 +1134,7 @@ impl<C: VoxelWorldConfig + Send + Sync + 'static, I: Hash + Copy + Eq> ChunkTask
         mut chunk_meshing_fn: ChunkMeshingFn<I, C::ChunkUserBundle>,
         texture_index_mapper: TextureIndexMapperFn<I>,
         materials: MeshingMaterials<I>,
+        material_slots: MaterialSlots<I>,
     ) {
         #[cfg(feature = "trace")]
         let _span = bevy::log::info_span!("mesh_chunk").entered();
@@ -1147,7 +1156,9 @@ impl<C: VoxelWorldConfig + Send + Sync + 'static, I: Hash + Copy + Eq> ChunkTask
             lod_level: self.key.lod_level,
             texture_index_mapper,
             materials,
+            material_slots: material_slots.clone(),
         });
+        self.missing_slots = material_slots.missing_hashes();
         let lod_level = self.key.lod_level;
         self.meshes = Some(
             meshes
@@ -1166,7 +1177,7 @@ impl<C: VoxelWorldConfig + Send + Sync + 'static, I: Hash + Copy + Eq> ChunkTask
     /// Orders the blended mesh the task made, and sorts it for `camera`, in
     /// the frame of the mesh, when the mesh resorts. See the `blended_order`
     /// module.
-    pub fn order_blended(&mut self, camera: Option<Vec3>) {
+    pub fn order_blended(&mut self, camera: Option<SortCamera>) {
         let Some(meshes) = &mut self.meshes else {
             return;
         };
@@ -1178,7 +1189,7 @@ impl<C: VoxelWorldConfig + Send + Sync + 'static, I: Hash + Copy + Eq> ChunkTask
         };
         self.blended_triangles = blended_order::order_blended(mesh);
         if let (Some(triangles), Some(camera)) = (&self.blended_triangles, camera) {
-            let first_sort = FirstSort::new(triangles, camera, self.key.voxel_extent());
+            let first_sort = FirstSort::new(triangles, &camera, self.key.voxel_extent());
             mesh.insert_indices(Indices::U32(first_sort.indices.clone()));
             self.first_sort = Some(first_sort);
         }
@@ -1197,14 +1208,14 @@ impl<C: VoxelWorldConfig + Send + Sync + 'static, I: Hash + Copy + Eq> ChunkTask
 
     /// Sorts the cached blended mesh of the voxels of the chunk for
     /// `camera`, in the frame of the mesh, when that mesh resorts.
-    pub fn sort_cached(&mut self, mesh_map: &RwLock<WeakMeshMap>, camera: Vec3) {
+    pub fn sort_cached(&mut self, mesh_map: &RwLock<WeakMeshMap>, camera: SortCamera) {
         let cached = mesh_map.read().unwrap().get(&self.mesh_key());
         if let Some(triangles) = cached
             .as_ref()
             .and_then(|meshes| meshes.blended_triangles())
         {
             self.first_sort =
-                Some(FirstSort::new(triangles, camera, self.key.voxel_extent()));
+                Some(FirstSort::new(triangles, &camera, self.key.voxel_extent()));
         }
     }
 

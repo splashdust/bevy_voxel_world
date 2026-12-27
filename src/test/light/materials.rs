@@ -23,6 +23,17 @@ const LAMP_AT: IVec3 = IVec3::new(16, 1, 16);
 /// lamp's light doesn't reach.
 const FLOOR_ONLY: [IVec3; 4] = [IVec3::X, IVec3::NEG_X, IVec3::Z, IVec3::NEG_Z];
 
+/// The chunks of [`FLOOR_ONLY`] with no chunk spawned below them. These chunks
+/// see one sky light level, so they take no slot.
+///
+/// The camera of `spawn_camera` has no render target, so its projection stays
+/// the identity. No plane of that view frustum separates chunks (−1, −1, 0) and
+/// (0, −1, −1) from it, so the streaming policy counts them as in view and
+/// spawns them. They lie below the other two chunks of `FLOOR_ONLY`. The floor
+/// in those two chunks then sees no sky light from below, beside the sky light
+/// from above, so those two chunks take a slot.
+const FLOOR_ONLY_WITH_NOTHING_BELOW: [IVec3; 2] = [IVec3::X, IVec3::Z];
+
 const HAS_SLOT: u32 = 1 << 31;
 
 /// A material of a world's own, with a colour the tests can tell apart.
@@ -455,9 +466,10 @@ fn a_chunk_whose_mesh_has_no_cube_face_still_gets_light() {
     let tag = tag_of(&mut app, IVec3::ZERO);
     assert_ne!(tag & HAS_SLOT, 0, "tag {tag:#x}");
 
-    // Each floor chunk beside the one at the origin sees one sky light level and
-    // one voxel light level. Its tag carries both.
-    for position in FLOOR_ONLY {
+    // Each floor chunk beside the one at the origin, with no chunk spawned below
+    // it, sees one sky light level and one voxel light level. Its tag carries
+    // both.
+    for position in FLOOR_ONLY_WITH_NOTHING_BELOW {
         let levels = light_at::<LampFloor>(&mut app, position * 32 + IVec3::new(5, 1, 5));
         assert_eq!(
             tag_of(&mut app, position),

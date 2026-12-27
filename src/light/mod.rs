@@ -718,7 +718,11 @@ pub(crate) fn build<C: VoxelWorldConfig>(app: &mut App, world: &C) {
     .add_systems(
         PostUpdate,
         follow_config::<C>
-            .run_if(resource_changed::<C>)
+            .run_if(
+                |config: Res<C>, materials: Res<crate::material_table::WorldMaterials<C>>| {
+                    config.is_changed() || materials.is_changed()
+                },
+            )
             .after(crate::material_table::WorldMaterials::<C>::follow)
             .before(AssetEventSystems),
     );
@@ -754,7 +758,9 @@ fn edit_systems<C: VoxelWorldConfig>() -> ScheduleConfigs<ScheduleSystem> {
 
 /// Compares the light config, the emissive list and the light filters of
 /// world `C` with what it last applied, on frames where the config resource
-/// of the world changed, and does the least the difference needs.
+/// of the world, or its material table, changed, and does the least the
+/// difference needs. A world with a set of material looks takes its emissive
+/// list and its light filters from the set.
 ///
 /// What each change does:
 ///
@@ -830,7 +836,7 @@ pub(crate) fn follow_config<C: VoxelWorldConfig>(
         );
     }
     let config = config.clamped();
-    let emissive = clamped_emission(world.as_ref());
+    let emissive = materials.emissive_materials(world.as_ref());
     let applied = &settings.config;
     let sky_changed = config.sky != applied.sky;
     // A change of light colours alone takes the recolour relight instead of

@@ -19,7 +19,7 @@ use bevy::reflect::Reflect;
 /// How the voxels of a translucent material draw, and what they do to the
 /// light passing through them.
 ///
-/// Build one with the constructor for its kind, then change its defaults:
+/// Build one with the constructor for how it draws, then change its defaults:
 ///
 /// ```
 /// # use bevy::prelude::*;
@@ -560,7 +560,8 @@ pub enum Mips {
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Reflect, Default)]
 pub enum BlendedOrder {
     /// The blended faces of each chunk draw back to front, by distance from
-    /// the camera. Right in every scene.
+    /// the camera. Right in every scene, for every camera that counts: each
+    /// camera that is active and carries `VoxelWorldCamera`.
     ///
     /// A chunk whose blended faces all face one way, or two opposite ways,
     /// such as a window in a wall or the surface of a lake, has one order that
@@ -568,6 +569,18 @@ pub enum BlendedOrder {
     /// blended faces again in a task whenever its voxel nearest the camera
     /// changes, and shows its old order until then. That cost grows with the
     /// blended faces of such chunks near the camera.
+    ///
+    /// With several cameras, each such chunk keeps a copy of its blended
+    /// faces for each counted camera, sorted for that camera and drawn by it
+    /// alone. Each copy costs the memory of the faces again, and its own
+    /// sorts as its camera moves. A chunk whose order holds from everywhere
+    /// needs no copies. A camera that doesn't count sees the order of one
+    /// that does.
+    ///
+    /// An orthographic camera, told from its projection matrix, sorts by depth
+    /// along its view direction instead, since it sees along parallel lines.
+    /// Such a chunk then sorts again only when that direction changes, so
+    /// panning or zooming the camera sorts nothing again.
     #[default]
     Sorted,
     /// Each blended material of a chunk draws as an entity of its own, back

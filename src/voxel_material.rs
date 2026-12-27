@@ -1,9 +1,10 @@
 use std::marker::PhantomData;
 
 use bevy::image::{
-    CompressedImageFormats, ImageAddressMode, ImageSampler, ImageType,
+    CompressedImageFormats, ImageAddressMode, ImageFilterMode, ImageSampler, ImageType,
     TextureReinterpretationError,
 };
+use bevy::render::renderer::RenderDevice;
 use bevy::{
     asset::{uuid_handle, RenderAssetUsages},
     mesh::{MeshVertexAttribute, MeshVertexBufferLayoutRef, VertexAttributeDescriptor},
@@ -14,62 +15,92 @@ use bevy::{
     prelude::*,
     reflect::TypePath,
     render::render_resource::{
-        AsBindGroup, FragmentState, RenderPipelineDescriptor,
-        SpecializedMeshPipelineError, TextureViewDescriptor, TextureViewDimension,
-        VertexFormat,
+        AsBindGroup, Extent3d, FragmentState, RenderPipelineDescriptor,
+        SpecializedMeshPipelineError, TextureDimension, TextureFormat,
+        TextureViewDescriptor, TextureViewDimension, VertexFormat,
     },
     shader::{Shader, ShaderDefVal, ShaderRef},
 };
 
 use crate::configuration::VoxelWorldConfig;
+use crate::material_looks::{
+    usable_layers, LookImage, LookImageId, WorldLooks, UNTEXTURED_LAYER,
+};
 use crate::material_table::WorldMaterials;
 use crate::plugin::WorldMaterial;
-use crate::texture_mips::with_mips;
+use crate::texture_mips::{scaled_down, with_mips};
 use crate::translucency::Mips;
 
 /// Keeps track of the loading status of the image used for the voxel texture of
-/// world `C`, and of the mips built from it. Only worlds with the default
-/// material have one.
+/// world `C`, and of the images built from it or from the set of material
+/// looks of the world. Only worlds with the default material have one.
 #[derive(Resource)]
 pub(crate) struct LoadingTexture<C> {
     pub is_loaded: bool,
     /// The image the default material samples. It is the loaded texture
-    /// until the world first turns mips on, and from then on an image the
-    /// world holds alone, built from `source`.
+    /// until the world first turns mips on or takes a set of material looks,
+    /// and from then on an image the world holds alone, built from `source`
+    /// or from the images of the set.
     pub handle: Handle<Image>,
+    /// The loaded texture, until the world copies it to `source`.
+    loaded: Option<Handle<Image>>,
     pub layers: u32,
     /// A copy of the loaded texture on the CPU, taken when the world first
-    /// builds an image of its own. Holding the copy rather than the loaded
-    /// image keeps one texture of the world on the GPU.
+    /// builds an image from it. Holding the copy rather than the loaded image
+    /// keeps one texture of the world on the GPU.
     source: Option<Image>,
-    /// The mips of the image of `handle`, with the cutout layers they were
-    /// built for, or `None` for an image without mips.
-    built: Option<(Mips, Vec<u32>)>,
+    /// What the image of `handle` was built from: the images of a set of
+    /// material looks, in the order of its layers, with the cap on the side
+    /// of a layer, or `None` for the loaded texture; its mips, with the cutout
+    /// layers they were built for, or `None` for an image without mips; and
+    /// its filtering.
+    built: Built,
     _world: PhantomData<C>,
 }
 
+/// What a voxel texture was built from: see [`LoadingTexture`].
+type Built = (
+    Option<(Vec<LookImageId>, u32)>,
+    Option<(Mips, Vec<u32>)>,
+    ImageFilterMode,
+);
+
 impl<C> LoadingTexture<C> {
-    pub fn new(is_loaded: bool, handle: Handle<Image>, layers: u32) -> Self {
+    /// The texture of `handle`, of `layers` stacked layers, which samples by
+    /// `filtering` once it's loaded and prepared.
+    pub fn new(
+        is_loaded: bool,
+        handle: Handle<Image>,
+        layers: u32,
+        filtering: ImageFilterMode,
+    ) -> Self {
         Self {
             is_loaded,
+            loaded: Some(handle.clone()),
             handle,
             layers,
             source: None,
-            built: None,
+            built: (None, None, filtering),
             _world: PhantomData,
         }
     }
 }
 
-/// A material that samples the voxel texture of a world with the default
-/// material, so mips can point it at another image.
+/// A material that samples the voxel texture and the colour table of a world
+/// with the default material, so mips and a grown table can point it at
+/// another image.
 pub(crate) trait VoxelTextureMaterial: Material {
     fn voxels_texture_mut(&mut self) -> &mut Handle<Image>;
+    fn material_colors_mut(&mut self) -> &mut Handle<Image>;
 }
 
 impl VoxelTextureMaterial for DefaultVoxelMaterial {
     fn voxels_texture_mut(&mut self) -> &mut Handle<Image> {
         &mut self.extension.voxels_texture
+    }
+
+    fn material_colors_mut(&mut self) -> &mut Handle<Image> {
+        &mut self.extension.material_colors
     }
 }
 
@@ -80,17 +111,136 @@ impl VoxelTextureMaterial
     fn voxels_texture_mut(&mut self) -> &mut Handle<Image> {
         &mut self.base.extension.voxels_texture
     }
+
+    fn material_colors_mut(&mut self) -> &mut Handle<Image> {
+        &mut self.base.extension.material_colors
+    }
+}
+
+/// How many material slots a row of a colour table holds.
+const COLOR_TABLE_WIDTH: usize = 256;
+
+/// The colour of each material slot of world `C`, which the default material
+/// multiplies its texture by, alpha included. Only worlds with the default
+/// material have one.
+///
+/// The colours reach the shader through the colour table, a small
+/// `Rgba32Float` texture that holds the slots in order, row after row,
+/// [`COLOR_TABLE_WIDTH`] to a row. A change of colour writes the table again
+/// and reaches the screen on the next frame, with no remesh, since a mesh
+/// holds only the slot of each face. Every slot is white until its colour is
+/// set, so a world whose colours are never set draws its texture as it is.
+#[derive(Resource)]
+pub(crate) struct MaterialColors<C> {
+    /// The colour of each slot. The slots past its end are white.
+    colors: Vec<LinearRgba>,
+    /// The colour table every instance of the default material reads. It is
+    /// written in place while the slots fit in it, and replaced by a larger
+    /// one when they don't.
+    pub handle: Handle<Image>,
+    _world: PhantomData<C>,
+}
+
+impl<C> MaterialColors<C> {
+    /// White colours, in a table added to `images`.
+    fn new(images: &mut Assets<Image>) -> Self {
+        Self {
+            colors: Vec::new(),
+            handle: images.add(color_table(&[])),
+            _world: PhantomData,
+        }
+    }
+
+    /// Sets the colour of the material slot `slot`.
+    #[cfg(test)]
+    pub fn set(&mut self, slot: u32, color: LinearRgba) {
+        let slot = slot as usize;
+        if slot >= self.colors.len() {
+            self.colors.resize(slot + 1, LinearRgba::WHITE);
+        }
+        self.colors[slot] = color;
+    }
+}
+
+/// Gives the material slots of world `C` the colours of its set of material
+/// looks, or white with no set. It changes `MaterialColors` only where a
+/// colour differs, so a set that changes no colour writes no colour table.
+pub(crate) fn follow_look_colors<C: VoxelWorldConfig>(
+    world_materials: Res<WorldMaterials<C>>,
+    mut colors: ResMut<MaterialColors<C>>,
+) {
+    let wanted = world_materials.slot_colors();
+    if colors.colors != wanted {
+        colors.colors = wanted;
+    }
+}
+
+/// A colour table of `colors`, with every slot after them white, in as few
+/// rows as hold them, and at least one.
+fn color_table(colors: &[LinearRgba]) -> Image {
+    let rows = colors.len().div_ceil(COLOR_TABLE_WIDTH).max(1);
+    let slots = rows * COLOR_TABLE_WIDTH;
+    let mut data = Vec::with_capacity(slots * 16);
+    for slot in 0..slots {
+        let color = colors.get(slot).copied().unwrap_or(LinearRgba::WHITE);
+        for channel in color.to_f32_array() {
+            data.extend_from_slice(&channel.to_le_bytes());
+        }
+    }
+    Image::new(
+        Extent3d {
+            width: COLOR_TABLE_WIDTH as u32,
+            height: rows as u32,
+            depth_or_array_layers: 1,
+        },
+        TextureDimension::D2,
+        data,
+        TextureFormat::Rgba32Float,
+        RenderAssetUsages::default(),
+    )
+}
+
+/// Writes the colours of world `C` into its colour table, in place while
+/// they fit, so the materials keep their bind groups. Colours past the table
+/// make a larger one, and point every instance of the default material at
+/// it, as [`follow_mips`] does for the voxel texture.
+pub(crate) fn write_material_colors<C: VoxelWorldConfig, M: VoxelTextureMaterial>(
+    mut colors: ResMut<MaterialColors<C>>,
+    mut images: ResMut<Assets<Image>>,
+    world_material: Res<WorldMaterial<C, M>>,
+    mut materials: ResMut<Assets<M>>,
+) {
+    let table = color_table(&colors.colors);
+    if let Some(mut image) = images.get_mut(&colors.handle) {
+        if image.texture_descriptor.size == table.texture_descriptor.size {
+            image.data = table.data;
+            return;
+        }
+    }
+    let handle = images.add(table);
+    // The new handle needs no second write.
+    colors.bypass_change_detection().handle = handle.clone();
+    for instance in world_material.instances() {
+        if let Some(mut material) = materials.get_mut(instance) {
+            *material.material_colors_mut() = handle.clone();
+        }
+    }
 }
 
 /// Builds a new voxel texture for world `C` when the mips its translucent
-/// look asks for differ from those of the texture it draws, and points every
-/// instance of the default material at it.
+/// look asks for, the images of its set of material looks, its cap on the
+/// side of a layer or its texture filtering differ from those of the texture
+/// it draws, and points every instance of the default material at it.
 ///
 /// The mips of a texture depend on the kind in `TranslucentLook::mips` and on
 /// the layers that cutout materials map to, so a change of either builds
 /// again. Each build makes a new image, since Bevy writes only the top level
 /// when an image keeps its descriptor. Turning mips off builds an image
 /// without them from the copy of the loaded texture.
+///
+/// A world with a set of material looks builds its texture from the images
+/// of the set instead: see [`look_array`]. A change of colour alone keeps the
+/// texture.
 ///
 /// A texture that `with_mips` can't read keeps drawing without mips, and the
 /// world warns once.
@@ -102,34 +252,56 @@ pub(crate) fn follow_mips<C: VoxelWorldConfig, M: VoxelTextureMaterial>(
     world_material: Res<WorldMaterial<C, M>>,
     mut materials: ResMut<Assets<M>>,
 ) {
-    if !texture.is_loaded {
+    let looks = world_materials.looks.as_deref();
+    if looks.is_none() && !texture.is_loaded {
         return;
     }
-    let wanted = world_materials.look.mips.map(|kind| {
-        let mapper = config.texture_index_mapper();
+    let mips = world_materials.look.mips.map(|kind| {
+        let mapper = world_materials.texture_index_mapper(&config);
         let mut layers: Vec<u32> = world_materials
             .table
             .cutout_materials()
             .into_iter()
             .flat_map(|material| mapper(material))
+            .filter(|&layer| layer != UNTEXTURED_LAYER)
             .collect();
         layers.sort_unstable();
         layers.dedup();
         (kind, layers)
     });
+    let side_cap = world_materials.side_cap;
+    let wanted: Built = (
+        looks.map(|looks| (looks.layer_images.clone(), side_cap)),
+        mips,
+        world_materials.filtering,
+    );
     if wanted == texture.built {
         return;
     }
 
     let texture = &mut *texture;
-    if texture.source.is_none() {
-        let Some(loaded) = images.get(&texture.handle) else {
-            return;
-        };
-        texture.source = Some(loaded.clone());
-    }
-    let source = texture.source.as_ref().expect("the source was just copied");
-    let image = match &wanted {
+    let array;
+    let source = match looks {
+        Some(looks) => {
+            array = look_array(looks, side_cap);
+            &array
+        }
+        None => {
+            if texture.source.is_none() {
+                let Some(loaded) = texture
+                    .loaded
+                    .as_ref()
+                    .and_then(|loaded| images.get(loaded))
+                else {
+                    return;
+                };
+                texture.source = Some(loaded.clone());
+                texture.loaded = None;
+            }
+            texture.source.as_ref().expect("the source was just copied")
+        }
+    };
+    let mut image = match &wanted.1 {
         None => source.clone(),
         Some((kind, layers)) => {
             let is_cutout = |layer| layers.binary_search(&layer).is_ok();
@@ -137,12 +309,18 @@ pub(crate) fn follow_mips<C: VoxelWorldConfig, M: VoxelTextureMaterial>(
                 Ok(image) => image,
                 Err(err) => {
                     warn_once!("The voxel texture gets no mips: {err}");
-                    texture.built = wanted;
-                    return;
+                    // The loaded texture keeps drawing as it is, and a
+                    // array of a set draws without mips.
+                    if looks.is_none() {
+                        texture.built = wanted;
+                        return;
+                    }
+                    source.clone()
                 }
             }
         }
     };
+    set_filtering(&mut image, wanted.2);
     texture.built = wanted;
     texture.handle = images.add(image);
     for instance in world_material.instances() {
@@ -150,6 +328,76 @@ pub(crate) fn follow_mips<C: VoxelWorldConfig, M: VoxelTextureMaterial>(
             *material.voxels_texture_mut() = texture.handle.clone();
         }
     }
+}
+
+/// Builds the array texture of a set of material looks: one layer for each
+/// image, in the order of [`WorldLooks::layer_images`], each at the side of
+/// the largest image, or `side_cap` if that is smaller, with smaller images
+/// scaled up by nearest neighbour and larger ones scaled down by averaging.
+///
+/// Every side, `side_cap` included, is a power of two, so the scaling
+/// repeats each texel a whole number of times, or averages whole blocks. The
+/// array has at least two layers, the second blank where the set has fewer
+/// images, since the OpenGL backend of wgpu makes a texture of one layer a
+/// plain 2D texture. A set with no image gets two blank layers of one texel,
+/// which no face samples.
+pub(crate) fn look_array<I: Copy + Eq + std::hash::Hash>(
+    looks: &WorldLooks<I>,
+    side_cap: u32,
+) -> Image {
+    let images: Vec<&LookImage> = looks
+        .layer_images
+        .iter()
+        .map(|id| {
+            looks
+                .set
+                .image(*id)
+                .expect("each layer's image is in the set")
+        })
+        .collect();
+    let side = images
+        .iter()
+        .map(|image| image.side().min(side_cap))
+        .max()
+        .unwrap_or(1) as usize;
+    let layers = images.len().max(2);
+    let mut data = vec![0u8; side * side * 4 * layers];
+    for (layer, image) in images.iter().enumerate() {
+        let layer_data =
+            &mut data[layer * side * side * 4..(layer + 1) * side * side * 4];
+        let image_side = image.side() as usize;
+        if image_side > side {
+            layer_data.copy_from_slice(&scaled_down(image.texels(), image_side, side));
+            continue;
+        }
+        let scale = side / image_side;
+        let texels = image.texels();
+        for y in 0..side {
+            for x in 0..side {
+                let from = ((y / scale) * image_side + x / scale) * 4;
+                let to = (y * side + x) * 4;
+                layer_data[to..to + 4].copy_from_slice(&texels[from..from + 4]);
+            }
+        }
+    }
+    let mut image = Image::new(
+        Extent3d {
+            width: side as u32,
+            height: side as u32,
+            depth_or_array_layers: layers as u32,
+        },
+        TextureDimension::D2,
+        data,
+        TextureFormat::Rgba8UnormSrgb,
+        RenderAssetUsages::default(),
+    );
+    add_layer_if_cube_compatible(&mut image);
+    set_repeat_sampler(&mut image);
+    image.texture_view_descriptor = Some(TextureViewDescriptor {
+        dimension: Some(TextureViewDimension::D2Array),
+        ..default()
+    });
+    image
 }
 
 /// The crate's chunk shader, the default material's vertex and fragment
@@ -203,19 +451,67 @@ pub(crate) fn add_shaders(shaders: &mut Assets<Shader>) {
 pub const ATTRIBUTE_TEX_INDEX: MeshVertexAttribute =
     MeshVertexAttribute::new("TextureIndex", 989640910, VertexFormat::Uint32x3);
 
+/// The material slot and ambient occlusion of a vertex, packed into one `u32`:
+/// the ambient occlusion level in the low 2 bits, from 0, the darkest, to 3,
+/// none, and the [material slot](crate::prelude::MaterialSlots) in the rest.
+///
+/// The mesher of the crate writes it in place of a vertex colour. The vertex
+/// shader of the crate unpacks the ambient occlusion to the grey vertex
+/// colour it outputs, 0.1, 0.3, 0.5 or 1.0 by level, and the slot to
+/// `material_slot`.
+pub const ATTRIBUTE_MATERIAL_SLOT_AND_AO: MeshVertexAttribute =
+    MeshVertexAttribute::new("MaterialSlotAndAo", 1702734217, VertexFormat::Uint32);
+
+/// The attributes of the mesher of the crate, at the shader locations the
+/// vertex shader of the crate reads them from: the position at 0, the normal
+/// at 1, the texture coordinates at 2, [`ATTRIBUTE_TEX_INDEX`] at 8 and
+/// [`ATTRIBUTE_MATERIAL_SLOT_AND_AO`] at 9.
+///
+/// A mesh with a vertex colour, from a mesher of its own, takes
+/// `Mesh::ATTRIBUTE_COLOR` at location 5 in place of
+/// `ATTRIBUTE_MATERIAL_SLOT_AND_AO`, as [`vertex_layout_with_color`] gives.
+/// The vertex shader of the crate passes the colour on, and draws its faces
+/// in material slot 0. The default material picks the layout that fits each
+/// mesh. A custom material that keeps the vertex shader of the crate, and
+/// draws the vertex colours of a mesher, gives that layout in its
+/// `specialize`.
 pub fn vertex_layout() -> Vec<VertexAttributeDescriptor> {
     vec![
         Mesh::ATTRIBUTE_POSITION.at_shader_location(0),
         Mesh::ATTRIBUTE_NORMAL.at_shader_location(1),
         Mesh::ATTRIBUTE_UV_0.at_shader_location(2),
-        //Mesh::ATTRIBUTE_TANGENT.at_shader_location(4),
+        ATTRIBUTE_TEX_INDEX.at_shader_location(8),
+        ATTRIBUTE_MATERIAL_SLOT_AND_AO.at_shader_location(9),
+    ]
+}
+
+/// The attributes of a mesh with a vertex colour, at the shader locations the
+/// vertex shader of the crate reads them from: [`vertex_layout`] with
+/// `Mesh::ATTRIBUTE_COLOR` at location 5 in place of
+/// [`ATTRIBUTE_MATERIAL_SLOT_AND_AO`].
+pub fn vertex_layout_with_color() -> Vec<VertexAttributeDescriptor> {
+    vec![
+        Mesh::ATTRIBUTE_POSITION.at_shader_location(0),
+        Mesh::ATTRIBUTE_NORMAL.at_shader_location(1),
+        Mesh::ATTRIBUTE_UV_0.at_shader_location(2),
         Mesh::ATTRIBUTE_COLOR.at_shader_location(5),
-        //Mesh::ATTRIBUTE_JOINT_INDEX.at_shader_location(6),
-        //Mesh::ATTRIBUTE_JOINT_WEIGHT.at_shader_location(7),
         ATTRIBUTE_TEX_INDEX.at_shader_location(8),
     ]
 }
-/// The extension of the default material: the texture array of the world.
+
+/// The layout of the vertex shader of the crate that fits `layout`: with the
+/// vertex colour where the mesh has one, as Bevy then sets the
+/// `VERTEX_COLORS` shader def the shader reads it under.
+fn layout_of(layout: &MeshVertexBufferLayoutRef) -> Vec<VertexAttributeDescriptor> {
+    if layout.0.contains(Mesh::ATTRIBUTE_COLOR) {
+        vertex_layout_with_color()
+    } else {
+        vertex_layout()
+    }
+}
+
+/// The extension of the default material: the texture array and the colour
+/// table of the world.
 ///
 /// The `MaterialExtension` impl keeps the prepass and shadows that
 /// `MaterialExtension` turns on by default. The `Material` impl, which turns
@@ -226,6 +522,10 @@ pub(crate) struct StandardVoxelMaterial {
     #[texture(100, dimension = "2d_array")]
     #[sampler(101)]
     pub voxels_texture: Handle<Image>,
+    /// The colour table of the world, read by `textureLoad` with no sampler.
+    /// See [`MaterialColors`].
+    #[texture(102, sample_type = "float", filterable = false)]
+    pub material_colors: Handle<Image>,
     /// Whether the material draws cutout faces, whose prepass and shadows then
     /// mask by the texture array. It reaches `specialize` through
     /// [`StandardVoxelMaterialKey`].
@@ -290,7 +590,7 @@ impl MaterialExtension for StandardVoxelMaterial {
             .shader_defs
             .contains(&ShaderDefVal::Bool("PREPASS_PIPELINE".into(), true));
         if !prepass {
-            descriptor.vertex.buffers = vec![layout.0.get_layout(&vertex_layout())?];
+            descriptor.vertex.buffers = vec![layout.0.get_layout(&layout_of(layout))?];
             return Ok(());
         }
         let may_discard = key.mesh_key.intersects(
@@ -309,20 +609,21 @@ impl MaterialExtension for StandardVoxelMaterial {
         });
         fragment.shader = MASKED_PREPASS_SHADER_HANDLE;
         descriptor.vertex.shader = MASKED_PREPASS_SHADER_HANDLE;
-        descriptor.vertex.buffers = vec![layout.0.get_layout(&masked_prepass_layout())?];
+        descriptor.vertex.buffers =
+            vec![layout.0.get_layout(&masked_prepass_layout(layout))?];
         Ok(())
     }
 }
 
-/// The attributes the masking prepass shader reads, at the locations
-/// [`vertex_layout`] gives them.
-fn masked_prepass_layout() -> Vec<VertexAttributeDescriptor> {
-    vec![
-        Mesh::ATTRIBUTE_POSITION.at_shader_location(0),
-        Mesh::ATTRIBUTE_NORMAL.at_shader_location(1),
-        Mesh::ATTRIBUTE_UV_0.at_shader_location(2),
-        ATTRIBUTE_TEX_INDEX.at_shader_location(8),
-    ]
+/// The attributes the masking prepass shader reads from a mesh of `layout`,
+/// at the locations [`vertex_layout`] gives them: all but the vertex colour,
+/// which a prepass doesn't read.
+fn masked_prepass_layout(
+    layout: &MeshVertexBufferLayoutRef,
+) -> Vec<VertexAttributeDescriptor> {
+    let mut attributes = layout_of(layout);
+    attributes.retain(|attribute| attribute.id != Mesh::ATTRIBUTE_COLOR.id);
+    attributes
 }
 
 /// The material of worlds that don't call `with_material`.
@@ -338,10 +639,11 @@ pub(crate) fn default_material<C: VoxelWorldConfig>(
     app: &mut App,
     config: &C,
 ) -> DefaultVoxelMaterial {
+    let filtering = config.texture_filtering();
     let loading_texture: LoadingTexture<C> = match config.voxel_texture() {
         Some((img_path, layers)) => {
             let asset_server = app.world().resource::<AssetServer>();
-            LoadingTexture::new(false, asset_server.load(img_path), layers)
+            LoadingTexture::new(false, asset_server.load(img_path), layers, filtering)
         }
         None => {
             let mut image = Image::from_buffer(
@@ -353,13 +655,16 @@ pub(crate) fn default_material<C: VoxelWorldConfig>(
                 RenderAssetUsages::default(),
             )
             .unwrap();
-            prepare_voxel_texture(&mut image, 4)
+            prepare_voxel_texture(&mut image, 4, None)
                 .expect("default voxel texture should be a valid 4-layer array texture");
+            set_filtering(&mut image, filtering);
             let handle = app.world_mut().resource_mut::<Assets<Image>>().add(image);
-            LoadingTexture::new(true, handle, 0)
+            LoadingTexture::new(true, handle, 0, filtering)
         }
     };
 
+    let colors =
+        MaterialColors::<C>::new(&mut app.world_mut().resource_mut::<Assets<Image>>());
     let material = ExtendedMaterial {
         base: StandardMaterial {
             reflectance: 0.05,
@@ -369,50 +674,94 @@ pub(crate) fn default_material<C: VoxelWorldConfig>(
         },
         extension: StandardVoxelMaterial {
             voxels_texture: loading_texture.handle.clone(),
+            material_colors: colors.handle.clone(),
             cutout: false,
         },
     };
 
     app.insert_resource(loading_texture);
+    app.insert_resource(colors);
     app.add_systems(Update, prepare_texture::<C>);
     material
 }
 
+/// Makes the loaded voxel texture of world `C` an array texture, once it
+/// has loaded, that samples by the filtering of the world and fits the layer
+/// limit of the render device.
 pub(crate) fn prepare_texture<C: VoxelWorldConfig>(
     asset_server: Res<AssetServer>,
     mut loading_texture: ResMut<LoadingTexture<C>>,
     mut images: ResMut<Assets<Image>>,
+    materials: Res<WorldMaterials<C>>,
+    device: Option<Res<RenderDevice>>,
 ) {
     if loading_texture.is_loaded
         || !matches!(
-            asset_server.get_load_state(loading_texture.handle.clone().id()),
+            loading_texture
+                .loaded
+                .as_ref()
+                .and_then(|loaded| asset_server.get_load_state(loaded.id())),
             Some(bevy::asset::LoadState::Loaded)
         )
     {
         return;
     }
 
-    let mut image = images.get_mut(&loading_texture.handle).unwrap();
-    if let Err(err) = prepare_voxel_texture(&mut image, loading_texture.layers) {
-        warn_once!("Failed to prepare voxel texture as a texture array: {err}");
+    let Some(loaded) = loading_texture.loaded.clone() else {
+        return;
+    };
+    let mut image = images.get_mut(&loaded).unwrap();
+    let layers = loading_texture.layers;
+    let max_layers = device.map(|device| device.limits().max_texture_array_layers);
+    match prepare_voxel_texture(&mut image, layers, max_layers) {
+        Ok(kept) if kept < layers => warn!(
+            "The voxel texture of world {} has {layers} layers, past this render \
+             device's {} texture layers, so layers {kept} to {} are dropped.",
+            std::any::type_name::<C>(),
+            max_layers.unwrap_or_default(),
+            layers - 1,
+        ),
+        Ok(_) => {}
+        Err(err) => {
+            warn_once!("Failed to prepare voxel texture as a texture array: {err}");
+        }
     }
+    set_filtering(&mut image, materials.filtering);
+    loading_texture.built.2 = materials.filtering;
 
     loading_texture.is_loaded = true;
 }
 
+/// Makes `image`, of `texture_layers` square layers stacked from top to
+/// bottom, an array texture, and returns how many of the layers it keeps.
+///
+/// With `max_layers`, the `max_texture_array_layers` of the render device, it
+/// keeps only the layers that fit, counting the blank layer that
+/// [`add_layer_if_cube_compatible`] may add, and drops the rest, since an
+/// array past the limit would fail the validation of wgpu and quit the app.
 pub(crate) fn prepare_voxel_texture(
     image: &mut Image,
     texture_layers: u32,
-) -> Result<(), TextureReinterpretationError> {
+    max_layers: Option<u32>,
+) -> Result<u32, TextureReinterpretationError> {
     set_repeat_sampler(image);
+    let kept = max_layers.map_or(texture_layers, |max_layers| {
+        texture_layers.min(usable_layers(max_layers))
+    });
     // Worlds with the same texture path share one image, so another world may
     // already have made it an array texture, perhaps with a blank layer from
     // `add_layer_if_cube_compatible`.
     let layers = image.texture_descriptor.size.depth_or_array_layers;
-    let is_array =
-        texture_layers > 1 && (layers == texture_layers || layers == texture_layers + 1);
+    let is_array = texture_layers > 1 && (layers == kept || layers == kept + 1);
     if !is_array {
         image.reinterpret_stacked_2d_as_array(texture_layers)?;
+        if kept < texture_layers {
+            let size = image.texture_descriptor.size;
+            if let Some(data) = image.data.as_mut() {
+                data.truncate((size.width * size.height * 4 * kept) as usize);
+            }
+            image.texture_descriptor.size.depth_or_array_layers = kept;
+        }
         add_layer_if_cube_compatible(image);
     }
     image.texture_view_descriptor = Some(TextureViewDescriptor {
@@ -420,7 +769,7 @@ pub(crate) fn prepare_voxel_texture(
         ..default()
     });
 
-    Ok(())
+    Ok(kept)
 }
 
 /// Adds a blank layer to an array texture whose layers are square and a
@@ -441,6 +790,13 @@ fn add_layer_if_cube_compatible(image: &mut Image) {
     let layer_bytes = data.len() / size.depth_or_array_layers as usize;
     data.resize(data.len() + layer_bytes, 0);
     image.texture_descriptor.size.depth_or_array_layers += 1;
+}
+
+/// Makes `image` sample by `filtering` when minified and magnified.
+fn set_filtering(image: &mut Image, filtering: ImageFilterMode) {
+    let descriptor = image.sampler.get_or_init_descriptor();
+    descriptor.min_filter = filtering;
+    descriptor.mag_filter = filtering;
 }
 
 pub(crate) fn set_repeat_sampler(image: &mut Image) {

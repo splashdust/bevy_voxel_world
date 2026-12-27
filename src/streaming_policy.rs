@@ -7,9 +7,11 @@
 use std::collections::VecDeque;
 
 use bevy::{
+    camera::primitives::{Aabb, Frustum},
     math::Affine3A,
     platform::collections::{hash_map::Entry, HashMap, HashSet},
     prelude::*,
+    shape::{HalfSpace, ViewFrustum},
 };
 use rand::{Rng, RngExt};
 
@@ -42,6 +44,8 @@ pub(crate) struct CameraSnapshot {
     view_from_world: Affine3A,
     clip_from_view: Mat4,
     view_from_clip: Mat4,
+    /// The view frustum, in view space, with no margin.
+    frustum: Frustum,
     /// In physical pixels; zero while the camera has no render target.
     viewport_size: UVec2,
 }
@@ -60,6 +64,7 @@ impl CameraSnapshot {
             view_from_world: world_from_view.inverse(),
             clip_from_view,
             view_from_clip: clip_from_view.inverse(),
+            frustum: view_frustum(&clip_from_view, 0.0),
             viewport_size,
         }
     }
@@ -93,9 +98,15 @@ impl CameraSnapshot {
         (!ndc.is_nan()).then_some(ndc.into())
     }
 
-    /// Whether the chunk contains the camera, or its centre or one of its
-    /// corners is in view. `ndc_margin` widens the view on every side, in NDC
+    /// Returns whether the chunk contains the camera, or whether its box meets
+    /// the view frustum. `ndc_margin` widens the view on every side, in NDC
     /// units.
+    ///
+    /// The test is conservative. The box counts as seen unless all of it lies
+    /// outside one plane of the frustum. So a chunk that the edge of the view
+    /// cuts through is seen, however little of it is in view. A chunk just
+    /// outside a corner of the view, which no single plane cuts off, is seen
+    /// too.
     fn sees_chunk(&self, key: ChunkKey, ndc_margin: f32) -> bool {
         let chunk_min = key.world_position();
         let chunk_max = chunk_min + Vec3::splat(key.voxel_extent() as f32);
@@ -105,21 +116,21 @@ impl CameraSnapshot {
             return true;
         }
 
-        if self.sees_point((chunk_min + chunk_max) * 0.5, ndc_margin) {
-            return true;
-        }
-
-        for &x in &[chunk_min.x, chunk_max.x] {
-            for &y in &[chunk_min.y, chunk_max.y] {
-                for &z in &[chunk_min.z, chunk_max.z] {
-                    if self.sees_point(Vec3::new(x, y, z), ndc_margin) {
-                        return true;
-                    }
-                }
-            }
-        }
-
-        false
+        let widened;
+        let frustum = if ndc_margin == 0.0 {
+            &self.frustum
+        } else {
+            widened = view_frustum(&self.clip_from_view, ndc_margin);
+            &widened
+        };
+        // The box is taken into view space as `world_to_ndc` takes a point, so
+        // that chunks far from the origin keep their precision.
+        frustum.intersects_obb(
+            &Aabb::from_min_max(chunk_min, chunk_max),
+            &self.view_from_world,
+            true,
+            true,
+        )
     }
 
     /// Whether the point is in view. `ndc_margin` widens the view on every side,
@@ -137,6 +148,45 @@ impl CameraSnapshot {
             false
         }
     }
+}
+
+/// Returns the view frustum, in view space, of a camera whose projection is
+/// `clip_from_view`. Its planes bound the points whose NDC lie in view, with
+/// the view widened on every side by `ndc_margin` in NDC units, as
+/// [`CameraSnapshot::sees_point`] widens it.
+///
+/// Each plane is a sum of rows of `clip_from_view`. Bevy builds its own
+/// frustum, `ViewFrustum::from_clip_from_world`, from the same rows, but bounds
+/// NDC depth at -1 where this one bounds it at 1. Bevy reverses depth, so NDC
+/// depth is 1 at the near plane and 0 at the far plane. Depth -1 lies behind
+/// the eye of a perspective camera, and past the far plane of an orthographic
+/// one. So the frustum of Bevy has no near plane, and a chunk behind the near
+/// plane of an orthographic camera would count as seen.
+///
+/// The perspective projection of Bevy puts the far plane at infinity, so the
+/// row for the far plane has no normal. The near plane then stands in for the
+/// far plane. Every point of the frustum lies inside the near plane already, so
+/// the stand-in cuts off nothing.
+fn view_frustum(clip_from_view: &Mat4, ndc_margin: f32) -> Frustum {
+    let [x, y, depth, w] = [0, 1, 2, 3].map(|row| clip_from_view.row(row));
+    let limit = 1.0 + ndc_margin;
+    let near = HalfSpace::new(w * limit - depth);
+    let far = depth + w * ndc_margin;
+    let far = if far.truncate() == Vec3::ZERO {
+        near
+    } else {
+        HalfSpace::new(far)
+    };
+    Frustum(ViewFrustum {
+        half_spaces: [
+            HalfSpace::new(w * limit + x),
+            HalfSpace::new(w * limit - x),
+            HalfSpace::new(w * limit + y),
+            HalfSpace::new(w * limit - y),
+            near,
+            far,
+        ],
+    })
 }
 
 /// What the streaming policy needs to know about a chunk key.
@@ -536,6 +586,10 @@ impl<'a, C: VoxelWorldConfig, L: ChunkLookup> Planner<'a, C, L> {
     /// all three keeps them from drifting apart. A ray that counted a chunk the
     /// spawn stage then dropped would stop the extra rays of the frame, though
     /// the spawn budget went unfilled.
+    ///
+    /// A chunk is out of view when the view frustum of no camera meets its box,
+    /// as [`CameraSnapshot::sees_chunk`] tests it. So a chunk that the edge of
+    /// a view cuts through is in view, however little of it shows.
     ///
     /// It is kept out of line, because spawning rays call it from their walk.
     /// Inlined there, it slows every step of the walk, though it runs only at
@@ -970,6 +1024,10 @@ impl<'a, C: VoxelWorldConfig, L: ChunkLookup> Planner<'a, C, L> {
     /// Shoots a ray from the given point and queues yet unpublished chunks.
     /// Returns how many were added to the queue.
     ///
+    /// The ray is first clipped to the reach of the camera, the spawning
+    /// distance around it, as [`clip_to_reach`] does, so it marches only where
+    /// chunks can spawn, wherever the near plane lies.
+    ///
     /// The ray visits every chunk it crosses, through [`walk`](Self::walk).
     /// Far from the camera, where `chunk_lod` asks for large chunks, the chunks
     /// it crosses are large too, so the ray crosses open air in a few steps.
@@ -993,10 +1051,10 @@ impl<'a, C: VoxelWorldConfig, L: ChunkLookup> Planner<'a, C, L> {
     /// It queues only chunks the spawn stage takes, as
     /// [`unwanted`](Self::unwanted) decides:
     ///
-    /// - At a chunk beyond the spawning distance, the ray stops when there is
-    ///   one camera. With more, a chunk further along can be in range of
-    ///   another camera, so the ray goes on as past a queued chunk, but queues
-    ///   and counts nothing.
+    /// - At a chunk beyond the spawning distance past the camera, the ray stops
+    ///   when there is one camera. Before the ray passes its camera, or with
+    ///   more cameras, a chunk further along can be in range, so the ray goes
+    ///   on as past a queued chunk, but queues and counts nothing.
     /// - At a chunk out of view, where only chunks in view spawn, the ray goes
     ///   on in the same way.
     ///
@@ -1020,10 +1078,14 @@ impl<'a, C: VoxelWorldConfig, L: ChunkLookup> Planner<'a, C, L> {
         let Some(ray) = camera.viewport_ray(point) else {
             return 0;
         };
+        let reach = (self.spawning_distance * CHUNK_SIZE_I) as f32;
+        let Some((origin, length)) = clip_to_reach(ray, camera.position, reach) else {
+            return 0;
+        };
+        let direction = *ray.direction;
         let mut found = 0;
         let mut lookahead = RAY_LOOKAHEAD;
-        let length = (self.spawning_distance * CHUNK_SIZE_I) as f32;
-        self.walk(ray.origin, *ray.direction, length, |crossing| {
+        self.walk(origin, direction, length, |crossing| {
             let mut occupancy = crossing.occupancy;
             if occupancy == Occupancy::Missing {
                 let hint = self.hinted(crossing.key);
@@ -1031,19 +1093,29 @@ impl<'a, C: VoxelWorldConfig, L: ChunkLookup> Planner<'a, C, L> {
                     occupancy = hinted;
                 } else {
                     match self.unwanted(crossing.key) {
-                        // The chunks further along lie further out still from
-                        // the camera of the ray. With one camera, none of them
-                        // is in range.
-                        Some(Unwanted::OutOfRange) if self.cameras.len() == 1 => {
+                        // Past the camera, the chunks further along lie further
+                        // out still from it. With one camera, none of them is
+                        // in range.
+                        Some(Unwanted::OutOfRange)
+                            if self.cameras.len() == 1
+                                && passed(
+                                    crossing.chunk_position,
+                                    camera.position,
+                                    direction,
+                                ) =>
+                        {
                             return false
                         }
-                        // With more cameras, a chunk further along can be in
-                        // range of another one, so the ray goes on.
+                        // Before the ray passes its camera, as a ray that
+                        // starts behind it does, the chunks further along come
+                        // nearer. With more cameras, a chunk further along can
+                        // be in range of another one. Either way the ray goes
+                        // on.
                         Some(Unwanted::OutOfRange) => {}
-                        // The view test looks at the centre and the corners of
-                        // a chunk, so a ray in view can cross a chunk that
-                        // counts as out of view. The chunks further along can
-                        // still be in view.
+                        // A ray in view crosses only chunks the view test
+                        // sees. A ray through the spawning ray margin, outside
+                        // the view, can cross a chunk out of view. The chunks
+                        // further along that ray can still be in view.
                         Some(Unwanted::OutOfView) => {}
                         None => {
                             if queued.insert(crossing.key) {
@@ -1782,6 +1854,38 @@ impl StartOrder {
     }
 }
 
+/// Clips `ray` to the reach of the camera: the sphere of radius `reach` around
+/// `eye`. Returns where the clipped ray starts, and its length, or `None` when
+/// the ray misses the reach.
+///
+/// A ray starts on the near plane, which can lie far behind the eye. The near
+/// plane of an orthographic camera lies there when the camera is set to show
+/// what lies behind the point it looks at. Clipping makes where the ray marches
+/// independent of the near plane. The near plane of a perspective camera
+/// lies just in front of its eye, so its rays start where they did, and march
+/// out to the reach.
+fn clip_to_reach(ray: Ray3d, eye: Vec3, reach: f32) -> Option<(Vec3, f32)> {
+    let to_eye = eye - ray.origin;
+    let along = to_eye.dot(*ray.direction);
+    let off_ray_squared = to_eye.length_squared() - along * along;
+    let half_chord_squared = reach * reach - off_ray_squared;
+    if half_chord_squared <= 0.0 {
+        return None;
+    }
+    let half_chord = half_chord_squared.sqrt();
+    let enter = (along - half_chord).max(0.0);
+    let exit = along + half_chord;
+    (exit > enter).then(|| (ray.origin + *ray.direction * enter, exit - enter))
+}
+
+/// Whether a ray along `direction` that enters the level-0 chunk at
+/// `chunk_position` has passed `eye`: the centre of the chunk lies ahead of
+/// the eye along the ray.
+fn passed(chunk_position: IVec3, eye: Vec3, direction: Vec3) -> bool {
+    let centre = (chunk_position.as_vec3() + 0.5) * CHUNK_SIZE_F;
+    (centre - eye).dot(direction) > 0.0
+}
+
 /// Half the diagonal of a cube of side 1 (`√3 / 2`, rounded up).
 const HALF_DIAGONAL: f32 = 0.87;
 
@@ -2142,6 +2246,162 @@ mod tests {
         );
     }
 
+    /// A camera at `position` with the default perspective of Bevy, a 45°
+    /// vertical field of view at 16:9, facing `heading` degrees round from −z
+    /// towards −x, and pitched `pitch` degrees up.
+    fn posed_camera(position: Vec3, heading: f32, pitch: f32) -> CameraSnapshot {
+        let rotation = Quat::from_euler(
+            EulerRot::YXZ,
+            heading.to_radians(),
+            pitch.to_radians(),
+            0.0,
+        );
+        let world_from_view = Transform::from_translation(position)
+            .with_rotation(rotation)
+            .compute_affine();
+        let projection = PerspectiveProjection {
+            aspect_ratio: 16.0 / 9.0,
+            ..default()
+        };
+        CameraSnapshot::new(
+            world_from_view,
+            projection.get_clip_from_view(),
+            UVec2::new(1280, 720),
+        )
+    }
+
+    /// A camera near a corner of chunk (0, 0, 0), 4.4 voxels below its top,
+    /// facing −z and pitched `down` degrees down.
+    fn corner_camera(down: f32) -> CameraSnapshot {
+        posed_camera(Vec3::new(0.5, 27.6, 0.5), 0.0, -down)
+    }
+
+    /// The diagonal neighbour of the chunk of [`corner_camera`], ahead of the
+    /// camera and to its left, outside the protected radius. Looking 15° down,
+    /// the edge of the view cuts through this chunk, with neither its centre
+    /// nor any of its corners in view.
+    const CUT_BY_THE_VIEW: IVec3 = IVec3::new(-1, 0, -1);
+
+    #[test]
+    fn in_view_spawning_spawns_a_chunk_the_edge_of_the_view_cuts_through() {
+        let config = TestWorld {
+            spawn_in_view: true,
+            ..default()
+        };
+
+        let plan = plan_with(&config, &[corner_camera(15.0)], &Occupied::new());
+
+        assert!(
+            spawned(&plan).contains(&CUT_BY_THE_VIEW),
+            "the chunk the view cuts through does not spawn: {:?}",
+            plan.spawn
+        );
+    }
+
+    /// The diagonal neighbour of the chunk of [`corner_camera`], behind the
+    /// camera and to its left, outside the protected radius.
+    const BEHIND_THE_CORNER_CAMERA: IVec3 = IVec3::new(-1, 0, 1);
+
+    #[test]
+    fn looking_farther_down_the_chunk_still_spawns_and_chunks_behind_the_camera_do_not() {
+        let config = TestWorld {
+            spawn_in_view: true,
+            ..default()
+        };
+
+        for down in [15.0, 40.0] {
+            let plan = plan_with(&config, &[corner_camera(down)], &Occupied::new());
+
+            let spawned = spawned(&plan);
+            assert!(
+                spawned.contains(&CUT_BY_THE_VIEW),
+                "{down}° down, the chunk in view does not spawn"
+            );
+            assert!(
+                !spawned.contains(&BEHIND_THE_CORNER_CAMERA),
+                "{down}° down, the chunk behind the camera spawns"
+            );
+        }
+    }
+
+    #[test]
+    fn out_of_view_despawning_keeps_a_chunk_the_edge_of_the_view_cuts_through() {
+        let config = TestWorld {
+            despawn_out_of_view: true,
+            ..default()
+        };
+
+        let plan = plan_with(
+            &config,
+            &[corner_camera(15.0)],
+            &level_0(
+                [CUT_BY_THE_VIEW, BEHIND_THE_CORNER_CAMERA],
+                Occupancy::Unpublished,
+            ),
+        );
+
+        assert_eq!(plan.retire, vec![existing(BEHIND_THE_CORNER_CAMERA)]);
+    }
+
+    /// From 400 poses anywhere in a chunk, facing any way and pitched from 70°
+    /// down to 30° up, a camera sees every chunk within the spawning distance
+    /// that has a point in view. The volume of each chunk is sampled at 5
+    /// points along each axis, its faces included.
+    #[test]
+    fn a_camera_sees_every_chunk_with_a_point_in_view() {
+        // Far enough out for thin slivers of chunks at the edges of the view.
+        let spawning_distance = 7;
+        let mut rng = StdRng::seed_from_u64(400);
+        for pose in 0..400 {
+            let position = Vec3::new(
+                rng.random_range(0.0..CHUNK_SIZE_F),
+                rng.random_range(0.0..CHUNK_SIZE_F),
+                rng.random_range(0.0..CHUNK_SIZE_F),
+            );
+            let heading = rng.random_range(0.0..360.0);
+            let pitch = rng.random_range(-70.0..=30.0);
+            let camera = posed_camera(position, heading, pitch);
+
+            for chunk in within(IVec3::ZERO, spawning_distance) {
+                let key = existing(chunk);
+                if camera.sees_chunk(key, 0.0) {
+                    continue;
+                }
+                let min = key.world_position();
+                let step = CHUNK_SIZE_F / 4.0;
+                for x in 0..5 {
+                    for y in 0..5 {
+                        for z in 0..5 {
+                            let point =
+                                min + Vec3::new(x as f32, y as f32, z as f32) * step;
+                            assert!(
+                                !camera.sees_point(point, 0.0),
+                                "pose {pose}, at {position} facing {heading}° and \
+                                 pitched {pitch}°: chunk {chunk} has {point} in view \
+                                 and isn't seen"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_margin_widens_the_view_in_which_a_camera_sees_chunks() {
+        let camera = camera(C, Vec3::NEG_Z);
+        // Ahead of the camera and three chunks to its right, outside the view.
+        let beside = existing(C + IVec3::new(3, 0, -1));
+        // The point of the chunk nearest the view lies on its far left edge,
+        // level with the camera. It lies at 2.26 in NDC, so a margin of 1.5
+        // brings it into view.
+        let nearest = beside.world_position() + Vec3::Y * CHUNK_SIZE_F / 2.0;
+        assert!(camera.sees_point(nearest, 1.5));
+
+        assert!(!camera.sees_chunk(beside, 0.0), "seen without a margin");
+        assert!(camera.sees_chunk(beside, 1.5), "not seen with a margin");
+    }
+
     #[test]
     fn chunks_retire_beyond_spawning_distance_plus_a_margin() {
         let kept = C + IVec3::new(3, 1, 0);
@@ -2312,6 +2572,61 @@ mod tests {
         );
 
         assert!(spawned(&plan).contains(&(NEGATIVE + IVec3::new(0, 0, -2))));
+    }
+
+    /// An orthographic camera at the centre of `chunk`, looking along
+    /// `direction`, `width` chunks across, with its near plane `behind` voxels
+    /// behind it.
+    fn orthographic_camera(
+        chunk: IVec3,
+        direction: Vec3,
+        width: f32,
+        behind: f32,
+    ) -> CameraSnapshot {
+        let position = (chunk.as_vec3() + 0.5) * CHUNK_SIZE_F;
+        let world_from_view = Transform::from_translation(position)
+            .looking_to(direction, Vec3::Y)
+            .compute_affine();
+        let mut projection = OrthographicProjection {
+            near: -behind,
+            far: behind,
+            scaling_mode: bevy::camera::ScalingMode::FixedHorizontal {
+                viewport_width: width * CHUNK_SIZE_F,
+            },
+            ..OrthographicProjection::default_3d()
+        };
+        projection.update(1280.0, 720.0);
+        CameraSnapshot::new(
+            world_from_view,
+            projection.get_clip_from_view(),
+            UVec2::new(1280, 720),
+        )
+    }
+
+    #[test]
+    fn rays_of_an_orthographic_camera_with_a_distant_near_plane_spawn_across_its_view() {
+        let config = TestWorld {
+            spawning_distance: 4,
+            spawn_in_view: true,
+            ..default()
+        };
+        let camera = orthographic_camera(C, Vec3::NEG_Z, 6.0, 10_000.0);
+
+        let plan = plan_with(&config, &[camera], &air_around(C));
+
+        let spawned = spawned(&plan);
+        let reach = within(C, 4);
+        assert!(
+            spawned.iter().all(|position| reach.contains(position)),
+            "a chunk beyond the spawning distance spawned: {spawned:?}"
+        );
+        // Beyond the protected radius, to either side of the eye.
+        for side in [IVec3::new(-2, 0, 0), IVec3::new(2, 0, 0)] {
+            assert!(
+                spawned.iter().any(|position| (*position - C).x == side.x),
+                "nothing spawned {side} chunks to the side: {spawned:?}"
+            );
+        }
     }
 
     /// The chunks around a camera's chunk, published as air, so rays pass out
@@ -3517,13 +3832,17 @@ mod tests {
                 "retired with a chunk visible through the opening in {below:?} still missing"
             );
 
+            // A chunk beside the shaft under the opening shows only through a
+            // patch of the view a few pixels across. The coarse chunk waits
+            // for a ray to fall in that patch, which can take many hundreds of
+            // frames.
             let retired = run_until_retired(
                 &mut occupied,
                 coarse,
                 &cameras,
                 Some(opening),
                 below,
-                400,
+                2000,
             );
             assert!(
                 retired.is_some(),

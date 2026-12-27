@@ -6,7 +6,9 @@ use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 
 use crate::configuration::VoxelWorldConfig;
-use crate::meshing::{generate_chunk_mesh, MeshingInput, MeshingMaterials};
+use crate::meshing::{
+    generate_chunk_mesh, MaterialSlots, MeshingInput, MeshingMaterials,
+};
 use crate::plugin::VoxelWorldMaterialHandle;
 use crate::prelude::*;
 use crate::voxel_material::prepare_voxel_texture;
@@ -37,6 +39,7 @@ pub(crate) fn meshing_input<I: PartialEq>(
         lod_level,
         texture_index_mapper,
         materials: MeshingMaterials::all_opaque(),
+        material_slots: MaterialSlots::default(),
     }
 }
 
@@ -434,6 +437,35 @@ fn a_startup_system_reads_a_config_inserted_after_the_plugin() {
         app.world().resource::<ReadAtStartup>().0,
         WorldVoxel::Solid(7)
     );
+}
+
+#[test]
+fn an_inactive_camera_streams_no_chunks_until_it_is_active() {
+    let mut app = App::new();
+    app.add_plugins((test_plugins(), VoxelWorldPlugin::<DefaultWorld>::minimal()));
+    let transform = Transform::from_xyz(10.0, 10.0, 10.0).looking_at(Vec3::ZERO, Vec3::Y);
+    let camera = app
+        .world_mut()
+        .spawn((
+            Camera {
+                is_active: false,
+                ..default()
+            },
+            Camera3d::default(),
+            transform,
+            GlobalTransform::from(transform),
+            VoxelWorldCamera::<DefaultWorld>::default(),
+        ))
+        .id();
+
+    for _ in 0..5 {
+        app.update();
+    }
+    assert!(chunk_status::<DefaultWorld>(&mut app, IVec3::ZERO).is_none());
+
+    app.world_mut().get_mut::<Camera>(camera).unwrap().is_active = true;
+    app.update();
+    assert!(chunk_status::<DefaultWorld>(&mut app, IVec3::ZERO).is_some());
 }
 
 #[derive(Resource, Default)]
@@ -1516,8 +1548,8 @@ fn a_voxel_texture_shared_by_two_worlds_can_be_prepared_twice() {
         bevy::asset::RenderAssetUsages::default(),
     );
 
-    prepare_voxel_texture(&mut image, 4).unwrap();
-    prepare_voxel_texture(&mut image, 4).unwrap();
+    prepare_voxel_texture(&mut image, 4, None).unwrap();
+    prepare_voxel_texture(&mut image, 4, None).unwrap();
 
     assert_eq!(image.texture_descriptor.size.depth_or_array_layers, 4);
     assert_eq!(image.height(), 2);
@@ -1539,8 +1571,8 @@ fn a_voxel_texture_of_square_tiles_in_a_multiple_of_six_gets_a_blank_layer() {
         bevy::asset::RenderAssetUsages::default(),
     );
 
-    prepare_voxel_texture(&mut image, 6).unwrap();
-    prepare_voxel_texture(&mut image, 6).unwrap();
+    prepare_voxel_texture(&mut image, 6, None).unwrap();
+    prepare_voxel_texture(&mut image, 6, None).unwrap();
 
     assert_eq!(image.texture_descriptor.size.depth_or_array_layers, 7);
     assert_eq!(image.height(), 2);
@@ -1548,6 +1580,40 @@ fn a_voxel_texture_of_square_tiles_in_a_multiple_of_six_gets_a_blank_layer() {
     assert_eq!(data[..tiles.len()], tiles[..]);
     assert!(data[tiles.len()..].iter().all(|&byte| byte == 0));
     assert_eq!(data.len(), tiles.len() + 2 * 2 * 4);
+}
+
+#[test]
+fn a_voxel_texture_past_the_layer_limit_drops_the_layers_past_it() {
+    // Ten 2 x 2 tiles, each filled with its own index.
+    let tiles: Vec<u8> = (0..10u8).flat_map(|tile| [tile; 2 * 2 * 4]).collect();
+    let stacked = Image::new(
+        bevy::render::render_resource::Extent3d {
+            width: 2,
+            height: 20,
+            depth_or_array_layers: 1,
+        },
+        bevy::render::render_resource::TextureDimension::D2,
+        tiles.clone(),
+        bevy::render::render_resource::TextureFormat::Rgba8UnormSrgb,
+        bevy::asset::RenderAssetUsages::default(),
+    );
+
+    let mut image = stacked.clone();
+    assert_eq!(prepare_voxel_texture(&mut image, 10, Some(8)).unwrap(), 8);
+    assert_eq!(image.texture_descriptor.size.depth_or_array_layers, 8);
+    assert_eq!(image.data.as_ref().unwrap()[..], tiles[..8 * 16]);
+
+    // Six square layers would take a blank seventh, so a limit of six keeps
+    // five.
+    let mut image = stacked.clone();
+    assert_eq!(prepare_voxel_texture(&mut image, 10, Some(6)).unwrap(), 5);
+    assert_eq!(image.texture_descriptor.size.depth_or_array_layers, 5);
+    assert_eq!(prepare_voxel_texture(&mut image, 10, Some(6)).unwrap(), 5);
+    assert_eq!(image.texture_descriptor.size.depth_or_array_layers, 5);
+
+    let mut image = stacked;
+    assert_eq!(prepare_voxel_texture(&mut image, 10, None).unwrap(), 10);
+    assert_eq!(image.texture_descriptor.size.depth_or_array_layers, 10);
 }
 
 #[test]
@@ -3671,6 +3737,7 @@ mod edits;
 mod face_groups;
 mod level_0_reader;
 mod light;
+mod material_looks;
 mod meshing;
 #[cfg(feature = "sub_grids")]
 mod sub_grids;

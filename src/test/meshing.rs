@@ -11,10 +11,12 @@ use rand::{rngs::StdRng, RngExt, SeedableRng};
 
 use crate::chunk::{VoxelArray, CHUNK_SIZE_F, PADDED_CHUNK_SIZE};
 use crate::material_table::MaterialTable;
-use crate::meshing::{generate_chunk_mesh, FaceGroup, MeshingInput, MeshingMaterials};
+use crate::meshing::{
+    generate_chunk_mesh, FaceGroup, MaterialSlots, MeshingInput, MeshingMaterials,
+};
 use crate::prelude::*;
 use crate::test::{meshing_input, opaque_mesh};
-use crate::voxel_material::ATTRIBUTE_TEX_INDEX;
+use crate::voxel_material::{ATTRIBUTE_MATERIAL_SLOT_AND_AO, ATTRIBUTE_TEX_INDEX};
 
 #[test]
 fn generate_chunk_mesh_has_constant_size_for_random_shapes() {
@@ -90,6 +92,8 @@ fn generate_chunk_mesh_has_constant_size_for_random_shapes() {
 ///
 /// Corners are snapped to the voxel grid. The other float attributes, except
 /// texture coordinates, are stored as their bits so they compare exactly.
+/// `packed` holds the material slot and ambient occlusion level of each
+/// corner, as [`ATTRIBUTE_MATERIAL_SLOT_AND_AO`] does.
 #[derive(Clone, Copy, Debug)]
 struct MeshQuad {
     /// Its indices, counted from its first vertex.
@@ -98,7 +102,7 @@ struct MeshQuad {
     normals: [[u32; 3]; 4],
     tex_coords: [Vec2; 4],
     materials: [[u32; 3]; 4],
-    colors: [[u32; 4]; 4],
+    packed: [u32; 4],
 }
 
 impl MeshQuad {
@@ -125,7 +129,7 @@ impl MeshQuad {
         let (width, height) =
             ((c1 - c0).abs().element_sum(), (c2 - c0).abs().element_sum());
         let (u, v) = ((c1 - c0) / width, (c2 - c0) / height);
-        let [ao0, ao1, ao2, ao3] = self.colors;
+        let [ao0, ao1, ao2, ao3] = self.packed;
         assert!(
             width == 1 || (ao0 == ao1 && ao2 == ao3),
             "ambient occlusion changes along a merged axis: {self:?}"
@@ -160,14 +164,14 @@ fn mesh_quads(mesh: &Mesh, shape: UVec3) -> Vec<MeshQuad> {
         Some(VertexAttributeValues::Float32x3(normals)),
         Some(VertexAttributeValues::Float32x2(tex_coords)),
         Some(VertexAttributeValues::Uint32x3(materials)),
-        Some(VertexAttributeValues::Float32x4(colors)),
+        Some(VertexAttributeValues::Uint32(packed)),
         Some(Indices::U32(indices)),
     ) = (
         mesh.attribute(Mesh::ATTRIBUTE_POSITION),
         mesh.attribute(Mesh::ATTRIBUTE_NORMAL),
         mesh.attribute(Mesh::ATTRIBUTE_UV_0),
         mesh.attribute(ATTRIBUTE_TEX_INDEX),
-        mesh.attribute(Mesh::ATTRIBUTE_COLOR),
+        mesh.attribute(ATTRIBUTE_MATERIAL_SLOT_AND_AO),
         mesh.indices(),
     )
     else {
@@ -196,9 +200,7 @@ fn mesh_quads(mesh: &Mesh, shape: UVec3) -> Vec<MeshQuad> {
                     Vec2::from(tex_coords[vertex(corner)])
                 }),
                 materials: std::array::from_fn(|corner| materials[vertex(corner)]),
-                colors: std::array::from_fn(|corner| {
-                    colors[vertex(corner)].map(f32::to_bits)
-                }),
+                packed: std::array::from_fn(|corner| packed[vertex(corner)]),
             }
         })
         .collect()
@@ -336,9 +338,15 @@ const REFERENCE_DIRECTIONS: [ReferenceDirection; 6] = [
 /// voxel in front would, with the textures of the top and bottom swapped. It
 /// shares no code with the built-in mesher.
 ///
+/// Each corner holds the material slot that `slot_of` gives the material of
+/// the voxel, above its ambient occlusion level.
+///
 /// The data shape of `input` must be its mesh shape. Texture coordinates are
 /// only right up to an offset, since a texture repeats.
-fn reference_faces(input: &MeshingInput<u8>) -> HashMap<FaceGroup, Vec<MeshQuad>> {
+fn reference_faces(
+    input: &MeshingInput<u8>,
+    slot_of: fn(u8) -> u32,
+) -> HashMap<FaceGroup, Vec<MeshQuad>> {
     let shape = input.mesh_shape.as_ivec3();
     let at = |position: IVec3| {
         let index = position.x + shape.x * (position.y + shape.y * position.z);
@@ -387,10 +395,8 @@ fn reference_faces(input: &MeshingInput<u8>) -> HashMap<FaceGroup, Vec<MeshQuad>
                 Vec2::new(at.dot(direction.texture_u), at.dot(direction.texture_v))
             }),
             materials: [textures; 4],
-            colors: ao.map(|ao| {
-                let shade = [0.1, 0.3, 0.5, 1.0][ao as usize];
-                [shade, shade, shade, 1.0_f32].map(f32::to_bits)
-            }),
+            // The slot above the two bits of the ambient occlusion level.
+            packed: ao.map(|ao| slot_of(material) << 2 | ao),
         }
     };
 
@@ -425,9 +431,33 @@ fn reference_faces(input: &MeshingInput<u8>) -> HashMap<FaceGroup, Vec<MeshQuad>
     faces
 }
 
+/// The material slots of a world that gave materials 12, 3, 8, 1 and 7
+/// their slots, in that order.
+fn test_slots() -> MaterialSlots<u8> {
+    let mut slots = MaterialSlots::default();
+    for material in [12, 3, 8, 1, 7] {
+        slots.append(material);
+    }
+    slots
+}
+
+/// The slot of each material in [`test_slots`]: slots are handed out from 1,
+/// and a material with none writes slot 0.
+fn test_slot_of(material: u8) -> u32 {
+    match material {
+        12 => 1,
+        3 => 2,
+        8 => 3,
+        1 => 4,
+        7 => 5,
+        _ => 0,
+    }
+}
+
 /// The built-in mesher covers every face of the reference mesher with quads
-/// that look the same, in the same face group: the same texture, ambient
-/// occlusion and winding, at every mesh shape up to a padded 64.
+/// that look the same, in the same face group: the same texture, material
+/// slot, ambient occlusion and winding, at every mesh shape up to a padded
+/// 64.
 #[test]
 fn the_mesher_covers_the_reference_faces_with_quads_that_look_the_same() {
     let rng = StdRng::seed_from_u64(0x5EED);
@@ -435,8 +465,8 @@ fn the_mesher_covers_the_reference_faces_with_quads_that_look_the_same() {
 }
 
 /// The built-in mesher covers the faces of the reference mesher among voxels
-/// of several translucent materials of each kind, with both settings of inner
-/// faces, of back faces and of ambient occlusion.
+/// of several translucent materials drawn each way, with both settings of
+/// inner faces, of back faces and of ambient occlusion.
 #[test]
 fn the_mesher_covers_the_reference_faces_among_translucent_voxels() {
     let rng = StdRng::seed_from_u64(0x61A55);
@@ -444,7 +474,7 @@ fn the_mesher_covers_the_reference_faces_among_translucent_voxels() {
 }
 
 /// Meshes random voxels of the materials in `materials` with the face rules
-/// of `face_rules`, and checks that the built-in mesher covers the faces of
+/// of `face_rules` and the slots of [`test_slots`], and checks that the built-in mesher covers the faces of
 /// the reference mesher with quads that look the same, in each face group.
 fn covers_the_reference_faces(
     mut rng: StdRng,
@@ -475,8 +505,9 @@ fn covers_the_reference_faces(
             texture_index_mapper.clone(),
         );
         input.materials = face_rules();
+        input.material_slots = test_slots();
         let meshes = generate_chunk_mesh(&input);
-        let reference = reference_faces(&input);
+        let reference = reference_faces(&input, test_slot_of);
         for group in meshes.iter().map(|(group, _)| group) {
             assert!(
                 meshes.get(group).unwrap().count_vertices() == 0
@@ -513,8 +544,8 @@ fn covers_the_reference_faces(
                     "shape {shape}"
                 );
                 assert_eq!(
-                    (covering.materials, covering.colors),
-                    (face.materials, face.colors),
+                    (covering.materials, covering.packed),
+                    (face.materials, face.packed),
                     "shape {shape}"
                 );
                 // The texture repeats, so it looks the same moved by whole tiles.
@@ -559,6 +590,27 @@ fn flat_ground_meshes_as_one_quad() {
     assert_eq!(opaque_mesh(&meshes).count_vertices(), 4);
 }
 
+/// A vertex of the built-in mesher carries its ambient occlusion and material
+/// slot in one `u32`, with no vertex colour, so it takes 48 bytes.
+#[test]
+fn a_vertex_packs_its_occlusion_and_slot_into_48_bytes() {
+    let shape = UVec3::splat(3);
+    let mut voxels = vec![WorldVoxel::Air; 27];
+    voxels[13] = WorldVoxel::Solid(1u8);
+    let meshes = generate_chunk_mesh(&meshing_input(
+        Arc::from(voxels),
+        shape,
+        shape,
+        0,
+        Arc::new(|_| [0; 3]),
+    ));
+    let mesh = opaque_mesh(&meshes);
+
+    assert!(mesh.attribute(Mesh::ATTRIBUTE_COLOR).is_none());
+    assert!(mesh.attribute(ATTRIBUTE_MATERIAL_SLOT_AND_AO).is_some());
+    assert_eq!(mesh.get_vertex_size(), 48);
+}
+
 /// A hash of every byte of the attributes and indices of `mesh`, which stays
 /// the same across Rust releases and platforms.
 fn mesh_bytes_hash(mesh: &Mesh) -> u64 {
@@ -574,7 +626,7 @@ fn mesh_bytes_hash(mesh: &Mesh) -> u64 {
         Mesh::ATTRIBUTE_NORMAL,
         Mesh::ATTRIBUTE_UV_0,
         ATTRIBUTE_TEX_INDEX,
-        Mesh::ATTRIBUTE_COLOR,
+        ATTRIBUTE_MATERIAL_SLOT_AND_AO,
     ] {
         let values = mesh
             .attribute(attribute)
@@ -692,10 +744,10 @@ fn opaque_meshes_keep_every_byte() {
     assert_eq!(
         hashes,
         [
-            0x6d5e_6497_8012_b378,
-            0xe21c_cc55_2aae_61ca,
-            0xb63f_1e00_8c03_c2bb,
-            0xbb12_c484_5eba_cef5,
+            0x0ddc_f7f2_04e3_984b,
+            0x1ac2_3854_46c0_a4a9,
+            0xbb8b_4418_8ea6_92e8,
+            0x5775_e85b_bf7b_ecc7,
         ],
         "{hashes:x?}"
     );
@@ -754,8 +806,8 @@ const ICE: u8 = 11;
 const VINES: u8 = 12;
 
 /// The face rules of a world with stone and two more opaque materials below
-/// 4, and translucent materials of each kind from 4 to 12, with both settings
-/// of inner faces, of back faces and of ambient occlusion.
+/// 4, and translucent materials drawn each way from 4 to 12, with both
+/// settings of inner faces, of back faces and of ambient occlusion.
 fn translucent_materials() -> MeshingMaterials<u8> {
     MeshingMaterials::of_table(Arc::new(MaterialTable::of_translucent(vec![
         (LEAVES, Translucency::cutout()),
@@ -1006,9 +1058,9 @@ fn multiplied_faces_merge_as_opaque_ones_do() {
     assert_eq!(quads.len(), 6);
 }
 
-/// The shades of the corners of the top face of the stone voxel at
-/// `position`.
-fn top_face_shades(meshes: &ChunkMeshes, position: IVec3) -> [f32; 4] {
+/// The ambient occlusion levels of the corners of the top face of the stone
+/// voxel at `position`, from 0, the darkest, to 3, none.
+fn top_face_ao_levels(meshes: &ChunkMeshes, position: IVec3) -> [u32; 4] {
     let up = [0.0, 1.0, 0.0].map(f32::to_bits);
     let face = quads_of(meshes, STONE)
         .iter()
@@ -1022,7 +1074,7 @@ fn top_face_shades(meshes: &ChunkMeshes, position: IVec3) -> [f32; 4] {
                     == Some(&(position + IVec3::Y))
         })
         .unwrap_or_else(|| panic!("no top face at {position}"));
-    face.colors.map(|color| f32::from_bits(color[0]))
+    face.packed.map(|packed| packed & 3)
 }
 
 #[test]
@@ -1032,8 +1084,8 @@ fn faces_beside_a_cutout_voxel_that_casts_occlusion_take_its_darkening() {
     let meshes = mesh_of(WorldVoxel::Air, &voxels);
 
     // The two corners of the top of (3, 1, 3) that touch the leaves darken.
-    let shades = top_face_shades(&meshes, IVec3::new(3, 1, 3));
-    assert_eq!(shades.iter().filter(|&&shade| shade < 1.0).count(), 2);
+    let levels = top_face_ao_levels(&meshes, IVec3::new(3, 1, 3));
+    assert_eq!(levels.iter().filter(|&&level| level < 3).count(), 2);
 }
 
 #[test]
@@ -1042,7 +1094,7 @@ fn faces_beside_water_take_no_darkening() {
     voxels.push((IVec3::new(4, 2, 3), WATER));
     let meshes = mesh_of(WorldVoxel::Air, &voxels);
 
-    assert_eq!(top_face_shades(&meshes, IVec3::new(3, 1, 3)), [1.0; 4]);
+    assert_eq!(top_face_ao_levels(&meshes, IVec3::new(3, 1, 3)), [3; 4]);
 }
 
 #[test]
