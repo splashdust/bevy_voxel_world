@@ -2238,6 +2238,22 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "72f5acc6cb2ba439de613abc23857ec3d78374d8ed5ac84e9d11336e87da8649"
 
 [[package]]
+name = "bvw_terrain"
+version = "0.1.0"
+dependencies = [
+ "bevy",
+ "bevy_voxel_world",
+ "bvw_terrain_core",
+ "bvw_world_file",
+ "js-sys",
+ "noise",
+ "serde_json",
+ "uuid",
+ "wasm-bindgen-futures",
+ "wasm-bindgen-test",
+]
+
+[[package]]
 name = "bvw_terrain_core"
 version = "0.1.0"
 dependencies = [

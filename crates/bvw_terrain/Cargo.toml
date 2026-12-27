@@ -1,0 +1,79 @@
+[package]
+name = "bvw_terrain"
+description = "The terrain of bevy_voxel_world: a generator that streams a terrain beneath a world's other generators"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.97.1"
+authors = ["Joacim Magnusson <joacim@isogram.se>"]
+license = "MIT OR Apache-2.0"
+homepage = "https://github.com/splashdust/bevy_voxel_world"
+repository = "https://github.com/splashdust/bevy_voxel_world"
+keywords = ["bevy", "gamedev", "voxels", "terrain"]
+categories = ["game-development"]
+
+[package.metadata.docs.rs]
+all-features = true
+
+[features]
+# `precompute`: the terrain precompute, and the live columns that work a
+# terrain out from its settings as it streams. A game that only reads world
+# files leaves it off.
+precompute = ["bvw_terrain_core/precompute", "dep:noise"]
+# `light_propagation`: bevy_voxel_world's, forwarded, for the `live_terrain`
+# example's lit world.
+light_propagation = ["bevy_voxel_world/light_propagation"]
+
+[dependencies]
+# Bevy's vectors, which the generator's positions are. The features are the
+# ones bevy_voxel_world turns on.
+bevy = { version = "0.20", default-features = false }
+# `world_file`, for the terrain's kind owner, which reads its sections from
+# a world file.
+bevy_voxel_world = { version = "0.21.0", path = "../..", features = ["world_file"] }
+# The material table a terrain's settings name materials from.
+bvw_world_file = { version = "0.1.0", path = "../bvw_world_file" }
+bvw_terrain_core = { version = "0.1.0", path = "../bvw_terrain_core" }
+uuid = { version = "1.28.0", default-features = false, features = ["std"] }
+# The bar's own noise, for the copy of `noise_terrain_lod`'s lookup that live
+# columns' costs are measured against: see `bar.rs`.
+noise = { version = "0.9.0", optional = true }
+serde_json = { version = "1.0.154", default-features = false, features = ["std", "float_roundtrip"] }
+
+[dev-dependencies]
+# `sub_grids` for the tests' lift, and light propagation for the streaming bench.
+bevy_voxel_world = { version = "0.21.0", path = "../..", features = ["world_file", "sub_grids", "light_propagation"] }
+# The from-scratch builder, which writes the world files of the tests.
+bvw_world_file = { version = "0.1.0", path = "../bvw_world_file", features = ["test_support"] }
+# A window for the `live_terrain` example: the features bevy_voxel_world's
+# own examples build with.
+bevy = { version = "0.20", default-features = false, features = [
+  "3d",
+  "bevy_ui",
+  "bevy_ui_render",
+  "bevy_feathers",
+  "png",
+] }
+
+[target.'cfg(target_arch = "wasm32")'.dev-dependencies]
+# A headless app still needs Bevy's web clock and executor on wasm32.
+bevy = { version = "0.20", default-features = false, features = ["web"] }
+js-sys = "0.3"
+wasm-bindgen-futures = "0.4"
+wasm-bindgen-test = "0.3.79"
+
+[[example]]
+name = "live_terrain"
+required-features = ["precompute", "light_propagation"]
+
+[[example]]
+name = "precomputed_terrain"
+required-features = ["precompute", "light_propagation"]
+
+[[example]]
+name = "terrain_world_file"
+required-features = ["precompute", "light_propagation"]
+
+[[bench]]
+name = "streaming"
+harness = false
+required-features = ["precompute"]
