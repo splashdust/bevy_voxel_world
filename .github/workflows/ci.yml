@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, "feature/**"]
   pull_request:
     branches: [main]
 
@@ -20,7 +20,9 @@ jobs:
   # together with light propagation. Only the examples with tests are built
   # here: Clippy checks the rest, and the benchmarks, without linking them.
   # An example can need more features than its row's library tests, so
-  # example_flags gives the features its tests build with.
+  # example_flags gives the features its tests build with. An integration
+  # test in tests/ runs in the row that names it in integration_tests, with
+  # the features of integration_flags.
   test:
     name: Test Suite (${{ matrix.features.name }})
     runs-on: ubuntu-latest
@@ -30,6 +32,8 @@ jobs:
       matrix:
         features:
           - { name: default, flags: "", examples: "", example_flags: "" }
+          - { name: world_file, flags: "--features world_file", examples: "", example_flags: "", integration_tests: "--test world_file", integration_flags: "--features world_file,sub_grids" }
+          - { name: world_file-light_propagation, flags: "--features world_file,light_propagation", examples: "", example_flags: "" }
           - { name: light_propagation, flags: "--features light_propagation", examples: "--example light_tuning", example_flags: "--features light_propagation,sub_grids" }
           - { name: serde, flags: "--features serde", examples: "--example save_load --example multiplayer_loopback", example_flags: "--features serde,sub_grids" }
           - { name: sub_grids, flags: "--features sub_grids", examples: "", example_flags: "" }
@@ -61,11 +65,182 @@ jobs:
       - name: Run example tests
         if: (success() || failure()) && matrix.features.examples != ''
         run: cargo test ${{ matrix.features.example_flags }} ${{ matrix.features.examples }}
+      - name: Run integration tests
+        if: (success() || failure()) && matrix.features.integration_tests != ''
+        run: cargo test ${{ matrix.features.integration_flags }} ${{ matrix.features.integration_tests }}
 
-  # Run cargo clippy on every target, so the examples, benchmarks and tests
-  # are checked too, with the default features, with light propagation, with
-  # serde and light propagation together, and with every feature, which
-  # builds every example
+  # Test the world file format's crate, bvw_world_file, with every feature,
+  # so its test-only writer and fixtures are tested too. It doesn't depend on
+  # Bevy, so it needs no system libraries.
+  world_file_crate:
+    name: Test Suite (bvw_world_file)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      RUSTFLAGS: "-C debuginfo=0"
+    steps:
+      - name: Checkout sources
+        uses: actions/checkout@v4
+      - name: Check that automatic line endings preserve fixture bytes
+        run: |
+          checkout=$(mktemp -d)
+          paths=(crates/bvw_world_file/fixtures crates/bvw_terrain_core/tests/fixtures assets/world_files)
+          git ls-files -z -- "${paths[@]}" | git -c core.autocrlf=true checkout-index -z --stdin --prefix="$checkout/"
+          for path in "${paths[@]}"; do
+            diff -qr "$path" "$checkout/$path"
+          done
+      - name: Install stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+      - name: Cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: bvw_world_file
+          cache-on-failure: true
+      - name: Run the crate's tests
+        run: cargo test -p bvw_world_file --all-features
+
+  # Check the same terrain fixtures across build profiles and architectures.
+  # Windows exercises CPU-specific floating-point paths, and ARM64 provides
+  # an independent target for comparing the generated bits.
+  terrain_core:
+    name: Test Suite (bvw_terrain_core, ${{ matrix.target.name }}, ${{ matrix.profile.name }})
+    runs-on: ${{ matrix.target.runner }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+          - { name: x86-64 Linux, runner: ubuntu-latest }
+          - { name: ARM64 Linux, runner: ubuntu-24.04-arm }
+          - { name: Windows MSVC, runner: windows-latest }
+        profile:
+          - { name: debug, flags: "" }
+          - { name: release, flags: "--release" }
+    env:
+      RUSTFLAGS: "-C debuginfo=0"
+    steps:
+      - name: Checkout sources
+        uses: actions/checkout@v4
+      - name: Install stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+      - name: Cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: bvw_terrain_core-${{ matrix.target.runner }}-${{ matrix.profile.name }}
+          cache-on-failure: true
+      - name: Run the crate's tests
+        run: cargo test -p bvw_terrain_core --features precompute ${{ matrix.profile.flags }}
+
+  # Run the same tests on wasm32-unknown-unknown in Node, through
+  # wasm-bindgen-test, in debug and in release: as rustc makes the module,
+  # and in release again after wasm-opt -O, since web builds go through
+  # Binaryen. The runner, wasm-bindgen-cli, must be the wasm-bindgen version
+  # in Cargo.lock, which is installed as the website's build installs it.
+  terrain_core_wasm:
+    name: Test Suite (bvw_terrain_core, wasm32 in Node, ${{ matrix.run.name }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        run:
+          - { name: debug, flags: "", wasm_opt: false }
+          - { name: release, flags: "--release", wasm_opt: false }
+          - { name: release after wasm-opt, flags: "--release", wasm_opt: true }
+    env:
+      RUSTFLAGS: "-C debuginfo=0"
+    steps:
+      - name: Checkout sources
+        uses: actions/checkout@v4
+      - name: Install stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      # Caches ~/.cargo/bin as well, so wasm-bindgen-cli is built once for
+      # each wasm-bindgen version.
+      - name: Cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: bvw_terrain_core-wasm32-${{ matrix.run.name }}
+          cache-on-failure: true
+      - name: Install Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Install wasm-bindgen-cli at the locked version
+        run: |
+          version=$(awk '$0 == "name = \"wasm-bindgen\"" { getline; gsub(/version = |"/, ""); print; exit }' Cargo.lock)
+          if [ "$(wasm-bindgen-test-runner --version 2>/dev/null | awk '{ print $2 }')" != "$version" ]; then
+            cargo install wasm-bindgen-cli --version "$version" --locked --force
+          fi
+      # Binaryen from npm, at the version the website's lockfile holds.
+      - name: Install Binaryen
+        if: matrix.run.wasm_opt
+        run: |
+          version=$(node -p "require('./website/package-lock.json').packages['node_modules/binaryen'].version")
+          npm install --global "binaryen@$version"
+      - name: Run the crate's tests
+        run: cargo test -p bvw_terrain_core --features precompute --target wasm32-unknown-unknown ${{ matrix.run.flags }}
+        env:
+          CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER: ${{ matrix.run.wasm_opt && format('{0}/crates/bvw_terrain_core/wasm-opt-runner.sh', github.workspace) || 'wasm-bindgen-test-runner' }}
+
+  # Test the terrain's generator, bvw_terrain, with every feature. Its tests
+  # need BVW, and its dev-dependencies Bevy's window, for the live_terrain
+  # example, which builds against two system libraries: udev, for gamepads,
+  # and Wayland's client.
+  terrain:
+    name: Test Suite (bvw_terrain)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      RUSTFLAGS: "-C debuginfo=0"
+    steps:
+      - name: Checkout sources
+        uses: actions/checkout@v4
+      - name: Install stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+      - name: Cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: bvw_terrain
+          cache-on-failure: true
+      - name: Install Dependencies
+        run: sudo apt-get update; sudo apt-get install --no-install-recommends libudev-dev libwayland-dev
+      - name: Run the crate's tests
+        run: cargo test -p bvw_terrain --all-features
+
+  # Build the library for the browser with world files, which read through
+  # Bevy's web asset reader there, and the world_file example, which renders
+  # through WebGL2. Nothing runs: there is no wasm test run.
+  wasm:
+    name: Build (wasm32, world_file)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout sources
+        uses: actions/checkout@v4
+      - name: Install stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - name: Cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: wasm32-world_file
+          cache-on-failure: true
+      - name: Build the library
+        run: cargo build --lib --target wasm32-unknown-unknown --features world_file
+        env:
+          RUSTFLAGS: "-C debuginfo=0"
+      - name: Build the world_file example
+        run: cargo build --example world_file --target wasm32-unknown-unknown --features world_file,serde
+        env:
+          RUSTFLAGS: "-C debuginfo=0"
+
+  # Run cargo clippy on every target of every crate of the workspace, so the
+  # examples, benchmarks and tests are checked too, with the default
+  # features, with light propagation, with serde and light propagation
+  # together, and with every feature, which builds every example
   clippy_check:
     name: Clippy (${{ matrix.features.name }})
     runs-on: ubuntu-latest
@@ -93,7 +268,7 @@ jobs:
       - name: Install Dependencies
         run: sudo apt-get update; sudo apt-get install --no-install-recommends libasound2-dev libudev-dev libwayland-dev libxkbcommon-dev
       - name: Run clippy
-        run: cargo clippy --all-targets ${{ matrix.features.flags }} -- -D warnings
+        run: cargo clippy --workspace --all-targets ${{ matrix.features.flags }} -- -D warnings
         env:
           RUSTFLAGS: "-C debuginfo=0"
 
