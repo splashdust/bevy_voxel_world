@@ -45,9 +45,9 @@ impl VoxelWorldConfig for TankWorld {
         2
     }
 
-    fn voxel_lookup_delegate(&self) -> VoxelLookupDelegate<Self::MaterialIndex> {
-        Box::new(|_, _, _| {
-            Box::new(|position, _| {
+    fn generator(&self) -> impl VoxelWorldGenerator<Self::MaterialIndex> {
+        generator_fn(|_key| {
+            |position: IVec3| {
                 let inside = position.abs().cmple(IVec3::splat(4)).all();
                 let wall = position.abs().cmpeq(IVec3::splat(4)).any();
                 match (inside, wall) {
@@ -55,7 +55,7 @@ impl VoxelWorldConfig for TankWorld {
                     (true, false) => WorldVoxel::Solid(WATER),
                     _ => WorldVoxel::Air,
                 }
-            })
+            }
         })
     }
 

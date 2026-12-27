@@ -70,8 +70,8 @@ impl VoxelWorldConfig for LiftWorld {
         }
     }
 
-    fn voxel_lookup_delegate(&self) -> VoxelLookupDelegate<Self::MaterialIndex> {
-        Box::new(|_, _, _| Box::new(|position, _| ground(position)))
+    fn generator(&self) -> impl VoxelWorldGenerator<Self::MaterialIndex> {
+        generator_fn(|_| ground)
     }
 
     fn translucent_materials(&self) -> Vec<(u8, Translucency)> {
@@ -437,8 +437,8 @@ impl VoxelWorldConfig for StripedWorld {
         ChunkDespawnStrategy::FarAway
     }
 
-    fn voxel_lookup_delegate(&self) -> VoxelLookupDelegate<Self::MaterialIndex> {
-        Box::new(|_, _, _| Box::new(|position, _| striped(position)))
+    fn generator(&self) -> impl VoxelWorldGenerator<Self::MaterialIndex> {
+        generator_fn(|_| striped)
     }
 
     fn chunk_lod(

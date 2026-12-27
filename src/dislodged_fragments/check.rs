@@ -39,6 +39,7 @@ use std::{
 use bevy::{platform::collections::HashMap, prelude::*};
 
 use super::Connectivity;
+use crate::level_0_reader::NotLoaded;
 use crate::voxel::WorldVoxel;
 
 /// The rules a fragment check reads its grid by.
@@ -54,12 +55,18 @@ pub(crate) struct FragmentRules<'a, I> {
 }
 
 impl<I: PartialEq> FragmentRules<'_, I> {
-    /// Whether `voxel` holds up the voxels it touches. Air and `Unset` never
-    /// do, and neither does a material in `non_carrying`.
-    pub fn carries(&self, voxel: &WorldVoxel<I>) -> bool {
-        match voxel {
-            WorldVoxel::Solid(material) => !self.non_carrying.contains(material),
-            WorldVoxel::Air | WorldVoxel::Unset => false,
+    /// Returns whether the voxel read as `read` holds up the voxels it touches.
+    ///
+    /// - Air and `Unset` never do, and neither does a material in
+    ///   `non_carrying`.
+    /// - A voxel that isn't loaded always does, so a piece never falls for
+    ///   want of data. The check reruns only when edit stamps move, so such
+    ///   a piece stays up until a later edit beside it reruns the check.
+    pub fn carries(&self, read: &Result<WorldVoxel<I>, NotLoaded>) -> bool {
+        match read {
+            Ok(WorldVoxel::Solid(material)) => !self.non_carrying.contains(material),
+            Ok(WorldVoxel::Air | WorldVoxel::Unset) => false,
+            Err(NotLoaded) => true,
         }
     }
 }
@@ -96,12 +103,13 @@ pub(crate) fn position_order(position: IVec3) -> (i32, i32, i32) {
 /// the module docs describe.
 ///
 /// `seeds` are positions whose voxels no longer carry, and `read` gives the
-/// grid's voxel at a position. `read` is called at most once per position.
+/// voxel of the grid at a position, or [`NotLoaded`] where it can't. `read`
+/// is called at most once per position.
 ///
 /// Returns the dislodged fragments and how many voxels the floods visited.
 pub(crate) fn check_fragments<I: PartialEq>(
     seeds: impl IntoIterator<Item = IVec3>,
-    mut read: impl FnMut(IVec3) -> WorldVoxel<I>,
+    mut read: impl FnMut(IVec3) -> Result<WorldVoxel<I>, NotLoaded>,
     rules: &FragmentRules<I>,
 ) -> FragmentCheck {
     let neighbours = neighbours(rules.connectivity);
@@ -387,25 +395,30 @@ mod tests {
         out
     }
 
-    /// A grid holding rock at `solids` and air everywhere else.
-    fn rock_at(solids: &HashSet<IVec3>) -> impl FnMut(IVec3) -> WorldVoxel<u8> + '_ {
+    /// Returns a grid holding rock at `solids` and air everywhere else.
+    fn rock_at(
+        solids: &HashSet<IVec3>,
+    ) -> impl FnMut(IVec3) -> Result<WorldVoxel<u8>, NotLoaded> + '_ {
         |p| {
-            if solids.contains(&p) {
+            Ok(if solids.contains(&p) {
                 WorldVoxel::Solid(ROCK)
             } else {
                 WorldVoxel::Air
-            }
+            })
         }
     }
 
-    /// `rock_at(solids)` above rock that fills every position with `y < 0`.
-    fn on_ground(solids: &HashSet<IVec3>) -> impl FnMut(IVec3) -> WorldVoxel<u8> + '_ {
+    /// Returns `rock_at(solids)` above rock that fills every position with
+    /// `y < 0`.
+    fn on_ground(
+        solids: &HashSet<IVec3>,
+    ) -> impl FnMut(IVec3) -> Result<WorldVoxel<u8>, NotLoaded> + '_ {
         |p| {
-            if p.y < 0 || solids.contains(&p) {
+            Ok(if p.y < 0 || solids.contains(&p) {
                 WorldVoxel::Solid(ROCK)
             } else {
                 WorldVoxel::Air
-            }
+            })
         }
     }
 
@@ -481,11 +494,11 @@ mod tests {
         let shaft = cuboid(IVec3::new(0, -5, 0), IVec3::new(1, 0, 1));
         let dug: HashSet<IVec3> = shaft.iter().copied().collect();
         let read = |p| {
-            if dug.contains(&p) {
+            Ok(if dug.contains(&p) {
                 WorldVoxel::Air
             } else {
                 WorldVoxel::Solid(ROCK)
-            }
+            })
         };
 
         let check = check_fragments(shaft.clone(), read, &rules(Some(32_768)));
@@ -607,13 +620,13 @@ mod tests {
             .filter(|p| !water.contains(p))
             .collect();
         let read = |p: IVec3| {
-            if water.contains(&p) {
+            Ok(if water.contains(&p) {
                 WorldVoxel::Solid(WATER)
             } else if p.y < 0 || rock.contains(&p) {
                 WorldVoxel::Solid(ROCK)
             } else {
                 WorldVoxel::Air
-            }
+            })
         };
         let seeds: Vec<IVec3> = water.iter().copied().collect();
 

@@ -122,7 +122,7 @@ fn glass_box(p: IVec3, z0: i32, lamp: u8, panes: &[u8]) -> Option<WorldVoxel> {
 
 /// A white lamp behind a wall of red glass, and a green lamp behind one
 /// beside it.
-fn lamps_behind_red_glass(p: IVec3) -> WorldVoxel {
+pub(super) fn lamps_behind_red_glass(p: IVec3) -> WorldVoxel {
     glass_box(p, 0, LAMP, &[RED_GLASS])
         .or_else(|| glass_box(p, 18, GREEN_LAMP, &[RED_GLASS]))
         .unwrap_or(WorldVoxel::Air)
@@ -130,7 +130,7 @@ fn lamps_behind_red_glass(p: IVec3) -> WorldVoxel {
 
 /// The reference light of `scene` at `reach` and `precision`, over the
 /// chunks around the origin, worked out once per case.
-fn reference(
+pub(super) fn reference(
     name: &'static str,
     scene: SceneFn,
     reach: u8,
@@ -172,7 +172,7 @@ fn top_of(precision: LightPrecision) -> u32 {
 }
 
 /// The world of `scene`, with voxel light at `reach` and `precision`.
-fn world(scene: SceneFn, reach: u8, precision: LightPrecision) -> LampWorld {
+pub(super) fn world(scene: SceneFn, reach: u8, precision: LightPrecision) -> LampWorld {
     LampWorld {
         scene: Arc::new(scene),
         light: Some(LightPropagation {
@@ -207,7 +207,7 @@ fn fully_loaded(app: &mut App) -> Vec<IVec3> {
 /// Fails unless every voxel of the fully loaded chunks around the origin in
 /// `app` holds the level of `reference` exactly, and its light colour within
 /// the step of the packing.
-fn assert_matches(
+pub(super) fn assert_matches(
     app: &mut App,
     reference: &Reference,
     precision: LightPrecision,
@@ -311,7 +311,7 @@ fn a_lamp_behind_red_glass_lights_the_room_beyond_red_as_the_reference_says() {
 
 /// A white lamp behind a pane of red glass and a pane of pale blue glass,
 /// and a green lamp behind the same panes the other way round.
-fn lamps_behind_two_panes(p: IVec3) -> WorldVoxel {
+pub(super) fn lamps_behind_two_panes(p: IVec3) -> WorldVoxel {
     glass_box(p, 0, LAMP, &[RED_GLASS, BLUE_GLASS])
         .or_else(|| glass_box(p, 18, GREEN_LAMP, &[BLUE_GLASS, RED_GLASS]))
         .unwrap_or(WorldVoxel::Air)

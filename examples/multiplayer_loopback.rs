@@ -108,14 +108,14 @@ macro_rules! world_config {
                 5
             }
 
-            /// Flat ground: grass over stone.
-            fn voxel_lookup_delegate(&self) -> VoxelLookupDelegate<u8> {
-                Box::new(|_chunk_pos, _lod, _previous| {
-                    Box::new(|pos, _previous| match pos.y {
+            /// Returns flat ground: grass over stone.
+            fn generator(&self) -> impl VoxelWorldGenerator<u8> {
+                generator_fn(|_key| {
+                    |pos: IVec3| match pos.y {
                         ..-2 => WorldVoxel::Solid(STONE),
                         ..0 => WorldVoxel::Solid(GRASS),
                         _ => WorldVoxel::Air,
-                    })
+                    }
                 })
             }
 

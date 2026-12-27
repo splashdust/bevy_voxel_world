@@ -30,8 +30,10 @@ pub(crate) mod fill;
 pub(crate) mod filter;
 pub(crate) mod hinted;
 mod inputs;
+mod invalidation;
 mod kernel;
 mod levels;
+mod lookups;
 pub(crate) mod material;
 pub(crate) mod probe;
 pub(crate) mod record;
@@ -65,7 +67,8 @@ use bevy::platform::collections::HashSet;
 use crate::chunk::{ChunkKey, FillType};
 use crate::chunk_lifecycle::ChunkLifecycle;
 use crate::chunk_map::{ChunkMap, ChunkMapData, ChunkMapUpdateBuffer};
-use crate::configuration::{VoxelLookupDelegate, VoxelWorldConfig};
+use crate::configuration::VoxelWorldConfig;
+use crate::generator::{SharedGenerator, WorldGenerator};
 use crate::grid::GridKey;
 use crate::pool_budget::{JobKind, PoolBudget};
 use crate::voxel_edits::VoxelEdits;
@@ -103,7 +106,7 @@ pub(crate) struct LightSettings<C: VoxelWorldConfig> {
     /// The cells of the world's sky fill field, which stay empty with sky
     /// fill off.
     pub fill_cells: FillCells,
-    /// Set by `reset_light` until the light work picks it up.
+    /// Set by [`reset`](Self::reset) until `probe::reset_light` picks it up.
     pub reset: AtomicBool,
     /// Set with `reset` when every chunk holding a solid voxel generates
     /// again after it, as when a material becomes translucent or opaque. The
@@ -125,58 +128,124 @@ pub(crate) struct LightSettings<C: VoxelWorldConfig> {
     pub main_thread: bool,
     /// The answers of `light_at`'s walks on request.
     pub walks: Mutex<request::WalkCache>,
+    /// The ranges the generator invalidated since light last followed it,
+    /// whose loaded chunks still show the voxels from before: see
+    /// [`invalidate`](Self::invalidate).
+    pub invalidated: Mutex<Vec<crate::generator::VoxelRange>>,
     _world: PhantomData<C>,
 }
 
 impl<C: VoxelWorldConfig> LightSettings<C> {
+    /// Asks for a light reset: `probe::reset_light` forgets the sky record
+    /// and the sky fill field, and relights every chunk, in the next run of
+    /// the light chain.
+    ///
+    /// The walks of `light_at` are forgotten at once, so a reading taken
+    /// before the reset runs doesn't answer from the old voxels.
+    pub fn reset(&self) {
+        self.walks.lock().unwrap().clear();
+        self.reset.store(true, Ordering::Release);
+    }
+
+    /// Asks light to follow the generator, which changed the voxels of
+    /// `ranges`: `probe::reset_light` relights around them in the next run
+    /// of the light chain, as the [`invalidation`] module says.
+    ///
+    /// The loaded chunks those ranges reach regenerate, but until their new
+    /// voxels land they still show the old ones. So light leaves their
+    /// positions out of the sky record, and the chunks below them wait for
+    /// sky probes of those positions, which read the generator anew. The
+    /// cost grows with the chunks the ranges reach and the columns below
+    /// them, plus the light around them, not with the loaded world.
+    ///
+    /// [`VoxelRange::EVERYTHING`](crate::generator::VoxelRange::EVERYTHING),
+    /// from a new generator, asks for a light reset instead, which relights
+    /// every chunk.
+    ///
+    /// The walks of `light_at` are forgotten at once, so a reading taken
+    /// before light follows doesn't answer from the old voxels.
+    pub fn invalidate(&self, ranges: &[crate::generator::VoxelRange]) {
+        self.invalidated.lock().unwrap().extend_from_slice(ranges);
+        if ranges.contains(&crate::generator::VoxelRange::EVERYTHING) {
+            self.reset();
+        } else {
+            self.walks.lock().unwrap().clear();
+        }
+    }
+
+    /// Returns the chunks of `keys` that take the coarse path, and whose walk
+    /// for sky light may pass a voxel of `ranges`.
+    ///
+    /// A coarse chunk never relights, so when the voxels of `ranges` change,
+    /// these chunks take the change into their light only by regenerating.
+    /// With sky light off, no walk passes anything. It costs one test per
+    /// chunk and range.
+    pub fn coarse_walks_passing(
+        &self,
+        ranges: &[crate::generator::VoxelRange],
+        keys: impl Iterator<Item = ChunkKey>,
+        config: &C,
+    ) -> Vec<ChunkKey> {
+        let Some(rule) = self.sky_rule else {
+            return Vec::new();
+        };
+        keys.filter(|key| {
+            coarse::takes_coarse_path(*key, config.chunk_data_shape(key.lod_level))
+                && ranges
+                    .iter()
+                    .any(|range| coarse::walk_passes(*key, rule, *range))
+        })
+        .collect()
+    }
+
     pub fn counters(&self) -> &LightCounters {
         &self.task.counters
     }
 
-    /// What the task of the chunk `entity` with `key` needs to solve its
-    /// light: a level-0 chunk's solve, or a coarse chunk's for one above level
-    /// 0 or with another data shape.
+    /// Returns what the task of the chunk `entity` with `key` needs to solve
+    /// its light: the solve of a level-0 chunk, or the solve of a coarse chunk
+    /// for one above level 0 or with another data shape.
     ///
     /// A level-0 chunk whose light the world view holds for its current voxel
     /// edits is updating after an edit, which relights it without its task:
     /// the task keeps that light and skips its solve. A remesh never gets
-    /// here, since it takes no light at all. A task that
-    /// regenerates its chunk, `from_scratch`, always solves, since the
-    /// chunk's voxels can change with no change to its edits, and its light
-    /// landing puts the chunk's new occupancy and emissive voxels in the
-    /// world view.
+    /// here, since it takes no light at all. A task that regenerates its
+    /// chunk, `from_scratch`, always solves, since the voxels of the chunk can
+    /// change with no change to its edits. The light landing of the task then
+    /// puts the new occupancy and emissive voxels of the chunk in the world
+    /// view.
     ///
-    /// With sky light on, a world chunk's task gets the world's lookup
-    /// `delegate` to walk the chunk positions above the chunk, and the fill
-    /// hints and voxel edits of those positions, read now. Only the world has
-    /// a sky record, fill hints and hinted air, so another grid's chunk, which
-    /// gets no `delegate`, walks nothing and adds no hinted air around it.
+    /// With sky light on, the task of a world chunk gets `generator`, the
+    /// generator of the world, to walk the chunk positions above the chunk.
+    /// It also gets the fill hints and voxel edits of those positions, read
+    /// now. Only the world has a sky record, fill hints and hinted air, so the
+    /// chunk of another grid, which gets no `generator`, walks nothing and
+    /// adds no hinted air around it.
     ///
-    /// A sub-grid's chunk normally keeps its light: the commit that changed
-    /// its voxels wrote its inputs into the world view, naming the chunk, and
-    /// started its solve: see the `sub_grid` module.
+    /// The chunk of a sub-grid normally keeps its light: the commit that
+    /// changed its voxels wrote its inputs into the world view, naming the
+    /// chunk, and started its solve: see the `sub_grid` module.
     #[allow(clippy::too_many_arguments)]
     pub fn task_for(
         &self,
         key: GridKey,
         entity: Entity,
         data_shape: UVec3,
-        world: &C,
         edits: &VoxelEdits<C, C::MaterialIndex>,
-        delegate: Option<VoxelLookupDelegate<C::MaterialIndex>>,
+        generator: Option<SharedGenerator<C::MaterialIndex>>,
         from_scratch: bool,
     ) -> Option<TaskLight<C::MaterialIndex>> {
         if takes_coarse_path(key.key(), data_shape) {
             return Some(TaskLight::Coarse(CoarseTask {
                 settings: self.task.clone(),
-                walk: self.sky_rule.zip(delegate).map(|(rule, delegate)| {
-                    CoarseWalk::new(key.key(), rule, world, edits, delegate)
+                walk: self.sky_rule.zip(generator).map(|(rule, generator)| {
+                    CoarseWalk::new(key.key(), rule, edits, generator)
                 }),
             }));
         }
         let in_world = view::world_position(&key);
-        if let Some(position) = in_world {
-            self.add_air_around(position, world, edits);
+        if let Some((position, generator)) = in_world.zip(generator.as_ref()) {
+            self.add_air_around(position, generator, edits);
         }
         let own_edits = edits.edit_stamp_in(key);
         let kept = self
@@ -195,8 +264,8 @@ impl<C: VoxelWorldConfig> LightSettings<C> {
                 edit_frame: self.edit_frame.load(Ordering::Relaxed),
             }));
         }
-        let walk = in_world.zip(self.sky_rule).zip(delegate);
-        let walk = walk.map(|((position, rule), delegate)| {
+        let walk = in_world.zip(self.sky_rule).zip(generator);
+        let walk = walk.map(|((position, rule), generator)| {
             let window = rule.window(position.y);
             let positions =
                 (1..=sky::walkable(window) as i32).map(|y| position + IVec3::Y * y);
@@ -211,7 +280,7 @@ impl<C: VoxelWorldConfig> LightSettings<C> {
                 .zip(&counts)
                 .map(|((position, edits), count)| {
                     Above::new(
-                        world.chunk_fill_hint(ChunkKey::new(position, 0)),
+                        generator.fill_hint(ChunkKey::new(position, 0)),
                         record.get(position, *count),
                         edits,
                         &self.task.filters,
@@ -222,7 +291,7 @@ impl<C: VoxelWorldConfig> LightSettings<C> {
                 position,
                 window,
                 above,
-                delegate,
+                generator,
                 found: SkyFound {
                     edits: counts,
                     own_edits: edits.edit_stamp(position),
@@ -231,14 +300,14 @@ impl<C: VoxelWorldConfig> LightSettings<C> {
                 },
             }
         });
-        Some(TaskLight::Level0(LightTask {
+        Some(TaskLight::Level0(Box::new(LightTask {
             settings: self.task.clone(),
             grid: key.grid(),
             view: self.view.clone(),
             walk,
             own_edits,
             edit_frame: self.edit_frame.load(Ordering::Relaxed),
-        }))
+        })))
     }
 
     /// Adds the hinted air around the level-0 chunk at `position` that the
@@ -246,14 +315,14 @@ impl<C: VoxelWorldConfig> LightSettings<C> {
     fn add_air_around(
         &self,
         position: IVec3,
-        world: &C,
+        generator: &SharedGenerator<C::MaterialIndex>,
         edits: &VoxelEdits<C, C::MaterialIndex>,
     ) {
         let mut record = self.sky_rule.map(|_| self.record.lock().unwrap());
         let added = hinted::add_air_around(
             &mut self.view.write(),
             position,
-            world,
+            generator,
             edits,
             &self.task,
             self.sky_rule,
@@ -308,14 +377,14 @@ impl<C: VoxelWorldConfig> LightSettings<C> {
         chunk_map: &ChunkMapData<C::MaterialIndex>,
         work: &LightWork<C>,
         route: Option<&route::LightRoute<C>>,
-        world: &C,
+        generator: &SharedGenerator<C::MaterialIndex>,
         edits: &VoxelEdits<C, C::MaterialIndex>,
         position: IVec3,
     ) -> Option<LightLevels> {
         for chunk in chunk_map.covering(position) {
             let key = chunk.key;
             let found = if takes_coarse_path(key, chunk.data_shape) {
-                self.coarse_light_at(chunk, work, route, world, edits, position)
+                self.coarse_light_at(chunk, work, route, generator, edits, position)
             } else {
                 self.level_0_light_at(chunk, position)
             };
@@ -324,7 +393,7 @@ impl<C: VoxelWorldConfig> LightSettings<C> {
             }
         }
         self.entry_light_at(position)
-            .or_else(|| self.hinted_light_at(position, world, edits))
+            .or_else(|| self.hinted_light_at(position, generator, edits))
     }
 
     /// The light the level-0 `chunk` holds at the voxel at `position`, once
@@ -355,7 +424,7 @@ impl<C: VoxelWorldConfig> LightSettings<C> {
         chunk: &crate::chunk::ChunkData<C::MaterialIndex>,
         work: &LightWork<C>,
         route: Option<&route::LightRoute<C>>,
-        world: &C,
+        generator: &SharedGenerator<C::MaterialIndex>,
         edits: &VoxelEdits<C, C::MaterialIndex>,
         position: IVec3,
     ) -> Option<LightLevels> {
@@ -366,22 +435,20 @@ impl<C: VoxelWorldConfig> LightSettings<C> {
             FillType::Uniform(voxel) => {
                 // A chunk of one translucent material shows no faces, so no
                 // light lands for it.
-                return Some(match self.task.filters.filter_of(&voxel) {
+                return match self.task.filters.filter_of(&voxel) {
                     Some(filter) => self.sky_on_request(
                         position,
                         width,
                         top,
                         Some(filter),
-                        world,
+                        generator,
                         edits,
                     ),
-                    None => LightLevels::new(0, 0),
-                });
+                    None => Some(LightLevels::new(0, 0)),
+                };
             }
             FillType::Empty => {
-                return Some(
-                    self.sky_on_request(position, width, top, None, world, edits),
-                );
+                return self.sky_on_request(position, width, top, None, generator, edits);
             }
             FillType::Mixed => {}
         }
@@ -425,7 +492,7 @@ impl<C: VoxelWorldConfig> LightSettings<C> {
     fn hinted_light_at(
         &self,
         position: IVec3,
-        world: &C,
+        generator: &SharedGenerator<C::MaterialIndex>,
         edits: &VoxelEdits<C, C::MaterialIndex>,
     ) -> Option<LightLevels> {
         let own = edits.reader().get(position);
@@ -439,7 +506,7 @@ impl<C: VoxelWorldConfig> LightSettings<C> {
             Some(voxel) => voxel,
             None => {
                 let chunk = crate::chunk::chunk_containing(position);
-                match world.chunk_fill_hint(ChunkKey::new(chunk, 0)) {
+                match generator.fill_hint(ChunkKey::new(chunk, 0)) {
                     crate::configuration::FillHint::Uniform(voxel) => voxel,
                     crate::configuration::FillHint::Unknown => return None,
                 }
@@ -458,7 +525,7 @@ impl<C: VoxelWorldConfig> LightSettings<C> {
         let chunk = crate::chunk::chunk_containing(position);
         let top = (chunk.y + 1) * crate::chunk::CHUNK_SIZE_I;
         let own = filters.filter_of(&voxel);
-        let walked = self.sky_on_request(position, 1, top, own, world, edits);
+        let walked = self.sky_on_request(position, 1, top, own, generator, edits)?;
         Some(brighter(walked, self.fill_cell_at(position)))
     }
 
@@ -470,49 +537,57 @@ impl<C: VoxelWorldConfig> LightSettings<C> {
     ///
     /// The voxel reads the direct sky the drops of the walk leave, as a chunk
     /// with cells `width` voxels wide would hold it: see
-    /// [`request::direct_sky_through`]. The drops are kept in the walk cache, unless
-    /// voxel edits are waiting to commit, which empties it.
+    /// [`request::direct_sky_through`]. The drops are kept in the walk cache,
+    /// unless voxel edits are waiting to commit, which empties it.
+    ///
+    /// Returns `None`, and keeps nothing, when the walk reaches voxels the
+    /// generator doesn't have yet.
     fn sky_on_request(
         &self,
         position: IVec3,
         width: u32,
         top: i32,
         own: Option<crate::translucency::LightFilter>,
-        world: &C,
+        generator: &SharedGenerator<C::MaterialIndex>,
         edits: &VoxelEdits<C, C::MaterialIndex>,
-    ) -> LightLevels {
+    ) -> Option<LightLevels> {
         let (Some(rule), Some(scale)) = (self.sky_rule, &self.task.sky_scale) else {
-            return LightLevels::new(0, 0);
+            return Some(LightLevels::new(0, 0));
         };
         let cached = !edits.has_pending();
         let known = cached
             .then(|| self.walks.lock().unwrap().get(position, width))
             .flatten();
-        let drops = known.unwrap_or_else(|| {
-            let drops = request::column_drops(
-                position,
-                width,
-                top,
-                rule,
-                world,
-                &edits.reader(),
-                &self.task.filters,
-                &self.counters().requests,
-            );
-            if cached {
-                self.walks.lock().unwrap().insert(position, width, drops);
+        let drops = match known {
+            Some(drops) => drops,
+            None => {
+                let request::ColumnWalk::Settled(drops) = request::column_drops(
+                    position,
+                    width,
+                    top,
+                    rule,
+                    generator,
+                    &edits.reader(),
+                    &self.task.filters,
+                    &self.counters().requests,
+                ) else {
+                    return None;
+                };
+                if cached {
+                    self.walks.lock().unwrap().insert(position, width, drops);
+                }
+                drops
             }
-            drops
-        });
+        };
         let Some(mut drops) = drops else {
-            return LightLevels::new(0, 0);
+            return Some(LightLevels::new(0, 0));
         };
         if let Some(filter) = own {
             for (drop, by) in drops.iter_mut().zip(filter.drops()) {
                 *drop += by * width as f32;
             }
         }
-        request::direct_sky_through(drops, width, scale)
+        Some(request::direct_sky_through(drops, width, scale))
     }
 
     /// The sky light the sky fill field's cell holding the voxel at
@@ -586,15 +661,16 @@ fn brighter(a: LightLevels, b: LightLevels) -> LightLevels {
 
 /// What a chunk task needs to solve its chunk's light.
 pub(crate) enum TaskLight<I> {
-    Level0(LightTask<I>),
+    /// Boxed, since its sky walk makes it much larger than the others.
+    Level0(Box<LightTask<I>>),
     Kept(KeptTask<I>),
     Coarse(CoarseTask<I>),
 }
 
-impl<I: Copy + PartialEq> TaskLight<I> {
+impl<I: Copy + PartialEq + 'static> TaskLight<I> {
     pub fn solve(self, chunk: &crate::chunk::ChunkData<I>) -> SolvedLight<I> {
         match self {
-            TaskLight::Level0(task) => SolvedLight::Level0(task.solve(chunk)),
+            TaskLight::Level0(task) => SolvedLight::Level0((*task).solve(chunk)),
             TaskLight::Kept(task) => SolvedLight::Kept(task.solve()),
             TaskLight::Coarse(task) => SolvedLight::Coarse(task.solve(chunk)),
         }
@@ -677,6 +753,7 @@ pub(crate) fn build<C: VoxelWorldConfig>(app: &mut App, world: &C) {
         new_air: Mutex::new(Vec::new()),
         main_thread: cfg!(target_arch = "wasm32"),
         walks: Mutex::default(),
+        invalidated: Mutex::default(),
         _world: PhantomData,
     })
     .insert_resource(work)
@@ -711,7 +788,10 @@ pub(crate) fn build<C: VoxelWorldConfig>(app: &mut App, world: &C) {
                 SkyFillWork::<C>::start_probes.run_if(resource_exists::<SkyFillWork<C>>),
             )
                 .chain()
-                .after(ChunkLifecycle::<C>::start_chunk_tasks),
+                .after(ChunkLifecycle::<C>::start_chunk_tasks)
+                .before(
+                    crate::generator::WorldGenerator::<C>::hand_over_wanted_and_reach,
+                ),
         )
             .in_set(VoxelWorldSet::<C>::default()),
     )
@@ -786,7 +866,7 @@ fn edit_systems<C: VoxelWorldConfig>() -> ScheduleConfigs<ScheduleSystem> {
 ///   material whose filter changed.
 /// - Making a material translucent or opaque changes which voxels block
 ///   light, which only the voxels tell. The chunks holding a solid voxel
-///   generate again, and light starts over as after `reset_light`. Every
+///   generate again, and light starts over as after a light reset. Every
 ///   sub-grid chunk and line record is rebuilt from the voxel edits first,
 ///   so the relights read the new inputs before the chunk tasks of the
 ///   sub-grid chunks land.
@@ -809,6 +889,7 @@ fn edit_systems<C: VoxelWorldConfig>() -> ScheduleConfigs<ScheduleSystem> {
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn follow_config<C: VoxelWorldConfig>(
     world: Res<C>,
+    generator: Res<WorldGenerator<C>>,
     mut settings: ResMut<LightSettings<C>>,
     mut work: ResMut<LightWork<C>>,
     mut probes: Option<ResMut<SkyProbes<C>>>,
@@ -1013,14 +1094,15 @@ pub(crate) fn follow_config<C: VoxelWorldConfig>(
                         &mut record,
                         &chunk_map,
                         &edits,
-                        world.as_ref(),
+                        &generator.generator,
+                        &[],
                         true,
                     ));
                 }
             }
         }
         // The chunks holding the material generate again, which works out
-        // their inputs, so light starts over as after `reset_light`.
+        // their inputs, so light starts over as after a light reset.
         filter::FilterChange::Materials => {
             // Sub-grid chunks run their chunk tasks again too, but the
             // relights of the reset read their inputs before those land.
@@ -1089,7 +1171,8 @@ pub(crate) fn follow_config<C: VoxelWorldConfig>(
                     &mut record,
                     &chunk_map,
                     &edits,
-                    world.as_ref(),
+                    &generator.generator,
+                    &[],
                     true,
                 ));
             }
@@ -1102,7 +1185,8 @@ pub(crate) fn follow_config<C: VoxelWorldConfig>(
                     &mut record,
                     &chunk_map,
                     &edits,
-                    world.as_ref(),
+                    &generator.generator,
+                    &[],
                     true,
                 ));
                 new_probes = Some(probes);
@@ -1128,7 +1212,7 @@ pub(crate) fn follow_config<C: VoxelWorldConfig>(
                         probes,
                         rule,
                         &edits,
-                        world.as_ref(),
+                        &generator.generator,
                     )
                 };
                 match fill_work.as_mut() {

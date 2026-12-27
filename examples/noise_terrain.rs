@@ -1,8 +1,8 @@
 //! Generates an endless noise terrain as the camera flies over it.
 //!
-//! Shows how a `voxel_lookup_delegate` decides each voxel from its position, using
-//! one height per column. `chunk_fill_hint` declares which chunks are all air or all
-//! rock, so that spawning rays need not spawn them.
+//! Shows how a generator made with `generator_fn` decides each voxel from its
+//! position, using one height per column. `with_fill_hint` declares which chunks are
+//! all air or all rock, so that spawning rays need not spawn them.
 
 use std::sync::Arc;
 
@@ -27,22 +27,20 @@ impl VoxelWorldConfig for MainWorld {
         1
     }
 
-    fn voxel_lookup_delegate(&self) -> VoxelLookupDelegate<Self::MaterialIndex> {
-        Box::new(move |_chunk_pos, _lod, _previous| get_voxel_fn())
-    }
-
-    // The terrain lies between chunk rows 0 and 5: below the sea level at y = 1
-    // everything is rock, and the highest peaks (about y = 170) end in row 5.
-    // Giving these as fill hints lets spawning rays pass through the air and
-    // stop at the rock, without spawning chunks for either.
-    fn chunk_fill_hint(&self, key: ChunkKey) -> FillHint {
-        if key.position.y + key.extent() <= 0 {
-            FillHint::Uniform(WorldVoxel::Solid(3))
-        } else if key.position.y > 5 {
-            FillHint::Uniform(WorldVoxel::Air)
-        } else {
-            FillHint::Unknown
-        }
+    fn generator(&self) -> impl VoxelWorldGenerator<Self::MaterialIndex> {
+        // The terrain lies between chunk rows 0 and 5: below the sea level at y = 1
+        // everything is rock, and the highest peaks (about y = 170) end in row 5.
+        // Giving these as fill hints lets spawning rays pass through the air and
+        // stop at the rock, without spawning chunks for either.
+        generator_fn(|_key| get_voxel_fn()).with_fill_hint(|key| {
+            if key.position.y + key.extent() <= 0 {
+                FillHint::Uniform(WorldVoxel::Solid(3))
+            } else if key.position.y > 5 {
+                FillHint::Uniform(WorldVoxel::Air)
+            } else {
+                FillHint::Unknown
+            }
+        })
     }
 
     fn texture_index_mapper(
@@ -102,8 +100,7 @@ fn setup(mut commands: Commands) {
     });
 }
 
-fn get_voxel_fn() -> Box<dyn FnMut(IVec3, Option<WorldVoxel>) -> WorldVoxel + Send + Sync>
-{
+fn get_voxel_fn() -> impl FnMut(IVec3) -> WorldVoxel + Send {
     // Set up some noise to use as the terrain height map
     let mut noise = HybridMulti::<Perlin>::new(1234);
     noise.octaves = 5;
@@ -115,9 +112,9 @@ fn get_voxel_fn() -> Box<dyn FnMut(IVec3, Option<WorldVoxel>) -> WorldVoxel + Se
     // to calculate it once per x/z coordinate
     let mut cache = HashMap::<(i32, i32), f64>::new();
 
-    // Then we return this boxed closure that captures the noise and the cache
+    // Then we return this closure that captures the noise and the cache
     // This will get sent off to a separate thread for meshing by bevy_voxel_world
-    Box::new(move |pos: IVec3, _previous| {
+    move |pos: IVec3| {
         // Sea level
         if pos.y < 1 {
             return WorldVoxel::Solid(3);
@@ -141,7 +138,7 @@ fn get_voxel_fn() -> Box<dyn FnMut(IVec3, Option<WorldVoxel>) -> WorldVoxel + Se
         } else {
             WorldVoxel::Air
         }
-    })
+    }
 }
 
 fn move_camera(

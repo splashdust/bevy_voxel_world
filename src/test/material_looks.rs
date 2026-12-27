@@ -89,8 +89,8 @@ impl VoxelWorldConfig for LookWorld {
         ChunkDespawnStrategy::FarAway
     }
 
-    fn voxel_lookup_delegate(&self) -> VoxelLookupDelegate<Self::MaterialIndex> {
-        Box::new(move |_, _, _| Box::new(move |position, _| ground(position)))
+    fn generator(&self) -> impl VoxelWorldGenerator<Self::MaterialIndex> {
+        generator_fn(|_key| ground)
     }
 
     fn translucent_materials(&self) -> Vec<(u8, Translucency)> {
@@ -222,15 +222,19 @@ fn settled_on(
     looks: Option<MaterialLooks<u8>>,
 ) -> App {
     let mut app = meshing_app();
-    app.add_plugins(VoxelWorldPlugin::with_config(world))
-        .add_systems(Startup, spawn_camera);
+    app.add_plugins(VoxelWorldPlugin::with_config(world));
     if let Some(limits) = limits {
         app.world_mut()
             .resource_mut::<WorldMaterials<LookWorld>>()
             .assume_texture_limits(limits);
     }
     app.update();
+    // Install the initial looks before the camera starts any mesh tasks.
+    // Otherwise an older task can record the config's default layers after
+    // a task using the set, even though its mesh is superseded.
     set_looks(&mut app, looks);
+    app.update();
+    app.world_mut().run_system_once(spawn_camera).unwrap();
     settle(&mut app);
     record_chunk_messages::<ChunkWillRemesh<LookWorld>>(&mut app);
     record_chunk_messages::<ChunkPublished<LookWorld>>(&mut app);

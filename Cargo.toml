@@ -3,6 +3,7 @@ name = "bevy_voxel_world"
 description = "A voxel world plugin for Bevy"
 version = "0.20.0"
 edition = "2021"
+rust-version = "1.97.1"
 authors = ["Joacim Magnusson <joacim@isogram.se>"]
 license = "MIT OR Apache-2.0"
 homepage = "https://github.com/splashdust/bevy_voxel_world"
@@ -109,7 +110,8 @@ required-features = ["sub_grids", "dislodged_fragments", "light_propagation"]
 name = "save_load"
 path = "examples/save_load.rs"
 required-features = ["serde", "sub_grids"]
-# Its tests check the save file's envelope and its sub-grid records.
+# `cargo test` builds it too, so that it keeps compiling. It has no tests of
+# its own.
 test = true
 
 # Pixel checks that need a GPU, run by hand: see the file's docs.
@@ -131,6 +133,10 @@ test = false
 
 [[bench]]
 name = "chunk_lifecycle"
+harness = false
+
+[[bench]]
+name = "streaming_policy"
 harness = false
 
 [[bench]]

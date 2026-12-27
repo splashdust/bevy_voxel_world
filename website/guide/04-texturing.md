@@ -2,7 +2,6 @@
 title: Texturing
 api:
   - VoxelWorldConfig
-  - VoxelLookupDelegate
 ---
 
 ## Texturing your world
@@ -109,7 +108,7 @@ impl VoxelWorldConfig for MyWorld {
         // ...
     }
 
-    fn voxel_lookup_delegate(&self) -> VoxelLookupDelegate<Self::MaterialIndex> {
+    fn generator(&self) -> impl VoxelWorldGenerator<Self::MaterialIndex> {
         // ...
     }
 }

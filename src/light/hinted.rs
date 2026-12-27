@@ -1,5 +1,8 @@
-//! Hinted air: chunk positions whose fill hint says `Uniform(Air)`, which the
-//! streaming policy doesn't spawn outside the protected radius.
+//! Hinted air
+//!
+//! This module lights hinted air: chunk positions whose fill hint says
+//! `Uniform(Air)`, which the streaming policy doesn't spawn outside the
+//! protected radius.
 //!
 //! Light reads hinted air as what its hint says, not as a neighbour that
 //! isn't loaded: every voxel open, with the voxel edits over it, and its own
@@ -25,10 +28,18 @@
 //!
 //! Hinted air holding no light entry has no light of its own to compare, so
 //! relights that would stop there pass on through it instead: see
-//! `LightWork::pass_on`. A relight passed on while a chunk's task runs misses
-//! that chunk, so a chunk task's light landing beside such air relights its
-//! chunk again if anything it read through the air changed meanwhile: see
-//! [`changed_across_air`].
+//! `LightWork::pass_on`. A ripple passed on this way can miss a chunk in two
+//! ways, and the light landing of a chunk task makes up for each:
+//!
+//! - A relight passed on while a chunk task runs misses the chunk of that
+//!   task. So the light landing of a chunk task beside such air relights its
+//!   chunk again if anything it read through the air changed meanwhile: see
+//!   [`changed_across_air`].
+//! - A chunk can arrive in the air itself before a ripple into that air
+//!   lands. The light of the chunk may already hold the change, so the relight
+//!   the ripple starts for it changes nothing and goes no further. So a chunk
+//!   arriving in hinted air relights the chunks beside it, and passes on
+//!   through the air beside it.
 
 use std::sync::Arc;
 
@@ -51,16 +62,20 @@ use super::view::{in_world, AirInputs, ViewChunk, ViewMaps, ENTRY};
 use super::LightSettings;
 use crate::chunk::{ChunkKey, CHUNK_SIZE_I, CHUNK_SIZE_U};
 use crate::configuration::{FillHint, VoxelWorldConfig};
+use crate::generator::{SharedGenerator, VoxelWorldGenerator, WorldGenerator};
 use crate::grid::GridKey;
 use crate::voxel_edits::VoxelEdits;
 
 const CHUNK: usize = CHUNK_SIZE_U as usize;
 
-/// Whether the fill hint of the level-0 chunk position `position` says its
-/// voxels are all air.
-pub(crate) fn is_hinted_air<C: VoxelWorldConfig>(world: &C, position: IVec3) -> bool {
+/// Returns whether the fill hint of the level-0 chunk position `position`
+/// says its voxels are all air.
+pub(crate) fn is_hinted_air<I: Copy + PartialEq + 'static>(
+    generator: &dyn VoxelWorldGenerator<I>,
+    position: IVec3,
+) -> bool {
     matches!(
-        world.chunk_fill_hint(ChunkKey::new(position, 0)),
+        generator.fill_hint(ChunkKey::new(position, 0)),
         FillHint::Uniform(voxel) if !voxel.is_solid()
     )
 }
@@ -184,7 +199,7 @@ pub(crate) fn known_light(
 pub(crate) fn add_air_around<C: VoxelWorldConfig>(
     view: &mut ViewMaps,
     position: IVec3,
-    world: &C,
+    generator: &SharedGenerator<C::MaterialIndex>,
     edits: &VoxelEdits<C, C::MaterialIndex>,
     task: &LightTaskSettings<C::MaterialIndex>,
     rule: Option<SkyRule>,
@@ -195,13 +210,13 @@ pub(crate) fn add_air_around<C: VoxelWorldConfig>(
     for neighbour in around(position) {
         if view.contains_key(&neighbour)
             || view.air.contains_key(&in_world(neighbour))
-            || !is_hinted_air(world, neighbour)
+            || !is_hinted_air(generator.as_ref(), neighbour)
         {
             continue;
         }
         let columns = match (rule, record.as_deref_mut()) {
             (Some(rule), Some(record)) => {
-                air_answer((rule, filters), neighbour, record, edits, world)
+                air_answer((rule, filters), neighbour, record, edits, generator)
             }
             _ => ColumnAnswer::none(),
         };
@@ -223,7 +238,7 @@ pub(crate) fn follow<C: VoxelWorldConfig>(
     settings: Res<LightSettings<C>>,
     mut probes: Option<ResMut<SkyProbes<C>>>,
     mut route: Option<ResMut<LightRoute<C>>>,
-    world: Res<C>,
+    generator: Res<WorldGenerator<C>>,
     edits: Res<VoxelEdits<C, C::MaterialIndex>>,
 ) {
     let mut added: Vec<IVec3> = std::mem::take(&mut *settings.new_air.lock().unwrap());
@@ -250,7 +265,7 @@ pub(crate) fn follow<C: VoxelWorldConfig>(
                 let new = add_air_around(
                     view,
                     position,
-                    world.as_ref(),
+                    &generator.generator,
                     &edits,
                     &settings.task,
                     settings.sky_rule,
@@ -278,7 +293,7 @@ pub(crate) fn follow<C: VoxelWorldConfig>(
                     added.extend(add_air_around(
                         view,
                         neighbour,
-                        world.as_ref(),
+                        &generator.generator,
                         &edits,
                         &settings.task,
                         settings.sky_rule,
@@ -334,7 +349,8 @@ pub(crate) fn follow<C: VoxelWorldConfig>(
             continue;
         };
         if let (Some(probes), Some(record)) = (probes.as_mut(), record.as_mut()) {
-            let answer = probes.answer_air(position, record, &edits, world.as_ref());
+            let answer =
+                probes.answer_air(position, record, &edits, &generator.generator);
             if answer != inputs.columns {
                 replace_columns(&settings.view, position, ENTRY, answer.clone());
                 if !answer.lights_like(&inputs.columns) {

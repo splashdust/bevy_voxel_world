@@ -223,7 +223,7 @@ impl SortCamera {
 
 /// Whether `clip_from_view` is an orthographic projection: its last row is
 /// (0, 0, 0, 1), so it doesn't divide by depth.
-fn is_orthographic(clip_from_view: &Mat4) -> bool {
+pub(crate) fn is_orthographic(clip_from_view: &Mat4) -> bool {
     clip_from_view.row(3) == Vec4::W
 }
 

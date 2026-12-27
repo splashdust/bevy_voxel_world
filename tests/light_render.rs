@@ -593,16 +593,16 @@ impl VoxelWorldConfig for CaveWorld {
         8
     }
 
-    fn voxel_lookup_delegate(&self) -> VoxelLookupDelegate<Self::MaterialIndex> {
-        if self.check_fill.is_some() {
-            return Box::new(|_, _, _| {
-                Box::new(|position, _| fill_world_voxel(position))
-            });
-        }
-        Box::new(|_, _, _| {
-            let scene = Scene::new();
-            Box::new(move |position, _| scene.voxel(position))
-        })
+    fn generator(&self) -> impl VoxelWorldGenerator<Self::MaterialIndex> {
+        let generator: Box<dyn VoxelWorldGenerator<u8>> = if self.check_fill.is_some() {
+            Box::new(generator_fn(|_key| fill_world_voxel))
+        } else {
+            Box::new(generator_fn(|_key| {
+                let scene = Scene::new();
+                move |position| scene.voxel(position)
+            }))
+        };
+        generator
     }
 
     fn texture_index_mapper(

@@ -71,12 +71,12 @@ impl VoxelWorldConfig for FloorLampWorld {
         ChunkSpawnStrategy::Close
     }
 
-    fn voxel_lookup_delegate(&self) -> VoxelLookupDelegate<Self::MaterialIndex> {
+    fn generator(&self) -> impl VoxelWorldGenerator<Self::MaterialIndex> {
         let release = self.release.clone();
         let edge_lamp = self.edge_lamp;
-        Box::new(move |chunk, _, _| {
-            let release = release.clone().filter(|_| chunk == HELD);
-            Box::new(move |position, _| {
+        generator_fn(move |key: ChunkKey| {
+            let release = release.clone().filter(|_| key.position == HELD);
+            move |position: IVec3| {
                 if let Some(release) = &release {
                     let deadline = Instant::now() + Duration::from_secs(20);
                     while !release.load(Ordering::Acquire) && Instant::now() < deadline {
@@ -92,7 +92,7 @@ impl VoxelWorldConfig for FloorLampWorld {
                 } else {
                     WorldVoxel::Air
                 }
-            })
+            }
         })
     }
 

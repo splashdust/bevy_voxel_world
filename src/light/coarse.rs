@@ -38,6 +38,25 @@
 //! and the translucent materials its walk passed. That costs the solve a
 //! little more for each material it notes.
 //!
+//! # Voxels the generator doesn't have yet
+//!
+//! Light asks the generator about keys at the LOD level of the chunk it
+//! lights. The walk above a coarse chunk is the only part of light that asks
+//! above level 0. It reads the keys above the chunk at the level of the
+//! chunk, as it reads their fill hints, so the light of a coarse chunk waits
+//! for no level-0 voxels. A level-0 chunk with another data shape walks at
+//! level 0. Sky probes, sky fill, the walks of level-0 chunk tasks and the
+//! relights of voxel edits all ask about level-0 keys.
+//!
+//! A walk that meets a key the generator answers `NotYet` for leaves the
+//! columns under it open, so they show direct sky for now. The chunk notes
+//! the positions of those keys in [`CoarseSolved::missing`]. The keys join
+//! the wanted data at the level of the chunk, after the walk rows of level-0
+//! chunks. Once the generator has every one of them, the chunk solves again
+//! from its published voxels, and
+//! [`light_is_settled`](crate::prelude::VoxelWorld::light_is_settled) waits
+//! for that.
+//!
 //! # Cells
 //!
 //! A cell is the data voxel at its middle, which makes the cell open, a
@@ -146,6 +165,7 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::thread::LocalKey;
 
+use bevy::platform::collections::HashSet;
 use bevy::platform::time::Instant;
 use bevy::prelude::*;
 
@@ -169,7 +189,8 @@ use super::solver::{empty_planes, LightCounters, LightTaskSettings};
 use crate::chunk::{
     ChunkData, ChunkKey, FillType, CHUNK_SIZE_I, CHUNK_SIZE_U, PADDED_CHUNK_SIZE,
 };
-use crate::configuration::{FillHint, VoxelLookupDelegate, VoxelWorldConfig};
+use crate::configuration::{FillHint, LodLevel, VoxelWorldConfig};
+use crate::generator::{SharedGenerator, VoxelRange};
 use crate::level_0_reader::ChunkLookups;
 use crate::translucency::LightFilter;
 use crate::voxel::WorldVoxel;
@@ -180,6 +201,37 @@ const CHUNK: usize = CHUNK_SIZE_U as usize;
 const SIDE: usize = CHUNK + 2;
 /// A column of cells along z with its padding, bit `z` for the cell at `z`.
 const ALL_CELLS: u64 = (1 << SIDE) - 1;
+
+/// Returns the heights the walk above the coarse chunk with `key` spans
+/// under `rule`: from the top of the chunk up to, but not including, where
+/// the sky rule stops looking.
+fn walk_heights(key: ChunkKey, rule: SkyRule) -> (i64, i64) {
+    let top = key.min_voxel().y as i64 + key.voxel_extent() as i64;
+    let limit = match rule {
+        SkyRule::Clearance(chunks) => top + chunks as i64 * CHUNK_SIZE_I as i64,
+        SkyRule::Ceiling(chunk) => (chunk as i64 + 1) * CHUNK_SIZE_I as i64,
+    }
+    .min(i32::MAX as i64);
+    (top, limit)
+}
+
+/// Returns whether the walk above the coarse chunk with `key` under `rule`
+/// may pass a voxel of `range`: the range lies over the columns of the
+/// chunk, and between the top of the chunk and where the sky rule stops
+/// looking.
+///
+/// A coarse chunk never relights, so a change of voxels there reaches its
+/// light only when the chunk regenerates.
+pub(crate) fn walk_passes(key: ChunkKey, rule: SkyRule, range: VoxelRange) -> bool {
+    let chunk = VoxelRange::of_chunk(key);
+    let (top, limit) = walk_heights(key, rule);
+    range.min.x < chunk.max.x
+        && chunk.min.x < range.max.x
+        && range.min.z < chunk.max.z
+        && chunk.min.z < range.max.z
+        && (range.min.y as i64) < limit
+        && top < range.max.y as i64
+}
 
 /// Whether the chunk with `key` and the data shape `data_shape` takes the
 /// coarse path for its light.
@@ -214,6 +266,11 @@ pub(crate) struct CoarseSolved<I> {
     /// settings of the world, to find whether the emissive list or a light
     /// filter changed for one of `materials` while the chunk solved.
     pub settings: Arc<LightTaskSettings<I>>,
+    /// The positions of the keys above the chunk whose voxels the walk
+    /// couldn't read, because the generator answered `NotYet` for them. The
+    /// keys are at the LOD level of the chunk. The chunk solves again once
+    /// the generator has them all.
+    pub missing: Vec<IVec3>,
 }
 
 /// The light colour a coarse chunk shows, as packed light colours.
@@ -301,7 +358,7 @@ pub(crate) struct CoarseTask<I> {
     pub walk: Option<CoarseWalk<I>>,
 }
 
-impl<I: Copy + PartialEq> CoarseTask<I> {
+impl<I: Copy + PartialEq + 'static> CoarseTask<I> {
     /// Works out the light of the coarse `chunk` from its own cells.
     pub fn solve(self, chunk: &ChunkData<I>) -> CoarseSolved<I> {
         let started = Instant::now();
@@ -311,9 +368,11 @@ impl<I: Copy + PartialEq> CoarseTask<I> {
         let mut cells = Cells::of(chunk, &settings.emission, &settings.filters);
 
         let counters = &settings.counters;
+        let mut missing = Vec::new();
         let (sky, sky_colors) = match (self.walk, &settings.sky_scale) {
             (Some(walk), Some(sky_scale)) => {
-                let answer = walk.answer(&cells.top_open(), settings);
+                let mut answer = walk.answer(&cells.top_open(), settings);
+                missing = std::mem::take(&mut answer.missing);
                 for material in &answer.materials {
                     if !cells.materials.contains(material) {
                         cells.materials.push(*material);
@@ -413,6 +472,7 @@ impl<I: Copy + PartialEq> CoarseTask<I> {
             sky_color,
             materials: cells.materials.into_boxed_slice(),
             settings: self.settings,
+            missing,
         }
     }
 }
@@ -1555,13 +1615,14 @@ fn run_in<R: Row>(
 /// The walk above a coarse chunk that finds which of its columns sky light
 /// falls into.
 ///
-/// It reads the world's lookups for the level-0 chunks it passes through,
-/// with voxel edits read first, since the chunk's own data can't answer for
-/// voxels outside it. Its rows start one cell above the chunk's padding row
-/// and their step doubles every 8 rows, so a thin roof just above is seen and
-/// a thick one far above still is, up to where the world's sky rule stops
-/// looking. Rows in a chunk position a fill hint says is air cost no lookups,
-/// and a position a hint says is opaque blocks every column.
+/// It reads the lookups of the world for the chunks it passes through, at
+/// the LOD level of its chunk. Voxel edits come first, since the data of the
+/// chunk can't answer for voxels outside it. Its rows start one cell above
+/// the padding row of the chunk, and their step doubles every 8 rows. So a
+/// thin roof just above is seen, and a thick one far above still is, up to
+/// where the sky rule of the world stops looking. Rows in a chunk position
+/// whose fill hint says air cost no lookups, and a position whose hint says
+/// opaque blocks every column.
 ///
 /// Light filters on the way dim the sky light of a column without blocking
 /// it. Each row of a filter adds the drop of the filter times the voxels the
@@ -1587,7 +1648,8 @@ pub(crate) struct CoarseWalk<I> {
     /// The voxel edits of the world, if any lie in the positions the walk
     /// passes.
     edits: Option<VoxelEditReader<I>>,
-    delegate: VoxelLookupDelegate<I>,
+    /// The generator of the world, whose lookups the walk reads.
+    generator: SharedGenerator<I>,
 }
 
 /// A row of a [`CoarseWalk`].
@@ -1613,6 +1675,10 @@ pub(crate) struct WalkAnswer<I> {
     drops: Option<Box<[[f32; 3]]>>,
     /// The translucent materials the walk passed, each once.
     materials: Vec<I>,
+    /// The positions of the keys whose voxels the walk couldn't read, because
+    /// the generator answered `NotYet` for them. The keys are at the LOD level
+    /// of the chunk, so each position is aligned to the grid of that level.
+    missing: Vec<IVec3>,
 }
 
 impl<I> WalkAnswer<I> {
@@ -1658,15 +1724,15 @@ struct DirectCells {
     joining: Vec<(u32, Vec<u64>)>,
 }
 
-impl<I: Copy + PartialEq> CoarseWalk<I> {
-    /// The walk above the coarse chunk with `key` under `rule`, reading the
-    /// fill hints of world `world` now, on the main thread.
+impl<I: Copy + PartialEq + 'static> CoarseWalk<I> {
+    /// Starts the walk above the coarse chunk with `key` under `rule`. It
+    /// reads the fill hints of `generator`, the generator of the world, now,
+    /// on the main thread.
     pub fn new<C: VoxelWorldConfig<MaterialIndex = I>>(
         key: ChunkKey,
         rule: SkyRule,
-        world: &C,
         edits: &VoxelEdits<C, I>,
-        delegate: VoxelLookupDelegate<I>,
+        generator: SharedGenerator<I>,
     ) -> Self {
         let reader = edits.reader();
         let committed = edits.committed();
@@ -1680,10 +1746,10 @@ impl<I: Copy + PartialEq> CoarseWalk<I> {
                 if reached {
                     FillHint::Unknown
                 } else {
-                    world.chunk_fill_hint(above)
+                    generator.fill_hint(above)
                 }
             },
-            delegate,
+            generator.clone(),
         );
         walk.edits = edited.then_some(reader);
         walk
@@ -1696,17 +1762,12 @@ impl<I: Copy + PartialEq> CoarseWalk<I> {
         key: ChunkKey,
         rule: SkyRule,
         mut hint: impl FnMut(ChunkKey) -> FillHint<I>,
-        delegate: VoxelLookupDelegate<I>,
+        generator: SharedGenerator<I>,
     ) -> Self {
         let width = 1i64 << key.lod_level;
         let span = CHUNK_SIZE_I as i64 * width;
         let min = key.min_voxel();
-        let top = min.y as i64 + span;
-        let limit = match rule {
-            SkyRule::Clearance(chunks) => top + chunks as i64 * CHUNK_SIZE_I as i64,
-            SkyRule::Ceiling(chunk) => (chunk as i64 + 1) * CHUNK_SIZE_I as i64,
-        }
-        .min(i32::MAX as i64);
+        let (top, limit) = walk_heights(key, rule);
         let mut regions = Vec::new();
         let mut last_region = None;
         let mut rows: Vec<WalkRow> = Vec::new();
@@ -1736,13 +1797,14 @@ impl<I: Copy + PartialEq> CoarseWalk<I> {
             rows,
             regions,
             edits: None,
-            delegate,
+            generator,
         }
     }
 
     /// Returns which of the interior columns of the chunk set in `open` sky
     /// light falls into, bit `z` of word `x` as in `open`, with the drops of
-    /// the light filters above them and the translucent materials passed.
+    /// the light filters above them, the translucent materials passed, and
+    /// the positions of the keys whose voxels the walk couldn't read.
     fn answer(self, open: &Columns, settings: &LightTaskSettings<I>) -> WalkAnswer<I> {
         let filters = &settings.filters;
         let mut materials = Vec::new();
@@ -1766,16 +1828,17 @@ impl<I: Copy + PartialEq> CoarseWalk<I> {
                 _ => blocked |= voxel.is_solid(),
             }
         }
-        let answer = |clear, drops: Vec<[f32; 3]>, materials| WalkAnswer {
+        let answer = |clear, drops: Vec<[f32; 3]>, materials, missing| WalkAnswer {
             clear,
             drops: drops
                 .iter()
                 .any(|drop| drop.iter().any(|component| *component > 0.0))
                 .then(|| drops.into_boxed_slice()),
             materials,
+            missing,
         };
         if blocked {
-            return answer([0; CHUNK], Vec::new(), Vec::new());
+            return answer([0; CHUNK], Vec::new(), Vec::new(), Vec::new());
         }
         let rows: Vec<(i32, i32)> = self
             .rows
@@ -1785,7 +1848,7 @@ impl<I: Copy + PartialEq> CoarseWalk<I> {
             .collect();
         let mut drops = vec![hinted; CHUNK * CHUNK];
         if rows.is_empty() {
-            return answer(*open, drops, materials);
+            return answer(*open, drops, materials, Vec::new());
         }
         let mut block = 1;
         while block < CHUNK
@@ -1794,9 +1857,15 @@ impl<I: Copy + PartialEq> CoarseWalk<I> {
             block *= 2;
         }
 
-        let mut lookups = ChunkLookups::new(self.delegate);
+        // The walk reads the world at the LOD level of its chunk, as it reads
+        // the fill hints above the chunk. Reading at level 0 would make the
+        // light of a coarse chunk wait for level-0 voxels that no chunk in
+        // view shows. A level-0 chunk with another data shape walks at level 0.
+        let lod_level = self.width.trailing_zeros() as LodLevel;
+        let mut lookups = ChunkLookups::at_level(self.generator, lod_level);
         let mut made = 0u64;
         let mut clear_columns = [0; CHUNK];
+        let mut missing = HashSet::new();
         let blocks = CHUNK / block;
         let block_mask = if block == CHUNK {
             !0u32
@@ -1815,12 +1884,20 @@ impl<I: Copy + PartialEq> CoarseWalk<I> {
                     0,
                     self.min.z + (bz * block + block / 2) as i32 * self.width,
                 );
+                // A row the generator doesn't have the voxels of yet leaves
+                // the column unsettled rather than open. A coarse chunk has
+                // no provisional columns and never relights, so an unsettled
+                // column shows direct sky, as a provisional one would, until
+                // the chunk solves again once the voxels arrive.
                 let mut drop = hinted;
                 let clear = rows.iter().all(|&(y, step)| {
                     let at = IVec3::new(middle.x, y, middle.z);
                     made += 1;
                     let edit = self.edits.as_ref().and_then(|edits| edits.get(at));
-                    let voxel = edit.unwrap_or_else(|| lookups.lookup(at));
+                    let Some(voxel) = edit.or_else(|| lookups.lookup(at)) else {
+                        missing.insert(lookups.key_holding(at).position);
+                        return true;
+                    };
                     match (voxel, filters.filter_of(&voxel)) {
                         (WorldVoxel::Solid(material), Some(filter)) => {
                             note(material);
@@ -1844,7 +1921,12 @@ impl<I: Copy + PartialEq> CoarseWalk<I> {
             .counters
             .coarse_lookups
             .fetch_add(made, Ordering::Relaxed);
-        answer(clear_columns, drops, materials)
+        answer(
+            clear_columns,
+            drops,
+            materials,
+            missing.into_iter().collect(),
+        )
     }
 }
 
@@ -1871,6 +1953,7 @@ fn blocks_with_open(open: &Columns, block: usize) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::generator::generator_fn;
     use crate::light::filter::FilterTable;
     use crate::translucency::LightFilter;
 
@@ -1948,8 +2031,8 @@ mod tests {
         }
     }
 
-    fn air_lookups() -> VoxelLookupDelegate<u8> {
-        Box::new(|_, _, _| Box::new(|_, _| WorldVoxel::Air))
+    fn air_generator() -> SharedGenerator<u8> {
+        Arc::new(generator_fn(|_| |_| WorldVoxel::Air))
     }
 
     /// A walk above the chunk at the origin that reads no row, so sky light
@@ -1961,7 +2044,7 @@ mod tests {
             rows: Vec::new(),
             regions: Vec::new(),
             edits: None,
-            delegate: air_lookups(),
+            generator: air_generator(),
         }
     }
 
@@ -2033,13 +2116,13 @@ mod tests {
         hint: impl Fn(ChunkKey) -> FillHint<u8>,
         voxel: fn(IVec3) -> WorldVoxel<u8>,
     ) -> CoarseWalk<u8> {
-        let delegate: VoxelLookupDelegate<u8> =
-            Box::new(move |_, _, _| Box::new(move |position, _| voxel(position)));
+        let generator: SharedGenerator<u8> =
+            Arc::new(generator_fn(move |_| move |position| voxel(position)));
         CoarseWalk::with_hints(
             ChunkKey::new(IVec3::ZERO, 1),
             SkyRule::Clearance(4),
             hint,
-            delegate,
+            generator,
         )
     }
 

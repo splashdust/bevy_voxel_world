@@ -111,9 +111,9 @@ impl VoxelWorldConfig for DrawWorld {
         self.threads
     }
 
-    fn voxel_lookup_delegate(&self) -> VoxelLookupDelegate<Self::MaterialIndex> {
+    fn generator(&self) -> impl VoxelWorldGenerator<Self::MaterialIndex> {
         let voxels = self.voxels;
-        Box::new(move |_, _, _| Box::new(move |position, _| voxels(position)))
+        generator_fn(move |_key| voxels)
     }
 
     fn chunk_meshing_delegate(

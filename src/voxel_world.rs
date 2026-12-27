@@ -19,10 +19,11 @@ use crate::sub_grid::{
 };
 use crate::{
     chunk::{chunk_containing, ChunkData, ChunkKey, CHUNK_SIZE_I},
-    chunk_lifecycle::{ChunkIndex, ChunkRequests, ChunkStateOf, ChunkStatus},
+    chunk_lifecycle::{ChunkIndex, ChunkStateOf, ChunkStatus},
     chunk_map::{ChunkMap, ChunkMapData},
     configuration::VoxelWorldConfig,
     edits::{EditDelta, EditGap},
+    generator::{VoxelWorldGenerator, WorldGenerator},
     level_0_reader::{edit_step, hint_step},
     material_looks::{MaterialLooks, UntexturedImage},
     material_table::UntexturedImages,
@@ -45,15 +46,14 @@ impl<C> Default for VoxelWorldCamera<C> {
     }
 }
 
-/// A copy of the voxel world `C`'s config, which [`VoxelWorld`] reads in place
-/// of the config resource itself, so a system can take both `ResMut<C>` and
-/// `VoxelWorld<C>`.
+/// A copy of the config of the voxel world `C`, which systems that run beside
+/// `ResMut<C>` read in place of the config resource itself.
 ///
 /// It follows the config resource before the startup systems run, and at the
 /// start of each frame where the config changed. So a config inserted after
 /// the plugin shows from the first startup system on, but a change made
-/// during a frame shows through `VoxelWorld` only from the next frame: a
-/// copy can't follow a `ResMut<C>` that a system holds.
+/// during a frame shows in the copy only from the next frame: a copy can't
+/// follow a `ResMut<C>` that a system holds.
 #[derive(Resource)]
 pub(crate) struct ConfigCopy<C>(pub Arc<C>);
 
@@ -250,18 +250,17 @@ impl<I> VoxelRaycastResult<I> {
 
 /// Grants access to the VoxelWorld in systems
 ///
-/// It reads the world's config as it was at the start of the frame, so a
-/// system can hold it beside `ResMut` of the config. A change to the config
-/// made during a frame shows through it from the next frame.
+/// It doesn't borrow the config resource, so a system can hold it beside
+/// `ResMut` of the config.
 #[derive(SystemParam)]
 pub struct VoxelWorld<'w, 's, C: VoxelWorldConfig> {
     chunk_index: Res<'w, ChunkIndex<C>>,
     chunk_states: Query<'w, 's, &'static ChunkStateOf<C>>,
-    chunk_requests: Res<'w, ChunkRequests<C>>,
+    chunk_requests: Res<'w, crate::chunk_lifecycle::ChunkRequests<C>>,
     pub(crate) chunk_map: Res<'w, ChunkMap<C, <C as VoxelWorldConfig>::MaterialIndex>>,
     pub(crate) voxel_edits:
         Res<'w, VoxelEdits<C, <C as VoxelWorldConfig>::MaterialIndex>>,
-    pub(crate) configuration: Res<'w, ConfigCopy<C>>,
+    pub(crate) generator: Res<'w, WorldGenerator<C>>,
     untextured: Res<'w, UntexturedImages<C>>,
     #[cfg(feature = "light_propagation")]
     light: Option<Res<'w, crate::light::LightSettings<C>>>,
@@ -364,7 +363,7 @@ impl<C: VoxelWorldConfig> VoxelWorld<'_, '_, C> {
             &self.chunk_map,
             &self.chunk_index,
             &self.chunk_states,
-            &self.configuration.0,
+            &self.generator.generator,
         )?;
         #[cfg(feature = "light_propagation")]
         let voxels =
@@ -391,12 +390,14 @@ impl<C: VoxelWorldConfig> VoxelWorld<'_, '_, C> {
     /// the sub-grid's entity.
     ///
     /// `pick` sees each position of the box with its voxel as the screen
-    /// shows it up close, never a coarse chunk's sample: the voxel edit, else
-    /// the voxel in the published level-0 chunk holding it, else that chunk's
-    /// [fill hint](VoxelWorldConfig::chunk_fill_hint), else the world's voxel
-    /// lookup. In a sub-grid it sees the sub-grid's voxels, those set this
-    /// frame included, and air. Only solid voxels lift: a chosen air or
-    /// `WorldVoxel::Unset` voxel gets no edit in either grid.
+    /// shows it up close, never the sample of a coarse chunk. In the world,
+    /// that is the voxel edit, else the voxel in the published level-0 chunk
+    /// holding it, else the
+    /// [fill hint](crate::prelude::VoxelWorldGenerator::fill_hint) of that
+    /// chunk, else the voxel lookup of the world. In a sub-grid, `pick` sees
+    /// the voxels of the sub-grid, those set this frame included, and air.
+    /// Only solid voxels lift: a chosen air or `WorldVoxel::Unset` voxel gets
+    /// no edit in either grid.
     ///
     /// The new sub-grid's grid origin sits one voxel below the minimum
     /// corner of the lifted voxels, so that corner is at (1, 1, 1) and the
@@ -434,6 +435,11 @@ impl<C: VoxelWorldConfig> VoxelWorld<'_, '_, C> {
     /// [`LiftError::NoSolid`] when `pick` chose no solid voxel: no sub-grid
     /// spawns and nothing is edited. [`LiftError::NoSuchGrid`] when `source`
     /// names an entity that isn't a live sub-grid of this world.
+    /// [`LiftError::NotLoaded`] when the box takes in a voxel that the
+    /// generator of the world answers
+    /// [`ChunkAnswer::NotYet`](crate::prelude::ChunkAnswer::NotYet) for,
+    /// where no chunk is published: nothing spawns and nothing is edited, so
+    /// a piece the game built there is never split.
     pub fn lift(
         &mut self,
         source: Grid,
@@ -446,7 +452,7 @@ impl<C: VoxelWorldConfig> VoxelWorld<'_, '_, C> {
                 sub_grids: &self.sub_grids,
                 edits: &self.voxel_edits,
                 chunk_map: &self.chunk_map,
-                configuration: &self.configuration.0,
+                generator: &self.generator.generator,
                 handovers: &self.handovers,
                 commands: &mut self.commands,
             },
@@ -457,21 +463,22 @@ impl<C: VoxelWorldConfig> VoxelWorld<'_, '_, C> {
         )
     }
 
-    /// What [`stamp`](Self::stamp) would do with the sub-grid `sub_grid`
-    /// and `target` now, without changing anything: the snapped pose, what
-    /// the snap takes away, and each target position where a solid voxel
-    /// would land on a solid voxel.
+    /// Returns what [`stamp`](Self::stamp) would do with the sub-grid
+    /// `sub_grid` and `target` now, without changing anything: the snapped
+    /// pose, what the snap takes away, and each target position where a
+    /// solid voxel would land on a solid voxel.
     ///
     /// It reads what `stamp` reads, so a game can refuse a stamp that
-    /// overlaps too much or snaps too far, or move the sub-grid to the
-    /// preview's pose first, so the snap doesn't show. An empty sub-grid
+    /// overlaps too much or snaps too far, or move the sub-grid to the pose
+    /// of the preview first, so the snap doesn't show. An empty sub-grid
     /// snaps about its grid origin and overlaps nothing. Its cost grows as
-    /// `stamp`'s does.
+    /// the cost of `stamp` does.
     ///
     /// Returns `None` where `stamp` would refuse: `sub_grid` isn't a live
     /// sub-grid, `target` names an entity that isn't one, `target` is the
-    /// sub-grid or one of its descendants, or either was stamped already and
-    /// that stamp hasn't landed.
+    /// sub-grid or one of its descendants, either was stamped already and
+    /// that stamp hasn't landed, or the sub-grid lands on voxels that aren't
+    /// loaded.
     pub fn stamp_preview(&self, sub_grid: Entity, target: Grid) -> Option<StampPreview> {
         crate::sub_grid::preview(self.stamp_parts(), sub_grid, target)
     }
@@ -525,10 +532,15 @@ impl<C: VoxelWorldConfig> VoxelWorld<'_, '_, C> {
     /// entity that isn't one, [`StampError::IntoItself`] when `target` is
     /// the sub-grid or one of its descendants, and
     /// [`StampError::AlreadyStamped`] when `sub_grid`, or a sub-grid
-    /// `target`, was stamped already and that stamp hasn't landed. Nothing is
-    /// changed. A sub-grid counts as a descendant of the sub-grids above it
-    /// in the hierarchy as it was when last frame's transforms propagated,
-    /// or from the call for one lifted this frame.
+    /// `target`, was stamped already and that stamp hasn't landed.
+    /// [`StampError::NotLoaded`] when a voxel of the sub-grid lands where the
+    /// generator of the world answers
+    /// [`ChunkAnswer::NotYet`](crate::prelude::ChunkAnswer::NotYet) and no
+    /// chunk is published, so `rule` never sees a voxel that isn't there. In
+    /// every case, nothing is changed. A sub-grid counts as a descendant of
+    /// the sub-grids above it in the hierarchy as it was when the transforms
+    /// of the last frame propagated, or from the call for one lifted this
+    /// frame.
     pub fn stamp(
         &mut self,
         sub_grid: Entity,
@@ -545,7 +557,7 @@ impl<C: VoxelWorldConfig> VoxelWorld<'_, '_, C> {
             sub_grids: &self.sub_grids,
             edits: &self.voxel_edits,
             chunk_map: &self.chunk_map,
-            configuration: &self.configuration.0,
+            generator: &self.generator.generator,
             handovers: &self.handovers,
             requests: &self.chunk_requests,
         }
@@ -572,15 +584,15 @@ impl<C: VoxelWorldConfig> VoxelWorld<'_, '_, C> {
         self.chunk_index.chunk_at(voxel_position)
     }
 
-    /// Get the voxel at the given position: its voxel edit if it has one, else
-    /// its voxel in the finest published chunk covering it, else what the
-    /// [fill hint](VoxelWorldConfig::chunk_fill_hint) of its level-0 chunk says.
+    /// Returns the voxel at the given position: its voxel edit if it has one,
+    /// else its voxel in the finest published chunk covering it, else what the
+    /// [fill hint](crate::prelude::VoxelWorldGenerator::fill_hint) of its level-0 chunk says.
     /// The voxel will be `WorldVoxel::Unset` if none of these has a voxel there.
     pub fn get_voxel(&self, position: IVec3) -> WorldVoxel<C::MaterialIndex> {
         voxel_at(
             &self.voxel_edits.reader(),
             &self.chunk_map.get_map(),
-            self.configuration.0.as_ref(),
+            self.generator.generator.as_ref(),
             position,
         )
     }
@@ -597,7 +609,7 @@ impl<C: VoxelWorldConfig> VoxelWorld<'_, '_, C> {
     #[cfg(test)]
     pub(crate) fn level_0_reader(&self) -> crate::level_0_reader::Level0Reader<C> {
         crate::level_0_reader::Level0Reader::new(
-            self.configuration.0.clone(),
+            self.generator.generator.clone(),
             self.voxel_edits.reader(),
             self.chunk_map.get_map(),
         )
@@ -638,15 +650,16 @@ impl<C: VoxelWorldConfig> VoxelWorld<'_, '_, C> {
     ///
     /// Where nothing renders, the reading walks up the column above the voxel.
     /// That happens in such a chunk with no voxels to mesh, and in air that a
-    /// [fill hint](VoxelWorldConfig::chunk_fill_hint) kept from spawning. The
-    /// voxel reads sky light 15 if the walk finds nothing solid within the
-    /// [sky rule](crate::prelude::Sky) of the world, and 0 otherwise. **The
+    /// [fill hint](crate::prelude::VoxelWorldGenerator::fill_hint) kept from
+    /// spawning. The voxel reads sky light 15 if the walk finds nothing solid
+    /// within the [sky rule](crate::prelude::Sky) of the world, and 0
+    /// otherwise. **The
     /// first reading of such a voxel can run the voxel lookups of the world on
     /// the calling thread**: under the default sky rule, up to about 50
     /// lookups, and a lookup closure for each of up to 17 level-0 chunks the
-    /// column passes through. The answer is kept until the next voxel edit or
-    /// [`VoxelWorld::reset_light`]. A chunk of solid voxels reads 0 with no
-    /// walk.
+    /// column passes through. The answer is kept until the next voxel edit,
+    /// invalidation or [`VoxelWorld::set_generator`]. A chunk of solid voxels
+    /// reads 0 with no walk.
     ///
     /// These readings are plausible, not exact:
     ///
@@ -659,8 +672,14 @@ impl<C: VoxelWorldConfig> VoxelWorld<'_, '_, C> {
     /// - The rows of the walk step further apart higher up, so the walk can
     ///   step past a thin roof far above.
     ///
-    /// Returns `None` when the world has no light propagation, or when no
-    /// published chunk or fill hint says what is at the voxel.
+    /// Returns `None` in these cases:
+    ///
+    /// - The world has no light propagation.
+    /// - No published chunk or fill hint says what is at the voxel.
+    /// - The reading walks the column above the voxel, and the generator
+    ///   doesn't have the voxels above it yet. This `None` isn't kept, so a
+    ///   later reading walks again. The reading doesn't ask the generator to
+    ///   load those voxels.
     #[cfg(feature = "light_propagation")]
     pub fn light_at(&self, position: IVec3) -> Option<crate::light::LightLevels> {
         let light = self.light.as_ref()?;
@@ -668,7 +687,7 @@ impl<C: VoxelWorldConfig> VoxelWorld<'_, '_, C> {
             &self.chunk_map.get_read_lock(),
             self.light_work.as_ref()?,
             self.light_route.as_deref(),
-            self.configuration.0.as_ref(),
+            &self.generator.generator,
             &self.voxel_edits,
             position,
         )
@@ -694,6 +713,12 @@ impl<C: VoxelWorldConfig> VoxelWorld<'_, '_, C> {
     /// Until they finish, such chunks show direct sky in the columns that
     /// nothing has proved open or blocked yet.
     ///
+    /// A sky probe or a fill probe over voxels the generator doesn't have yet
+    /// waits for them, and keeps this false until it has run. So does a chunk
+    /// above LOD level 0 whose walk for sky light met such voxels, until it
+    /// has solved its light again. So a loading screen that waits on it waits
+    /// for the generator to load what light needs too.
+    ///
     /// With sky fill on, it is also false in these cases:
     ///
     /// - The sky fill field has work left.
@@ -703,9 +728,13 @@ impl<C: VoxelWorldConfig> VoxelWorld<'_, '_, C> {
     ///
     /// Chunk tasks still running aren't counted, though their light may start
     /// relights once it lands. Chunks above LOD level 0 have no relights to
-    /// wait for, except in two cases that solve them again. A change of
-    /// precision solves them all again. A change to the emissive list solves
-    /// again those holding a material whose entry in the list changed.
+    /// wait for, except in three cases that solve them again:
+    ///
+    /// - A change of precision solves them all again.
+    /// - A change to the emissive list solves again those holding a material
+    ///   whose entry in the list changed.
+    /// - A chunk whose walk for sky light met voxels the generator didn't
+    ///   have solves again once the generator has them.
     ///
     /// Settled doesn't mean exact: light beside a chunk that isn't loaded can
     /// be darker than the truth. A world without light propagation is always
@@ -717,12 +746,14 @@ impl<C: VoxelWorldConfig> VoxelWorld<'_, '_, C> {
             .as_ref()
             .is_some_and(|light| light.reset.load(std::sync::atomic::Ordering::Acquire));
         let edited = self.light.is_some() && self.voxel_edits.has_pending();
+        let switching = self.light.is_some() && self.generator.has_next();
         !reset
             && !edited
+            && !switching
             && self
                 .light_work
                 .as_ref()
-                .is_none_or(|work| work.is_settled())
+                .is_none_or(|work| work.is_settled() && !work.coarse_waits_for_data())
             && self
                 .sky_probes
                 .as_ref()
@@ -730,50 +761,48 @@ impl<C: VoxelWorldConfig> VoxelWorld<'_, '_, C> {
             && self.sky_fill.as_ref().is_none_or(|fill| fill.is_settled())
     }
 
-    /// Forgets what the world's light knows about the voxels it looked up,
-    /// and relights every chunk.
+    /// Replaces the generator of the world with `generator`, and regenerates
+    /// every chunk of the world from it.
     ///
-    /// Call it after changing what the world's voxel lookups return, for
-    /// example after loading another save into the same world. Sky light
-    /// remembers which columns of the chunk positions it has seen hold a
-    /// solid voxel, and assumes lookups return the same voxels every time, so
-    /// without this, chunks would go on reading the old voxels' shadows.
+    /// A game calls it to switch to another level at runtime, or to a new
+    /// seed. The world installs `generator` at the start of the next run of
+    /// the chunk lifecycle, in [`VoxelWorldSet`]. It calls
+    /// [`attach`](VoxelWorldGenerator::attach) of `generator` on the main
+    /// thread first, before any chunk task or light task reads it. When it is
+    /// called more than once before then, the last generator wins, and the
+    /// others are dropped without being attached.
     ///
-    /// Spawned chunks keep the voxels they have, and their light follows
-    /// those voxels; chunks spawned later read the new lookups.
-    /// [`VoxelWorld::regenerate_chunks`] makes spawned chunks read them too,
-    /// and calls this itself. Light settles again over the next frames, as
-    /// [`VoxelWorld::light_is_settled`] tells. Voxel edits need no reset:
-    /// they relight on their own. Does nothing in a world without light
-    /// propagation.
-    #[cfg(feature = "light_propagation")]
-    pub fn reset_light(&mut self) {
-        if let Some(light) = self.light.as_ref() {
-            light.walks.lock().unwrap().clear();
-            light
-                .reset
-                .store(true, std::sync::atomic::Ordering::Release);
-        }
-    }
-
-    /// Regenerates every spawned chunk: its next chunk task looks up all of
-    /// its voxels again through the world's voxel lookup, and shows the voxel
-    /// edits over them.
+    /// The switch is an invalidation of
+    /// [`VoxelRange::EVERYTHING`](crate::prelude::VoxelRange::EVERYTHING), as
+    /// described on
+    /// [`take_invalidations`](VoxelWorldGenerator::take_invalidations):
     ///
-    /// Call it after changing what the world's voxel lookups return, for
-    /// example after switching to a new seed. Chunks keep their entities,
-    /// their components and their meshes until the new voxels are published,
-    /// and voxel edits stay. A chunk whose task is running publishes that
-    /// task's voxels first, then regenerates in the task that follows. The
-    /// request is picked up at the start of the next run of the chunk
-    /// lifecycle, in [`VoxelWorldSet`].
+    /// - Every spawned chunk regenerates, at every LOD level. A chunk keeps
+    ///   showing its old mesh until its new voxels arrive.
+    /// - Voxel edits stay, with their edit sequences, and nothing is sent to
+    ///   other worlds.
+    /// - With light propagation, light resets once, and settles again over
+    ///   the next frames, as
+    #[cfg_attr(
+        feature = "light_propagation",
+        doc = "  [`VoxelWorld::light_is_settled`]"
+    )]
+    #[cfg_attr(
+        not(feature = "light_propagation"),
+        doc = "  `VoxelWorld::light_is_settled`"
+    )]
+    ///   tells.
     ///
-    /// With the `light_propagation` feature it also calls `reset_light`, so
-    /// light follows the new voxels.
-    pub fn regenerate_chunks(&mut self) {
-        self.chunk_requests.regenerate(IVec3::MIN, IVec3::MAX);
-        #[cfg(feature = "light_propagation")]
-        self.reset_light();
+    /// The old generator is dropped, with any range it changed but hadn't
+    /// reported yet. Chunks that wait for data, and light that waits for
+    /// voxels, are asked of `generator`, which gets the whole wanted list in
+    /// its next [`want`](VoxelWorldGenerator::want). The chunks of sub-grids
+    /// don't read the generator, so they are left alone.
+    pub fn set_generator(
+        &mut self,
+        generator: impl VoxelWorldGenerator<C::MaterialIndex>,
+    ) {
+        self.generator.set(Box::new(generator));
     }
 
     /// Gives the world the set of material looks `looks`, in place of the
@@ -952,10 +981,10 @@ impl<C: VoxelWorldConfig> VoxelWorld<'_, '_, C> {
     ) -> Arc<dyn Fn(IVec3) -> WorldVoxel<C::MaterialIndex> + Send + Sync> {
         let voxel_edits = self.voxel_edits.reader();
         let chunk_map = self.chunk_map.get_map();
-        let configuration = self.configuration.0.clone();
+        let generator = self.generator.generator.clone();
 
         Arc::new(move |position| {
-            voxel_at(&voxel_edits, &chunk_map, configuration.as_ref(), position)
+            voxel_at(&voxel_edits, &chunk_map, generator.as_ref(), position)
         })
     }
 
@@ -1137,15 +1166,15 @@ pub fn get_chunk_voxel_position(position: IVec3) -> (IVec3, UVec3) {
     (chunk_position, voxel_position)
 }
 
-/// The voxel at `position`: its voxel edit if it has one, else its voxel in the
-/// published data of the finest chunk covering it, else the voxel the fill hint
-/// of its level-0 chunk says is everywhere in it.
-pub(crate) fn voxel_at<C: VoxelWorldConfig>(
-    voxel_edits: &VoxelEditReader<C::MaterialIndex>,
-    chunk_map: &RwLock<ChunkMapData<C::MaterialIndex>>,
-    configuration: &C,
+/// Returns the voxel at `position`: its voxel edit if it has one, else its
+/// voxel in the published data of the finest chunk covering it, else the
+/// voxel the fill hint of its level-0 chunk says is everywhere in it.
+pub(crate) fn voxel_at<I: std::hash::Hash + Copy + PartialEq + 'static>(
+    voxel_edits: &VoxelEditReader<I>,
+    chunk_map: &RwLock<ChunkMapData<I>>,
+    generator: &dyn VoxelWorldGenerator<I>,
     position: IVec3,
-) -> WorldVoxel<C::MaterialIndex> {
+) -> WorldVoxel<I> {
     if let Some(voxel) = edit_step(voxel_edits, position) {
         return voxel;
     }
@@ -1155,8 +1184,6 @@ pub(crate) fn voxel_at<C: VoxelWorldConfig>(
         .finest_covering(position)
         .and_then(|chunk_data| chunk_data.get_voxel_at_world_position(position));
     published
-        .or_else(|| {
-            hint_step(configuration.chunk_fill_hint(ChunkKey::containing(position, 0)))
-        })
+        .or_else(|| hint_step(generator.fill_hint(ChunkKey::containing(position, 0))))
         .unwrap_or(WorldVoxel::Unset)
 }

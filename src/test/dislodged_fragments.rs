@@ -4,7 +4,9 @@
 use bevy::ecs::system::RunSystemOnce;
 use bevy::prelude::*;
 
-use super::{chunk_data, chunk_status, spawn_camera, test_plugins, update_until};
+use super::{
+    chunk_data, chunk_status, spawn_camera, test_plugins, update_until, LiveValue,
+};
 use crate::dislodged_fragments::FragmentChecks;
 use crate::grid_bench::fragment_stats;
 use crate::prelude::*;
@@ -31,14 +33,17 @@ fn within((min, max): (IVec3, IVec3), position: IVec3) -> bool {
 /// Stone ground below y = 0, with a stone cliff on it and a stone shelf
 /// sticking out of the cliff high above the ground: an overhang.
 ///
-/// With `no_cliff`, the shelf floats with nothing under or beside it. With
-/// `iced`, the shelf's root is ice but for two stone voxels, at its lowest
-/// corners against the cliff. With `translucent_ice`, ice is a blended
+/// With `no_cliff`, the shelf floats with nothing under or beside it. The
+/// generator reads `no_cliff` for each chunk, so a test can take the cliff
+/// away after the world has started.
+///
+/// With `iced`, the root of the shelf is ice but for two stone voxels, at its
+/// lowest corners against the cliff. With `translucent_ice`, ice is a blended
 /// translucent material.
 #[derive(Resource, Clone, Default)]
 struct CliffWorld {
     detection: Option<FragmentDetection<u8>>,
-    no_cliff: bool,
+    no_cliff: LiveValue<bool>,
     iced: bool,
     translucent_ice: bool,
 }
@@ -51,11 +56,13 @@ impl CliffWorld {
         }
     }
 
-    fn voxel(&self, position: IVec3) -> WorldVoxel {
+    /// Returns the voxel at `position`, leaving out the cliff when `no_cliff`
+    /// is true.
+    fn voxel(&self, no_cliff: bool, position: IVec3) -> WorldVoxel {
         let iced_root = self.iced
             && within(SHELF_ROOT, position)
             && !(position.y == 8 && (position.z == 0 || position.z == 3));
-        if position.y < 0 || (!self.no_cliff && within(CLIFF, position)) {
+        if position.y < 0 || (!no_cliff && within(CLIFF, position)) {
             WorldVoxel::Solid(STONE)
         } else if iced_root {
             WorldVoxel::Solid(ICE)
@@ -79,11 +86,12 @@ impl VoxelWorldConfig for CliffWorld {
         ChunkDespawnStrategy::FarAway
     }
 
-    fn voxel_lookup_delegate(&self) -> VoxelLookupDelegate<Self::MaterialIndex> {
+    fn generator(&self) -> impl VoxelWorldGenerator<Self::MaterialIndex> {
         let world = self.clone();
-        Box::new(move |_, _, _| {
+        generator_fn(move |_| {
             let world = world.clone();
-            Box::new(move |position, _| world.voxel(position))
+            let no_cliff = world.no_cliff.get();
+            move |position| world.voxel(no_cliff, position)
         })
     }
 
@@ -331,7 +339,7 @@ fn an_applied_delta_carrying_a_cut_dislodges_nothing() {
 fn forgetting_the_edits_holding_up_a_piece_dislodges_nothing() {
     // The shelf floats, held up by a pillar of edits.
     let mut app = fragments_app(CliffWorld {
-        no_cliff: true,
+        no_cliff: LiveValue::new(true),
         ..CliffWorld::detecting()
     });
     edit(&mut app, |voxel_world| {
@@ -352,8 +360,8 @@ fn regenerating_chunks_without_a_pieces_support_dislodges_nothing() {
     let mut app = loaded_fragments_app(CliffWorld::detecting());
 
     // The generator now makes no cliff, so the shelf floats.
-    app.world_mut().resource_mut::<CliffWorld>().no_cliff = true;
-    edit(&mut app, |voxel_world| voxel_world.regenerate_chunks());
+    app.world().resource::<CliffWorld>().no_cliff.set(true);
+    super::regenerate_from_config::<CliffWorld>(&mut app);
     update_until(&mut app, "the cliff's chunk to regenerate", |app| {
         chunk_data::<CliffWorld>(app, IVec3::ZERO).is_some_and(|data| {
             data.get_voxel_at_world_position(IVec3::new(1, 5, 1)) == Some(WorldVoxel::Air)

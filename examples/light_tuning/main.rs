@@ -99,10 +99,21 @@ impl VoxelWorldConfig for TuningWorld {
     type MaterialIndex = u8;
     type ChunkUserBundle = ();
 
-    fn voxel_lookup_delegate(&self) -> VoxelLookupDelegate<Self::MaterialIndex> {
-        Box::new(|_, _, _| {
+    // Everything lies between y = 0 and y = 160, with rock below and air
+    // above, so neither needs chunks spawned.
+    fn generator(&self) -> impl VoxelWorldGenerator<Self::MaterialIndex> {
+        generator_fn(|_key| {
             let mut scene = Scene::default();
-            Box::new(move |position, _| scene.voxel(position))
+            move |position| scene.voxel(position)
+        })
+        .with_fill_hint(|key| {
+            if key.position.y + key.extent() <= 0 {
+                FillHint::Uniform(WorldVoxel::Solid(scene::STONE))
+            } else if key.position.y >= 5 {
+                FillHint::Uniform(WorldVoxel::Air)
+            } else {
+                FillHint::Unknown
+            }
         })
     }
 
@@ -115,18 +126,6 @@ impl VoxelWorldConfig for TuningWorld {
 
     fn chunk_despawn_strategy(&self) -> ChunkDespawnStrategy {
         ChunkDespawnStrategy::FarAway
-    }
-
-    // Everything lies between y = 0 and y = 160, with rock below and air
-    // above, so neither needs chunks spawned.
-    fn chunk_fill_hint(&self, key: ChunkKey) -> FillHint {
-        if key.position.y + key.extent() <= 0 {
-            FillHint::Uniform(WorldVoxel::Solid(scene::STONE))
-        } else if key.position.y >= 5 {
-            FillHint::Uniform(WorldVoxel::Air)
-        } else {
-            FillHint::Unknown
-        }
     }
 
     fn texture_index_mapper(

@@ -18,6 +18,7 @@ use crate::voxel_world::{raycast::trace, voxel_at, VoxelWorld};
 use crate::{
     chunk_map::{ChunkMap, ChunkMapData},
     configuration::VoxelWorldConfig,
+    generator::SharedGenerator,
     grid::GridId,
     sub_grid::{solid_at, Grid},
     voxel::WorldVoxel,
@@ -189,7 +190,7 @@ impl<C: VoxelWorldConfig> VoxelWorld<'_, '_, C> {
         WorldRay {
             edits: self.voxel_edits.reader(),
             chunk_map: self.chunk_map.get_map(),
-            configuration: self.configuration.0.clone(),
+            generator: self.generator.generator.clone(),
         }
     }
 }
@@ -198,7 +199,7 @@ impl<C: VoxelWorldConfig> VoxelWorld<'_, '_, C> {
 struct WorldRay<C: VoxelWorldConfig> {
     edits: VoxelEditReader<C::MaterialIndex>,
     chunk_map: Arc<RwLock<ChunkMapData<C::MaterialIndex>>>,
-    configuration: Arc<C>,
+    generator: SharedGenerator<C::MaterialIndex>,
 }
 
 impl<C: VoxelWorldConfig> WorldRay<C> {
@@ -223,7 +224,7 @@ impl<C: VoxelWorldConfig> WorldRay<C> {
                 voxel_at(
                     &self.edits,
                     &self.chunk_map,
-                    self.configuration.as_ref(),
+                    self.generator.as_ref(),
                     position,
                 )
             },

@@ -13,6 +13,7 @@ use std::{
 
 use crate::{
     blended_order::{self, BlendedTriangles, FirstSort, SortCamera},
+    generator::MeshLookup,
     grid::{GridId, GridKey},
     material_table::{MaterialLookup, MaterialTable, Seen},
     mesh_cache::WeakMeshMap,
@@ -26,8 +27,7 @@ use crate::{
     voxel_edits::ChunkEdits,
 };
 
-// The size of a chunk in voxels
-// TODO: implement a way to change this though the configuration
+/// The length of a chunk edge in voxels.
 pub const CHUNK_SIZE_U: u32 = 32;
 pub const CHUNK_SIZE_I: i32 = CHUNK_SIZE_U as i32;
 pub const CHUNK_SIZE_F: f32 = CHUNK_SIZE_U as f32;
@@ -260,6 +260,9 @@ pub struct ChunkData<I> {
     pub(crate) key: ChunkKey,
     pub(crate) voxels: Option<VoxelArray<I>>,
     pub(crate) voxels_hash: u64,
+    /// Sparse (padded cell index, drop in level-0 voxels) pairs. Retained
+    /// with the samples for edits and remeshes, separate from light data.
+    pub(crate) lowered_tops: Option<Arc<[(u16, u16)]>>,
     pub(crate) is_full: bool,
     pub(crate) is_empty: bool,
     /// Whether every voxel of the chunk, padding included, is opaque. A
@@ -286,6 +289,7 @@ impl<I: Hash + Copy + PartialEq> ChunkData<I> {
             key: ChunkKey::new(IVec3::ZERO, 0),
             voxels: None,
             voxels_hash: 0,
+            lowered_tops: None,
             is_full: false,
             is_empty: true,
             all_opaque: false,
@@ -312,8 +316,8 @@ impl<I: Hash + Copy + PartialEq> ChunkData<I> {
         self.mesh_shape
     }
 
-    /// Hashes the voxels, their shapes and the LOD level, which together decide
-    /// the chunk's mesh.
+    /// Hashes the voxels, their shapes and the LOD level. The mesh cache
+    /// also accounts for partial liquid cells separately.
     pub(crate) fn generate_hash(&mut self) {
         if let Some(voxels) = &self.voxels {
             let mut hasher = FixedHasher.build_hasher();
@@ -905,7 +909,9 @@ where
     _marker: PhantomData<C>,
 }
 
-impl<C: VoxelWorldConfig + Send + Sync + 'static, I: Hash + Copy + Eq> ChunkTask<C, I> {
+impl<C: VoxelWorldConfig + Send + Sync + 'static, I: Hash + Copy + Eq + 'static>
+    ChunkTask<C, I>
+{
     pub fn new(
         entity: Entity,
         key: ChunkKey,
@@ -958,6 +964,72 @@ impl<C: VoxelWorldConfig + Send + Sync + 'static, I: Hash + Copy + Eq> ChunkTask
         }
     }
 
+    /// Keep a liquid's top with the sample that won the lookup. An edit
+    /// overrides the generated height even if it uses the same material.
+    pub(crate) fn generate_mesh_data(
+        &mut self,
+        lookup: MeshLookup<I>,
+        previous: Option<ChunkData<I>>,
+        materials: &MaterialTable<I>,
+    ) {
+        let edge = PADDED_CHUNK_SIZE as i32;
+        let origin = self.key.min_voxel();
+        let step = self.key.extent();
+        let mut tops = Vec::new();
+        if let Some(old) = previous
+            .as_ref()
+            .filter(|data| data.data_shape == self.chunk_data.data_shape)
+            .and_then(|data| data.lowered_tops.as_ref())
+        {
+            for &(index, drop) in old.iter() {
+                let i = i32::from(index);
+                let cell = IVec3::new(i % edge, i / edge % edge, i / (edge * edge));
+                if self
+                    .edits
+                    .get(origin + (cell - IVec3::ONE) * step)
+                    .is_none()
+                {
+                    tops.push((index, drop));
+                }
+            }
+        }
+        let reused = !tops.is_empty();
+        match lookup {
+            MeshLookup::Cubes(mut f) => {
+                self.generate(move |p, _| f(p), previous, materials)
+            }
+            MeshLookup::LoweredTops(mut f) => self.generate(
+                |p, _| {
+                    let (voxel, drop) = f(p);
+                    if drop != 0 && i32::from(drop) < step && voxel.is_solid() {
+                        let cell = (p - origin) / step + IVec3::ONE;
+                        let index = cell.x + edge * (cell.y + edge * cell.z);
+                        tops.push((index as u16, drop));
+                    }
+                    voxel
+                },
+                previous,
+                materials,
+            ),
+        }
+        if !tops.is_empty() {
+            if reused {
+                tops.sort_unstable();
+            }
+            self.chunk_data.lowered_tops = Some(tops.into());
+            self.hash_tops();
+        }
+    }
+
+    fn hash_tops(&mut self) {
+        if let Some(tops) = &self.chunk_data.lowered_tops {
+            let mut hasher = FixedHasher.build_hasher();
+            self.mesh_hash.hash(&mut hasher);
+            tops.hash(&mut hasher);
+            self.mesh_hash = hasher.finish();
+        }
+    }
+
     /// Generate voxel data for the chunk. The task's edits are first checked, then
     /// the chunk's previous data, if it has any, and where neither has a voxel the
     /// `voxel_data_fn` is called to get data from the consumer.
@@ -970,7 +1042,7 @@ impl<C: VoxelWorldConfig + Send + Sync + 'static, I: Hash + Copy + Eq> ChunkTask
         previous_data: Option<ChunkData<I>>,
         materials: &MaterialTable<I>,
     ) where
-        F: FnMut(IVec3, Option<WorldVoxel<I>>) -> WorldVoxel<I> + Send + 'static,
+        F: FnMut(IVec3, Option<WorldVoxel<I>>) -> WorldVoxel<I>,
     {
         #[cfg(feature = "trace")]
         let _span = bevy::log::info_span!("generate_chunk").entered();
@@ -1063,6 +1135,7 @@ impl<C: VoxelWorldConfig + Send + Sync + 'static, I: Hash + Copy + Eq> ChunkTask
         self.chunk_data = published;
         self.remeshes = true;
         self.hash_for(materials);
+        self.hash_tops();
     }
 
     /// Notes whether the chunk is meshed although it keeps no voxels, and
@@ -1151,6 +1224,7 @@ impl<C: VoxelWorldConfig + Send + Sync + 'static, I: Hash + Copy + Eq> ChunkTask
         };
         let (meshes, user_bundle) = chunk_meshing_fn(MeshingInput {
             voxels,
+            lowered_tops: self.chunk_data.lowered_tops.clone(),
             data_shape: self.chunk_data.data_shape,
             mesh_shape: self.chunk_data.mesh_shape,
             lod_level: self.key.lod_level,
@@ -1463,6 +1537,47 @@ mod tests {
         );
         task.generate(voxel_at, None, &materials);
         task.chunk_data
+    }
+
+    #[test]
+    fn lowered_tops_distinguish_cached_meshes_and_survive_remeshing() {
+        let world = World {
+            translucent: vec![(GLASS, crate::prelude::Translucency::blended())],
+        };
+        let materials = MaterialTable::of_config(&world, 0);
+        let key = ChunkKey::new(IVec3::ZERO, 2);
+        let shape = UVec3::splat(PADDED_CHUNK_SIZE);
+        let edits = crate::voxel_edits::VoxelEdits::<World, u8>::default();
+        let generate = |drop, previous| {
+            let mut task = ChunkTask::<World, u8>::new(
+                Entity::PLACEHOLDER,
+                key,
+                shape,
+                shape,
+                edits.chunk_edits(key, padding_depth(shape, 2)),
+                FillHint::Unknown,
+            );
+            task.generate_mesh_data(
+                MeshLookup::LoweredTops(Box::new(move |p| {
+                    if p.y == 0 {
+                        (WorldVoxel::Solid(GLASS), drop)
+                    } else {
+                        (WorldVoxel::Air, 0)
+                    }
+                })),
+                previous,
+                &materials,
+            );
+            task
+        };
+        let low = generate(3, None);
+        let mut high = generate(1, None);
+        assert_eq!(low.chunk_data.voxels_hash(), high.chunk_data.voxels_hash());
+        assert_ne!(low.mesh_key(), high.mesh_key());
+        let reused = generate(0, Some(low.chunk_data.clone()));
+        assert_eq!(low.mesh_key(), reused.mesh_key());
+        high.remesh(reused.chunk_data, &materials);
+        assert_eq!(low.mesh_key(), high.mesh_key());
     }
 
     /// Whether the chunk is full, empty, every voxel opaque, and no voxel

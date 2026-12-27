@@ -37,9 +37,9 @@ impl VoxelWorldConfig for PaneWorld {
         2
     }
 
-    fn voxel_lookup_delegate(&self) -> VoxelLookupDelegate<Self::MaterialIndex> {
-        Box::new(|_, _, _| {
-            Box::new(|p, _| {
+    fn generator(&self) -> impl VoxelWorldGenerator<Self::MaterialIndex> {
+        generator_fn(|_key| {
+            |p: IVec3| {
                 let inside = (4..28).contains(&p.x)
                     && (4..28).contains(&p.z)
                     && (1..10).contains(&p.y);
@@ -57,7 +57,7 @@ impl VoxelWorldConfig for PaneWorld {
                 } else {
                     WorldVoxel::Air
                 }
-            })
+            }
         })
     }
 

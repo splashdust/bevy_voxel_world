@@ -101,21 +101,20 @@ impl VoxelWorldConfig for BlockWorld {
         ChunkDespawnStrategy::FarAway
     }
 
-    fn voxel_lookup_delegate(&self) -> VoxelLookupDelegate<Self::MaterialIndex> {
-        let world = self.clone();
-        Box::new(move |_, _, _| {
+    fn generator(&self) -> impl VoxelWorldGenerator<Self::MaterialIndex> {
+        let (world, hints) = (self.clone(), self.clone());
+        generator_fn(move |_key| {
             let world = world.clone();
-            Box::new(move |position, _| world.voxel(position))
+            move |position| world.voxel(position)
         })
-    }
-
-    fn chunk_fill_hint(&self, key: ChunkKey) -> FillHint<u8> {
-        let in_block = (-3..=-2).contains(&self.along_view(key.position));
-        if self.hinted && key.lod_level == 0 && in_block {
-            FillHint::Uniform(WorldVoxel::Solid(self.material))
-        } else {
-            FillHint::Unknown
-        }
+        .with_fill_hint(move |key| {
+            let in_block = (-3..=-2).contains(&hints.along_view(key.position));
+            if hints.hinted && key.lod_level == 0 && in_block {
+                FillHint::Uniform(WorldVoxel::Solid(hints.material))
+            } else {
+                FillHint::Unknown
+            }
+        })
     }
 
     fn translucent_materials(&self) -> Vec<(u8, Translucency)> {

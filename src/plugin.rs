@@ -15,6 +15,7 @@ use crate::{
     chunk_lifecycle::ChunkLifecycle,
     configuration::{DefaultWorld, VoxelWorldConfig},
     edits::EditsCommitted,
+    generator::WorldGenerator,
     material_table::{DrawnLooks, UntexturedImages, WorldMaterials},
     meshing::FaceGroup,
     translucency::TranslucentLook,
@@ -757,10 +758,12 @@ where
                 PreStartup,
                 (
                     ConfigCopy::<C>::follow,
+                    WorldGenerator::<C>::install,
                     WorldMaterials::<C>::follow,
                     WorldMaterials::<C>::find_oit_support,
                     Internals::<C>::setup,
-                ),
+                )
+                    .chain(),
             )
             .insert_resource(SpawnMeshes::<C>::new(self.spawn_meshes))
             .add_systems(
@@ -772,6 +775,9 @@ where
                     WorldMaterials::<C>::take_looks,
                     ChunkLifecycle::<C>::forget_despawned_chunks,
                     Internals::<C>::commit_voxel_edits,
+                    WorldGenerator::<C>::switch
+                        .run_if(|generator: Res<WorldGenerator<C>>| generator.has_next()),
+                    WorldGenerator::<C>::take_invalidations,
                     // Finished tasks are published before the chunks are streamed, so
                     // spawning rays see this frame's results, and before tasks start,
                     // so a chunk whose task finished gets its follow-up task, and the
@@ -797,6 +803,12 @@ where
                         .chain(),
                 )
                     .chain_ignore_deferred()
+                    .in_set(VoxelWorldSet::<C>::default()),
+            )
+            .add_systems(
+                PreUpdate,
+                WorldGenerator::<C>::hand_over_wanted_and_reach
+                    .after(ChunkLifecycle::<C>::start_chunk_tasks)
                     .in_set(VoxelWorldSet::<C>::default()),
             )
             .add_message::<ChunkWillSpawn<C>>()

@@ -63,13 +63,14 @@ impl VoxelWorldConfig for ReaderWorld {
         ChunkDespawnStrategy::FarAway
     }
 
-    fn voxel_lookup_delegate(&self) -> VoxelLookupDelegate<Self::MaterialIndex> {
+    fn generator(&self) -> impl VoxelWorldGenerator<Self::MaterialIndex> {
         let (material, lookups, stripes) =
             (self.material.clone(), self.lookups.clone(), self.stripes);
-        Box::new(move |_, _, _| {
+        let hints = self.hints.clone();
+        generator_fn(move |_| {
             lookups.fetch_add(1, Ordering::Relaxed);
             let material = material.clone();
-            Box::new(move |position, _| {
+            move |position: IVec3| {
                 let striped =
                     !stripes || position.y < -40 || position.x.rem_euclid(2) == 1;
                 let ground = position.y < 0 && striped;
@@ -78,17 +79,16 @@ impl VoxelWorldConfig for ReaderWorld {
                 } else {
                     WorldVoxel::Air
                 }
-            })
+            }
         })
-    }
-
-    fn chunk_fill_hint(&self, key: ChunkKey) -> FillHint<Self::MaterialIndex> {
-        self.hints.fetch_add(1, Ordering::Relaxed);
-        if key == ChunkKey::new(HINTED, 0) {
-            FillHint::Uniform(HINTED_VOXEL)
-        } else {
-            FillHint::Unknown
-        }
+        .with_fill_hint(move |key| {
+            hints.fetch_add(1, Ordering::Relaxed);
+            if key == ChunkKey::new(HINTED, 0) {
+                FillHint::Uniform(HINTED_VOXEL)
+            } else {
+                FillHint::Unknown
+            }
+        })
     }
 
     fn chunk_lod(
@@ -131,7 +131,7 @@ fn read(app: &mut App, positions: &[IVec3]) -> Vec<WorldVoxel> {
             let mut reader = voxel_world.level_0_reader();
             positions
                 .iter()
-                .map(|p| reader.read(*p))
+                .map(|p| reader.read(*p).unwrap())
                 .collect::<Vec<_>>()
         })
         .unwrap()
@@ -189,7 +189,7 @@ fn a_position_far_beyond_the_spawning_distance_reads_the_generator() {
         .world_mut()
         .run_system_once(|voxel_world: VoxelWorld<ReaderWorld>| {
             let mut reader = voxel_world.level_0_reader();
-            (reader.read(FAR), voxel_world.get_voxel(FAR))
+            (reader.read(FAR).unwrap(), voxel_world.get_voxel(FAR))
         })
         .unwrap();
     assert_eq!(read, WorldVoxel::Solid(1));
@@ -215,7 +215,10 @@ fn a_position_only_a_coarse_chunk_covers_reads_the_generators_level_0_voxel() {
         .world_mut()
         .run_system_once(move |voxel_world: VoxelWorld<ReaderWorld>| {
             let mut reader = voxel_world.level_0_reader();
-            (reader.read(striped), voxel_world.get_voxel(striped))
+            (
+                reader.read(striped).unwrap(),
+                voxel_world.get_voxel(striped),
+            )
         })
         .unwrap();
     assert_eq!(read, WorldVoxel::Solid(1));

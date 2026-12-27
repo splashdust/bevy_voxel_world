@@ -36,7 +36,7 @@ fn filled() -> LightPropagation {
 }
 
 /// [`filled`] with sky fill under `fill`.
-fn filled_with(fill: &SkyFill) -> LightPropagation {
+pub(super) fn filled_with(fill: &SkyFill) -> LightPropagation {
     LightPropagation {
         sky_fill: Some(fill.clone()),
         ..filled()
@@ -44,12 +44,12 @@ fn filled_with(fill: &SkyFill) -> LightPropagation {
 }
 
 /// Paths with its defaults.
-fn paths() -> SkyFill {
+pub(super) fn paths() -> SkyFill {
     SkyFill::Paths(PathFill::default())
 }
 
 /// Sky openness with its defaults.
-fn openness() -> SkyFill {
+pub(super) fn openness() -> SkyFill {
     SkyFill::Openness(OpenFill::default())
 }
 
@@ -254,7 +254,7 @@ fn reference_of(
 /// Fails unless every voxel of `chunks` in `app`, a world of `scene` with
 /// `light`, reads the reference's sky light, with the positions the field
 /// knows known to the reference.
-fn assert_matches_reference(
+pub(super) fn assert_matches_reference(
     app: &mut App,
     chunks: &[IVec3],
     scene: impl Fn(IVec3) -> WorldVoxel,
@@ -317,7 +317,7 @@ fn island_world(fill: &SkyFill) -> LampWorld {
 /// Stone below y = 0 and air above, with an island of stone 8 voxels thick
 /// at y = 72 to 80, from -8 to 24 along x and z: high above the ground and
 /// narrow, so the ground under it sees most of the sky.
-fn high_narrow_island(p: IVec3) -> WorldVoxel {
+pub(super) fn high_narrow_island(p: IVec3) -> WorldVoxel {
     let island =
         (72..80).contains(&p.y) && (-8..24).contains(&p.x) && (-8..24).contains(&p.z);
     if p.y < 0 || island {
@@ -327,7 +327,7 @@ fn high_narrow_island(p: IVec3) -> WorldVoxel {
     }
 }
 
-fn high_island_world(fill: &SkyFill) -> LampWorld {
+pub(super) fn high_island_world(fill: &SkyFill) -> LampWorld {
     LampWorld {
         scene: Arc::new(high_narrow_island),
         light: Some(filled_with(fill)),
@@ -337,7 +337,7 @@ fn high_island_world(fill: &SkyFill) -> LampWorld {
 }
 
 /// The middle of the ground under [`high_narrow_island`].
-const UNDER_HIGH_ISLAND: IVec3 = IVec3::new(8, 0, 8);
+pub(super) const UNDER_HIGH_ISLAND: IVec3 = IVec3::new(8, 0, 8);
 
 #[test]
 fn a_high_floating_island_under_sky_openness_leaves_no_straight_down_shade_where_most_of_the_sky_is_in_view(
@@ -584,20 +584,16 @@ fn arrival_order_changes_no_settled_fill_and_no_reading_is_brighter_than_the_ref
     }
 }
 
-fn light_reads_the_same_after_reset_light_rebuilds_the_record_and_the_field(
+fn light_reads_the_same_after_a_new_generator_rebuilds_the_record_and_the_field(
     fill: SkyFill,
 ) {
     let mut app = settled(island_world(&fill));
     let before = sky_of(&mut app, &AROUND_ISLAND);
     assert!(before.iter().any(|(_, sky)| *sky > 0.0 && *sky < 15.0));
 
-    app.world_mut()
-        .run_system_once(|mut voxel_world: VoxelWorld<LampWorld>| {
-            voxel_world.reset_light()
-        })
-        .unwrap();
+    crate::test::regenerate_from_config::<LampWorld>(&mut app);
     assert!(!light_is_settled(&mut app));
-    settle(&mut app, "light to settle after reset_light");
+    settle(&mut app, "light to settle after the new generator");
     assert!(sky_of(&mut app, &AROUND_ISLAND) == before);
 }
 
@@ -911,7 +907,7 @@ once_per_model!(
     faces_on_chunk_boundaries_under_a_floating_island_match_the_reference,
     faces_on_chunk_boundaries_under_a_low_slab_match_the_reference,
     arrival_order_changes_no_settled_fill_and_no_reading_is_brighter_than_the_reference,
-    light_reads_the_same_after_reset_light_rebuilds_the_record_and_the_field,
+    light_reads_the_same_after_a_new_generator_rebuilds_the_record_and_the_field,
     a_cell_a_model_marks_as_direct_sky_reads_15,
     a_minimal_world_reads_the_same_light_as_a_shown_one_through_streaming_fill_and_a_settings_change,
     turning_sky_fill_off_and_on_at_runtime_relights_to_match_the_reference,

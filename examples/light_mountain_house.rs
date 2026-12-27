@@ -792,11 +792,30 @@ impl VoxelWorldConfig for MountainWorld {
 
     // Light asks for the voxels of a position more than once, so the scene is a
     // pure function of position.
-    fn voxel_lookup_delegate(&self) -> VoxelLookupDelegate<Self::MaterialIndex> {
-        Box::new(|_, _, _| {
+    //
+    // Everything lies between y = 0 and y = 224, with rock below and air above,
+    // so the fill hints let spawning rays skip the chunks outside it. In the
+    // browser, the world also ends outside `BROWSER_CHUNKS`.
+    fn generator(&self) -> impl VoxelWorldGenerator<Self::MaterialIndex> {
+        generator_fn(|_key| {
             let terrain = Terrain::new();
             let mut columns = HashMap::new();
-            Box::new(move |position, _| scene_voxel(&terrain, &mut columns, position))
+            move |position| scene_voxel(&terrain, &mut columns, position)
+        })
+        .with_fill_hint(|key| {
+            let (min, max) = BROWSER_CHUNKS;
+            let column = key.position.xz();
+            let outside =
+                column.cmpgt(max).any() || (column + key.extent()).cmple(min).any();
+            if IN_BROWSER && outside {
+                FillHint::Uniform(WorldVoxel::Air)
+            } else if key.position.y + key.extent() <= 0 {
+                FillHint::Uniform(WorldVoxel::Solid(STONE))
+            } else if key.position.y >= 7 {
+                FillHint::Uniform(WorldVoxel::Air)
+            } else {
+                FillHint::Unknown
+            }
         })
     }
 
@@ -819,25 +838,6 @@ impl VoxelWorldConfig for MountainWorld {
             1
         } else {
             usize::MAX
-        }
-    }
-
-    // Everything lies between y = 0 and y = 224, with rock below and air above,
-    // so spawning rays need not spawn chunks outside it.
-    //
-    // In the browser, the world also ends outside `BROWSER_CHUNKS`.
-    fn chunk_fill_hint(&self, key: ChunkKey) -> FillHint {
-        let (min, max) = BROWSER_CHUNKS;
-        let column = key.position.xz();
-        let outside = column.cmpgt(max).any() || (column + key.extent()).cmple(min).any();
-        if IN_BROWSER && outside {
-            FillHint::Uniform(WorldVoxel::Air)
-        } else if key.position.y + key.extent() <= 0 {
-            FillHint::Uniform(WorldVoxel::Solid(STONE))
-        } else if key.position.y >= 7 {
-            FillHint::Uniform(WorldVoxel::Air)
-        } else {
-            FillHint::Unknown
         }
     }
 

@@ -52,8 +52,8 @@ impl VoxelWorldConfig for MainWorld {
         25
     }
 
-    fn voxel_lookup_delegate(&self) -> VoxelLookupDelegate<Self::MaterialIndex> {
-        Box::new(move |_chunk_pos, _lod, _previous| get_voxel_fn())
+    fn generator(&self) -> impl VoxelWorldGenerator<Self::MaterialIndex> {
+        generator_fn(|_key| get_voxel_fn())
     }
 
     // Marching cubes draws its surface between voxel samples, so air can show
@@ -368,10 +368,9 @@ fn edit_terrain(
     }
 }
 
-/// Hilly terrain with some overhangs, which marching cubes renders as smooth
-/// slopes and arches.
-fn get_voxel_fn() -> Box<dyn FnMut(IVec3, Option<WorldVoxel>) -> WorldVoxel + Send + Sync>
-{
+/// Returns hilly terrain with some overhangs, which marching cubes renders
+/// as smooth slopes and arches.
+fn get_voxel_fn() -> impl FnMut(IVec3) -> WorldVoxel + Send {
     let mut height_noise = HybridMulti::<Perlin>::new(1234);
     height_noise.octaves = 4;
     height_noise.frequency = 1.1;
@@ -382,7 +381,7 @@ fn get_voxel_fn() -> Box<dyn FnMut(IVec3, Option<WorldVoxel>) -> WorldVoxel + Se
     // The height only depends on x and z, so cache it per column.
     let mut height_cache = HashMap::<(i32, i32), f64>::new();
 
-    Box::new(move |pos: IVec3, _previous| {
+    move |pos: IVec3| {
         if pos.y < -8 {
             return WorldVoxel::Solid(STONE);
         }
@@ -407,7 +406,7 @@ fn get_voxel_fn() -> Box<dyn FnMut(IVec3, Option<WorldVoxel>) -> WorldVoxel + Se
         } else {
             WorldVoxel::Solid(DIRT)
         }
-    })
+    }
 }
 
 fn move_camera(

@@ -129,7 +129,7 @@ fn light_around(app: &mut App) -> Vec<Option<Vec<(IVec3, LightLevels)>>> {
         .collect()
 }
 
-/// Returns an app of `world` that has settled, relit through `reset_light`
+/// Returns an app of `world` that has settled, relit through a new generator
 /// and settled again, so every chunk has solved with its whole light box
 /// loaded.
 ///
@@ -137,11 +137,7 @@ fn light_around(app: &mut App) -> Vec<Option<Vec<(IVec3, LightLevels)>>> {
 /// once its neighbours arrive.
 fn settled_and_relit(world: LampWorld) -> App {
     let mut app = settled(world);
-    app.world_mut()
-        .run_system_once(|mut voxel_world: VoxelWorld<LampWorld>| {
-            voxel_world.reset_light();
-        })
-        .unwrap();
+    crate::test::regenerate_from_config::<LampWorld>(&mut app);
     app.update();
     update_until(&mut app, "the relight to settle", |app| {
         settled_but(app, None)

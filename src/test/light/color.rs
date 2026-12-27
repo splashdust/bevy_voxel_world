@@ -13,9 +13,9 @@ use bevy::color::palettes::css;
 use bevy::prelude::*;
 
 use super::edits::{set_voxels, settle};
-use super::settings::warned;
 use super::sky_light::{chunk_light, settled};
 use super::voxel_light::{app, light_at, lit, LampWorld, LAMP};
+use crate::test::warnings::{warned, warnings};
 use bevy::ecs::system::RunSystemOnce;
 use bevy::render::render_resource::AsBindGroup;
 
@@ -181,7 +181,7 @@ fn black_gives_no_light() {
 
 #[test]
 fn a_negative_component_reads_as_0_with_one_warning() {
-    super::settings::warnings();
+    warnings();
     let negative = LinearRgba::rgb(-1.0, 0.5, 0.0);
     let emission = Emission::level(15.0).with_color(negative);
     let again = Emission::level(15.0).with_color(negative);

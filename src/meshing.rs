@@ -53,7 +53,7 @@ use bevy::{
 use ndshape::{RuntimeShape, Shape};
 
 use crate::{
-    chunk::{VoxelArray, CHUNK_SIZE_F},
+    chunk::{VoxelArray, CHUNK_SIZE_F, PADDED_CHUNK_SIZE},
     configuration::LodLevel,
     material_table::{Drawn, MaterialTable, Seen},
     prelude::TextureIndexMapperFn,
@@ -75,6 +75,10 @@ use crate::{
 pub struct MeshingInput<I> {
     /// The padded voxels of the chunk, laid out in `data_shape`.
     pub voxels: VoxelArray<I>,
+    /// Top faces below the top of a coarse cell, as (index into `voxels`,
+    /// drop in level-0 voxels). Only present for the default padded grid.
+    /// See [`MeshLookup`](crate::prelude::MeshLookup).
+    pub lowered_tops: Option<Arc<[(u16, u16)]>>,
     /// The padded shape of `voxels`, from
     /// [`chunk_data_shape`](crate::prelude::VoxelWorldConfig::chunk_data_shape).
     pub data_shape: UVec3,
@@ -466,9 +470,9 @@ impl ChunkMeshes {
         }
     }
 
-    /// Returns the mesh of `group`, if it has one.
-    #[cfg(test)]
-    pub(crate) fn get(&self, group: FaceGroup) -> Option<&Mesh> {
+    /// Returns the mesh of `group`, if it has one, such as for a meshing
+    /// delegate that wraps another and looks at what it made.
+    pub fn get(&self, group: FaceGroup) -> Option<&Mesh> {
         self.meshes
             .iter()
             .find_map(|(held, mesh)| (*held == group).then_some(mesh))
@@ -534,6 +538,12 @@ pub fn generate_chunk_mesh<I: Copy + Eq + Hash>(input: &MeshingInput<I>) -> Chun
         &input.materials,
         &input.material_slots,
         texture_scale,
+        if mesh_shape == input.data_shape && mesh_shape == UVec3::splat(PADDED_CHUNK_SIZE)
+        {
+            input.lowered_tops.as_deref().unwrap_or_default()
+        } else {
+            &[]
+        },
     )
 }
 
@@ -671,6 +681,9 @@ struct FaceLook<I> {
     casters_around: u16,
     voxel: WorldVoxel<I>,
     group: FaceGroup,
+    /// Trim from the top and bottom in level-0 voxels. A horizontal
+    /// face uses only the top trim, including its reverse side.
+    trim: [u16; 2],
     /// Whether the face stays a quad of its own, as blended faces do.
     alone: bool,
 }
@@ -681,6 +694,7 @@ impl<I: PartialEq> PartialEq for FaceLook<I> {
     fn eq(&self, other: &Self) -> bool {
         self.casters_around == other.casters_around
             && self.voxel == other.voxel
+            && self.trim == other.trim
             && !self.alone
     }
 }
@@ -724,6 +738,7 @@ pub(crate) fn binary_chunk_mesh<I: Copy + Eq + Hash>(
     materials: &MeshingMaterials<I>,
     material_slots: &MaterialSlots<I>,
     texture_scale: f32,
+    lowered_tops: &[(u16, u16)],
 ) -> ChunkMeshes {
     let extents = shape.as_array().map(|extent| extent as usize);
     let [size_x, size_y, size_z] = extents;
@@ -949,11 +964,33 @@ pub(crate) fn binary_chunk_mesh<I: Copy + Eq + Hash>(
         }
     }
 
+    // Only chunks with a partial liquid surface need the extra grid. Keep
+    // the padding too, so both sides of a chunk boundary agree about steps.
+    // A solid voxel placed on top still hides the liquid's top as before.
+    let mut drops = Vec::new();
+    if let Some(columns) = translucent.as_ref().filter(|_| !lowered_tops.is_empty()) {
+        drops.resize(voxels.len(), 0u16);
+        for &(index, drop) in lowered_tops {
+            let at = usize::from(index);
+            let y = at / size_x % size_y;
+            if at < voxels.len()
+                && y > 0
+                && y + 1 < size_y
+                && f32::from(drop) < texture_scale
+                && columns.translucent[at % layer_size] & (1 << (at / layer_size)) != 0
+                && !voxels[at + size_x].is_solid()
+            {
+                drops[at] = drop;
+            }
+        }
+    }
+
     let strides = [1, size_x, layer_size];
     let row_length = MAX_BINARY_MESH_EXTENT as usize;
     // How the face at u and v of a layer looks, stored at u + v * row_length.
     let unset = FaceLook {
         casters_around: 0,
+        trim: [0; 2],
         voxel: WorldVoxel::Unset,
         group: FaceGroup::OPAQUE,
         alone: false,
@@ -992,7 +1029,15 @@ pub(crate) fn binary_chunk_mesh<I: Copy + Eq + Hash>(
                             (Some(lookup), WorldVoxel::Solid(material)) => {
                                 let properties = lookup.get(material);
                                 let group = FaceGroup::of(properties.drawn);
+                                let drop = if normal_axis == 1
+                                    && direction.positive == back
+                                {
+                                    0 // The bottom of the voxel.
+                                } else {
+                                    drops.get(voxel_index).copied().unwrap_or_default()
+                                };
                                 FaceLook {
+                                    trim: [drop, 0],
                                     casters_around: if properties.takes_ao() {
                                         around()
                                     } else {
@@ -1000,10 +1045,12 @@ pub(crate) fn binary_chunk_mesh<I: Copy + Eq + Hash>(
                                     },
                                     voxel,
                                     group,
-                                    alone: group.is_blended(),
+                                    alone: group.is_blended()
+                                        || (normal_axis != 1 && drop != 0),
                                 }
                             }
                             _ => FaceLook {
+                                trim: [0; 2],
                                 casters_around: around(),
                                 voxel,
                                 group: FaceGroup::OPAQUE,
@@ -1029,6 +1076,64 @@ pub(crate) fn binary_chunk_mesh<I: Copy + Eq + Hash>(
                         quads.push((face, quad, look, back));
                     },
                 );
+            }
+        }
+    }
+
+    // Two adjoining liquid voxels can now end at different heights
+    // within the same layer. The ordinary face masks hide their shared
+    // wall. Add just the exposed strip, owned by the taller voxel.
+    if let Some(table) = materials.table().filter(|_| !drops.is_empty()) {
+        for &(index, _) in lowered_tops {
+            let low = usize::from(index);
+            let Some(&lower) = drops.get(low) else {
+                continue;
+            };
+            if lower == 0 {
+                continue;
+            }
+            let WorldVoxel::Solid(material) = voxels[low] else {
+                continue;
+            };
+            let properties = table.get(material);
+            if !properties.hides_inner_faces() {
+                continue;
+            }
+            let p = [low % size_x, low / size_x % size_y, low / layer_size];
+            for face in [0, 2, 3, 5] {
+                let direction = &FACE_DIRECTIONS[face];
+                let axis = direction.axes[0];
+                let mut high = p;
+                high[axis] = if direction.positive {
+                    high[axis].wrapping_sub(1)
+                } else {
+                    high[axis] + 1
+                };
+                if !(1..size_x - 1).contains(&high[0])
+                    || !(1..size_z - 1).contains(&high[2])
+                {
+                    continue;
+                }
+                let at = high[0] + high[1] * size_x + high[2] * layer_size;
+                if voxels[at] != voxels[low] || drops[at] >= lower {
+                    continue;
+                }
+                let look = FaceLook {
+                    casters_around: 0,
+                    voxel: voxels[at],
+                    group: FaceGroup::of(properties.drawn),
+                    trim: [drops[at], texture_scale as u16 - lower],
+                    alone: true,
+                };
+                let quad = |cell: [usize; 3]| Quad {
+                    minimum: cell.map(|c| c as u32),
+                    width: 1,
+                    height: 1,
+                };
+                quads.push((face, quad(high), look, false));
+                if properties.shows_back_faces() {
+                    quads.push(((face + 3) % 6, quad(p), look, true));
+                }
             }
         }
     }
@@ -1080,7 +1185,7 @@ pub(crate) fn binary_chunk_mesh<I: Copy + Eq + Hash>(
             casts(6),
         ]);
         if let Some(buffers) = &mut buffers[look.group.index()] {
-            buffers.push_quad(&faces[face], &quad, ao, material_type, slot);
+            buffers.push_quad(&faces[face], &quad, ao, material_type, slot, look.trim);
         }
     }
     let mut meshes = ChunkMeshes::default();
@@ -1182,6 +1287,7 @@ impl MeshBuffers {
         ao: [u32; 4],
         material_type: [u32; 3],
         slot: u32,
+        trim: [u16; 2],
     ) {
         let direction = face.direction;
         let [normal_axis, u_axis, v_axis] = direction.axes;
@@ -1196,6 +1302,7 @@ impl MeshBuffers {
         // A face of the positive direction lies on the far side of its voxel.
         let mut first = quad.minimum;
         first[normal_axis] += direction.positive as u32;
+        let [top, bottom] = trim.map(|n| f32::from(n) / self.texture_scale);
         let corner_offsets = [(0, 0), (1, 0), (0, 1), (1, 1)];
         self.positions
             .extend(corner_offsets.map(|(along_u, along_v)| {
@@ -1203,9 +1310,15 @@ impl MeshBuffers {
                 corner[u_axis] += along_u * quad.width;
                 corner[v_axis] += along_v * quad.height;
                 // The first voxel inside the padding starts at 1.
-                std::array::from_fn(|axis| {
+                let mut position = std::array::from_fn(|axis| {
                     self.voxel_size[axis] * (corner[axis] as f32 - 1.0) + 1.0
-                })
+                });
+                position[1] += if normal_axis == 1 || along_v == 1 {
+                    -top
+                } else {
+                    bottom
+                };
+                position
             }));
 
         self.normals.extend([face.normal; 4]);
@@ -1227,11 +1340,16 @@ impl MeshBuffers {
                 v * v_scale * self.texture_scale,
             ]
         };
+        let (low, high) = if normal_axis == 1 {
+            (height, 0.0)
+        } else {
+            (height - bottom, top)
+        };
         self.tex_coords.extend([
-            scale(u_low, height),
-            scale(u_high, height),
-            scale(u_low, 0.0),
-            scale(u_high, 0.0),
+            scale(u_low, low),
+            scale(u_high, low),
+            scale(u_low, high),
+            scale(u_high, high),
         ]);
 
         self.material_types

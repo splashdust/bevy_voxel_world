@@ -22,8 +22,8 @@ impl VoxelWorldConfig for MainWorld {
         40
     }
 
-    fn voxel_lookup_delegate(&self) -> VoxelLookupDelegate<Self::MaterialIndex> {
-        Box::new(move |_chunk_pos, _lod, _previous| get_voxel_fn())
+    fn generator(&self) -> impl VoxelWorldGenerator<Self::MaterialIndex> {
+        generator_fn(|_key| get_voxel_fn())
     }
 
     fn texture_index_mapper(
@@ -96,8 +96,7 @@ fn setup(mut commands: Commands) {
     });
 }
 
-fn get_voxel_fn() -> Box<dyn FnMut(IVec3, Option<WorldVoxel>) -> WorldVoxel + Send + Sync>
-{
+fn get_voxel_fn() -> impl FnMut(IVec3) -> WorldVoxel + Send {
     // Set up some noise to use as the terrain height map
     let mut noise = HybridMulti::<Perlin>::new(1234);
     noise.octaves = 4;
@@ -109,9 +108,9 @@ fn get_voxel_fn() -> Box<dyn FnMut(IVec3, Option<WorldVoxel>) -> WorldVoxel + Se
     // to calculate it once per x/z coordinate
     let mut cache = HashMap::<(i32, i32), f64>::new();
 
-    // Then we return this boxed closure that captures the noise and the cache
+    // Then we return this closure that captures the noise and the cache
     // This will get sent off to a separate thread for meshing by bevy_voxel_world
-    Box::new(move |pos: IVec3, _previous| {
+    move |pos: IVec3| {
         // Sea level
         if pos.y < 1 {
             return WorldVoxel::Solid(3);
@@ -141,7 +140,7 @@ fn get_voxel_fn() -> Box<dyn FnMut(IVec3, Option<WorldVoxel>) -> WorldVoxel + Se
         } else {
             WorldVoxel::Air
         }
-    })
+    }
 }
 
 fn move_camera(

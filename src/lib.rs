@@ -14,6 +14,7 @@ mod debug_draw;
 #[cfg(feature = "dislodged_fragments")]
 mod dislodged_fragments;
 pub mod edits;
+mod generator;
 mod grid;
 /// Hooks for the crate's own sub-grid and fragment benchmarks. Not public
 /// API: it can change in any release.
@@ -30,6 +31,10 @@ mod material_table;
 mod mesh_cache;
 mod meshing;
 mod plugin;
+/// Hooks for the streaming policy benchmark of the crate. Not public API: it
+/// can change in any release.
+#[doc(hidden)]
+pub mod policy_bench;
 mod pool_budget;
 mod streaming_policy;
 #[cfg(feature = "sub_grids")]
@@ -54,6 +59,11 @@ pub mod prelude {
     #[cfg(feature = "sub_grids")]
     pub use crate::edits::SubGridEditsCommitted;
     pub use crate::edits::{EditDelta, EditGap, EditsCommitted};
+    pub use crate::generator::{
+        generator_fn, ChunkAnswer, GeneratorFn, MeshLookup, StreamingReach,
+        VoxelLookupFn, VoxelRange, VoxelWorldGenerator, VoxelWorldGeneratorExt,
+        WithFallback, WithFillHint,
+    };
     #[cfg(all(feature = "light_propagation", feature = "sub_grids"))]
     pub use crate::light::config::SubGridSky;
     #[cfg(feature = "light_propagation")]
@@ -311,6 +321,11 @@ pub mod rendering {
 pub mod traversal_alg {
     pub use crate::voxel_traversal::*;
 }
+
+/// Hooks for benchmarks that stream a voxel world. Not public API: it can
+/// change in any release.
+#[doc(hidden)]
+pub use crate::chunk_lifecycle::bench as lifecycle_bench;
 
 /// Hooks for the crate's own light benchmarks. Not public API: it can change
 /// in any release.

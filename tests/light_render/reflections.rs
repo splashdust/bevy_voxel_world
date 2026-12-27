@@ -67,10 +67,10 @@ impl<const TEXTURED: bool> VoxelWorldConfig for RoomWorld<TEXTURED> {
         2
     }
 
-    fn voxel_lookup_delegate(&self) -> VoxelLookupDelegate<Self::MaterialIndex> {
+    fn generator(&self) -> impl VoxelWorldGenerator<Self::MaterialIndex> {
         let offset = if TEXTURED { TEXTURED_OFFSET } else { 0 };
-        Box::new(move |_, _, _| {
-            Box::new(move |p, _| {
+        generator_fn(move |_key| {
+            move |p: IVec3| {
                 let x = p.x - offset;
                 let footprint = (3..29).contains(&x) && (3..29).contains(&p.z);
                 let inside = (4..28).contains(&x) && (4..28).contains(&p.z);
@@ -84,7 +84,7 @@ impl<const TEXTURED: bool> VoxelWorldConfig for RoomWorld<TEXTURED> {
                 } else {
                     WorldVoxel::Air
                 }
-            })
+            }
         })
     }
 

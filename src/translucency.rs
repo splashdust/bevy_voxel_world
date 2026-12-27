@@ -612,6 +612,41 @@ pub enum BlendedOrder {
 mod tests {
     use super::*;
 
+    /// The defaults of each `draw` of the `translucency` of a material entry,
+    /// as the normative table of
+    /// `docs/world-file-format/kinds/bvw-materials.md` gives them:
+    /// `inner_faces`, `back_faces`, `casts_ao` and `takes_ao`, with every light
+    /// filter clear. A world file means these whatever the constructors give,
+    /// so a constructor that changes its defaults fails here first.
+    #[test]
+    fn each_constructor_gives_the_defaults_the_materials_page_fixes() {
+        let page = [
+            ("cutout", Translucency::cutout(), [true, false, true, true]),
+            (
+                "blended",
+                Translucency::blended(),
+                [false, true, false, true],
+            ),
+            (
+                "multiplied",
+                Translucency::multiplied(),
+                [false, false, false, true],
+            ),
+        ];
+        for (draw, translucency, [inner_faces, back_faces, casts_ao, takes_ao]) in page {
+            let shown = |shown| match shown {
+                true => (InnerFaces::Shown, BackFaces::Shown),
+                false => (InnerFaces::Hidden, BackFaces::Hidden),
+            };
+            assert_eq!(translucency.inner_faces, shown(inner_faces).0, "{draw}");
+            assert_eq!(translucency.back_faces, shown(back_faces).1, "{draw}");
+            assert_eq!(translucency.casts_ao, casts_ao, "{draw}");
+            assert_eq!(translucency.takes_ao, takes_ao, "{draw}");
+            let clear = LightFilter::dim(0.0).with_color(LinearRgba::WHITE);
+            assert_eq!(translucency.light_filter, clear, "{draw}");
+        }
+    }
+
     #[test]
     fn each_kind_starts_from_its_defaults() {
         assert_eq!(

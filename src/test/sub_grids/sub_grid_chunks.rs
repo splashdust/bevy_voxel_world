@@ -482,8 +482,8 @@ fn a_collider_rebuilt_on_chunk_published_reads_each_grids_own_voxels() {
 static LOOKUPS: AtomicUsize = AtomicUsize::new(0);
 static HINTS: AtomicUsize = AtomicUsize::new(0);
 
-/// A world that counts every call to its voxel lookup delegate, the lookups
-/// it returns, and its fill hint.
+/// A world whose generator counts every chunk it is asked for, every voxel
+/// its lookups are asked for, and every fill hint.
 #[derive(Resource, Clone, Default)]
 struct CountingWorld;
 
@@ -491,20 +491,18 @@ impl VoxelWorldConfig for CountingWorld {
     type MaterialIndex = u8;
     type ChunkUserBundle = ();
 
-    fn voxel_lookup_delegate(&self) -> VoxelLookupDelegate<Self::MaterialIndex> {
-        LOOKUPS.fetch_add(1, Ordering::Relaxed);
-        Box::new(|_, _, _| {
+    fn generator(&self) -> impl VoxelWorldGenerator<Self::MaterialIndex> {
+        generator_fn(|_| {
             LOOKUPS.fetch_add(1, Ordering::Relaxed);
-            Box::new(|_, _| {
+            |_| {
                 LOOKUPS.fetch_add(1, Ordering::Relaxed);
                 WorldVoxel::Air
-            })
+            }
         })
-    }
-
-    fn chunk_fill_hint(&self, _key: ChunkKey) -> FillHint<Self::MaterialIndex> {
-        HINTS.fetch_add(1, Ordering::Relaxed);
-        FillHint::Unknown
+        .with_fill_hint(|_| {
+            HINTS.fetch_add(1, Ordering::Relaxed);
+            FillHint::Unknown
+        })
     }
 }
 
@@ -565,7 +563,7 @@ fn moving_the_camera_and_regenerating_leave_a_sub_grids_chunks_alone() {
 
     let published_before = about::<Published, FloorWorld>(&app, chunk).len();
     let updates_before = recorded::<ChunkWillUpdate<FloorWorld>>(&app).messages.len();
-    run::<FloorWorld, _>(&mut app, |voxel_world| voxel_world.regenerate_chunks());
+    crate::test::regenerate_from_config::<FloorWorld>(&mut app);
     for _ in 0..10 {
         app.update();
     }
@@ -612,8 +610,8 @@ impl VoxelWorldConfig for RecordingMesherWorld {
         2
     }
 
-    fn voxel_lookup_delegate(&self) -> VoxelLookupDelegate<Self::MaterialIndex> {
-        Box::new(|_, _, _| Box::new(|position, _| one_voxel(position)))
+    fn generator(&self) -> impl VoxelWorldGenerator<Self::MaterialIndex> {
+        generator_fn(|_| one_voxel)
     }
 
     fn chunk_meshing_delegate(
@@ -684,8 +682,8 @@ impl VoxelWorldConfig for OneVoxelWorld {
         2
     }
 
-    fn voxel_lookup_delegate(&self) -> VoxelLookupDelegate<Self::MaterialIndex> {
-        Box::new(|_, _, _| Box::new(|position, _| one_voxel(position)))
+    fn generator(&self) -> impl VoxelWorldGenerator<Self::MaterialIndex> {
+        generator_fn(|_| one_voxel)
     }
 }
 

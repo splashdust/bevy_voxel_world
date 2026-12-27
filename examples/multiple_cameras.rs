@@ -57,8 +57,8 @@ impl VoxelWorldConfig for MainWorld {
         500
     }
 
-    fn voxel_lookup_delegate(&self) -> VoxelLookupDelegate<Self::MaterialIndex> {
-        Box::new(move |_chunk_pos, _lod, _previous| get_voxel_fn())
+    fn generator(&self) -> impl VoxelWorldGenerator<Self::MaterialIndex> {
+        generator_fn(|_key| get_voxel_fn())
     }
 
     fn texture_index_mapper(
@@ -310,12 +310,11 @@ fn terrain_noise() -> HybridMulti<Perlin> {
     noise
 }
 
-fn get_voxel_fn() -> Box<dyn FnMut(IVec3, Option<WorldVoxel>) -> WorldVoxel + Send + Sync>
-{
+fn get_voxel_fn() -> impl FnMut(IVec3) -> WorldVoxel + Send {
     let noise = terrain_noise();
     let mut cache = HashMap::<(i32, i32), f64>::new();
 
-    Box::new(move |pos: IVec3, _previous| {
+    move |pos: IVec3| {
         if pos.y < 0 {
             return WorldVoxel::Solid(3);
         }
@@ -337,5 +336,5 @@ fn get_voxel_fn() -> Box<dyn FnMut(IVec3, Option<WorldVoxel>) -> WorldVoxel + Se
         } else {
             WorldVoxel::Air
         }
-    })
+    }
 }

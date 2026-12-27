@@ -152,6 +152,7 @@ use bevy::tasks::AsyncComputeTaskPool;
 
 use crate::chunk::CHUNK_SIZE_F;
 use crate::configuration::VoxelWorldConfig;
+use crate::generator::WorldGenerator;
 use crate::grid::GridId;
 use crate::pool_budget::{JobKind, PoolBudget};
 use crate::sub_grid::SubGrids;
@@ -855,6 +856,7 @@ pub(crate) fn upkeep<C: VoxelWorldConfig>(
     edits: Res<VoxelEdits<C, C::MaterialIndex>>,
     settings: Res<LightSettings<C>>,
     configuration: Res<ConfigCopy<C>>,
+    generator: Res<WorldGenerator<C>>,
     mut budget: ResMut<PoolBudget<C>>,
     cameras: Query<&GlobalTransform, With<VoxelWorldCamera<C>>>,
     mut images: ResMut<Assets<Image>>,
@@ -874,8 +876,9 @@ pub(crate) fn upkeep<C: VoxelWorldConfig>(
         return;
     }
     let world = configuration.0.clone();
+    let generator = generator.generator.clone();
     let is_hinted_air =
-        |position| crate::light::hinted::is_hinted_air(world.as_ref(), position);
+        |position| crate::light::hinted::is_hinted_air(generator.as_ref(), position);
     let hinting = Hinting {
         is_hinted_air: &is_hinted_air,
         cameras: cameras
@@ -908,21 +911,29 @@ pub(crate) fn upkeep<C: VoxelWorldConfig>(
         let counters = settings.task.counters.clone();
         let filters = std::sync::Arc::new(settings.task.filters.clone());
         route.start_hinted_walks(count, |position| {
-            let (world, counters) = (world.clone(), counters.clone());
+            let (generator, counters) = (generator.clone(), counters.clone());
             let (filters, scale) = (filters.clone(), scale.clone());
             let reader = edits.reader();
             let top = (position.y + 1) * crate::chunk::CHUNK_SIZE_I;
             pool.spawn(async move {
-                let drops = crate::light::request::column_drops(
+                use crate::light::request::ColumnWalk;
+                // A column the generator doesn't have the voxels of yet is
+                // unsettled. It shows direct sky through the filters of the
+                // rows walked so far, as a provisional column of a chunk does.
+                let walk = crate::light::request::column_drops(
                     walked_voxel(position),
                     1,
                     top,
                     rule,
-                    world.as_ref(),
+                    &generator,
                     &reader,
                     &filters,
                     &counters.requests,
                 );
+                let (drops, settled) = match walk {
+                    ColumnWalk::Settled(drops) => (drops, true),
+                    ColumnWalk::Unsettled(drops) => (Some(drops), false),
+                };
                 let (sky, color) = drops
                     .map_or((0, crate::light::color::WHITE), |drops| {
                         crate::light::request::direct_sky_steps(drops, 1, &scale)
@@ -931,6 +942,7 @@ pub(crate) fn upkeep<C: VoxelWorldConfig>(
                     sky,
                     color,
                     precision: scale.precision(),
+                    settled,
                 }
             })
         });

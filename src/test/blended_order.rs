@@ -110,9 +110,9 @@ impl VoxelWorldConfig for OrderWorld {
         ChunkDespawnStrategy::FarAway
     }
 
-    fn voxel_lookup_delegate(&self) -> VoxelLookupDelegate<Self::MaterialIndex> {
+    fn generator(&self) -> impl VoxelWorldGenerator<Self::MaterialIndex> {
         let voxels = self.voxels;
-        Box::new(move |_, _, _| Box::new(move |position, _| voxels(position)))
+        generator_fn(move |_key| voxels)
     }
 
     fn translucent_materials(&self) -> Vec<(u8, Translucency)> {

@@ -313,6 +313,9 @@ pub(crate) struct LightTaskSettings<I> {
 /// Counts of light work in a world, for tests and benchmarks.
 #[derive(Default)]
 pub(crate) struct LightCounters {
+    /// The chunks solved since a benchmark or test asked to record them, or
+    /// `None` while nothing asks.
+    pub solved_keys: std::sync::Mutex<Option<Vec<GridKey>>>,
     /// Chunks whose voxels were scanned for emissive voxels.
     pub emissive_scans: AtomicU64,
     pub solves: AtomicU64,
@@ -585,7 +588,7 @@ pub(crate) struct LightTask<I> {
     pub edit_frame: u64,
 }
 
-impl<I: Copy + PartialEq> LightTask<I> {
+impl<I: Copy + PartialEq + 'static> LightTask<I> {
     /// Works out the chunk's column answer, scans its voxels and solves its
     /// light, reading the chunks around it from the world view. `chunk` must be
     /// a level-0 chunk with the default data shape.
@@ -856,6 +859,9 @@ fn solve<I>(
     };
     let counters = &settings.counters;
     counters.solves.fetch_add(1, Ordering::Relaxed);
+    if let Some(keys) = counters.solved_keys.lock().unwrap().as_mut() {
+        keys.push(key);
+    }
     counters
         .solve_nanos
         .fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);

@@ -9,23 +9,26 @@ use bevy::ecs::system::RunSystemOnce;
 use bevy::mesh::MeshTag;
 use bevy::prelude::*;
 
+use super::super::scripted_generator::ScriptedGenerator;
+use super::super::LiveValue;
 use super::super::{
     chunk_keys, chunk_status_of, meshing_app, move_cameras, spawn_camera, update_until,
 };
-use super::voxel_light::{Hold, Scene, LAMP};
+use super::voxel_light::{live_scene, Hold, Scene, Scripted, LAMP};
 use crate::chunk::CHUNK_SIZE_F;
 use crate::prelude::*;
 
 const HAS_SLOT: u32 = 1 << 31;
 const STONE: u8 = 1;
 
-/// A lit world of `scene`, at level 0 within `near` chunks of the camera
-/// and at level 1 beyond, whose level-0 chunks hold `data` data voxels a
-/// side.
+/// A lit world of `scene`, at LOD level `first_level` within `near` chunks
+/// of the camera and one level coarser beyond, whose level-0 chunks hold
+/// `data` data voxels a side.
 #[derive(Resource, Clone)]
 struct CoarseWorld {
     scene: Scene,
     near: i32,
+    first_level: LodLevel,
     data: u32,
     hints: Option<KeyHints>,
     light: LightPropagation,
@@ -37,6 +40,8 @@ struct CoarseWorld {
     /// The `min_despawn_distance`, within which chunks spawn whatever their
     /// fill hint.
     protected: u32,
+    /// Reports the invalidations a test queues on it.
+    script: Option<ScriptedGenerator>,
 }
 
 /// A world's fill hint for each chunk key, at every level.
@@ -47,6 +52,7 @@ impl Default for CoarseWorld {
         Self {
             scene: Arc::new(slab_and_shaft),
             near: 2,
+            first_level: 0,
             data: 32,
             hints: None,
             light: LightPropagation {
@@ -57,6 +63,7 @@ impl Default for CoarseWorld {
             translucent: Vec::new(),
             hold: None,
             protected: 1,
+            script: None,
         }
     }
 }
@@ -81,13 +88,15 @@ impl VoxelWorldConfig for CoarseWorld {
         ChunkDespawnStrategy::FarAway
     }
 
-    fn voxel_lookup_delegate(&self) -> VoxelLookupDelegate<Self::MaterialIndex> {
+    fn generator(&self) -> impl VoxelWorldGenerator<Self::MaterialIndex> {
         let scene = self.scene.clone();
         let hold = self.hold.clone();
-        Box::new(move |chunk, _, _| {
+        let hints = self.hints.clone();
+        let scene = generator_fn(move |key: ChunkKey| {
+            let chunk = key.position;
             let scene = scene.clone();
             let hold = hold.clone().filter(|hold| hold.chunk == chunk);
-            Box::new(move |position, _| {
+            move |position: IVec3| {
                 // A chunk task generates its padding first. Sky probes and walks
                 // read only voxels inside the chunk position they look up, so
                 // holding back the padding lookups holds back the chunk task
@@ -97,14 +106,12 @@ impl VoxelWorldConfig for CoarseWorld {
                     hold.wait();
                 }
                 scene(position)
-            })
+            }
         })
-    }
-
-    fn chunk_fill_hint(&self, key: ChunkKey) -> FillHint {
-        self.hints
-            .as_ref()
-            .map_or(FillHint::Unknown, |hints| hints(key))
+        .with_fill_hint(move |key| {
+            hints.as_ref().map_or(FillHint::Unknown, |hints| hints(key))
+        });
+        Scripted::new(scene, self.script.clone())
     }
 
     fn chunk_lod(
@@ -115,9 +122,9 @@ impl VoxelWorldConfig for CoarseWorld {
     ) -> LodLevel {
         let camera_chunk = (camera_position / CHUNK_SIZE_F).floor().as_ivec3();
         if chunk_position.distance_squared(camera_chunk) < self.near * self.near {
-            0
+            self.first_level
         } else {
-            1
+            self.first_level + 1
         }
     }
 
@@ -1173,6 +1180,286 @@ fn coarse_copy_bytes_count_the_copies_of_colour_slots() {
     // One coarse chunk holds a colour slot, which copies 34³ texels of 2 bytes
     // each.
     assert_eq!(colored, white + 34 * 34 * 34 * 2);
+}
+
+/// Returns the voxels of [`slab_and_shaft`] under a roof from y = 96 to 112
+/// over the shaft and the sunlit ground beside it, far above the padding of
+/// the level-1 chunks. The roof is thick enough that the rows the walks of
+/// coarse chunks sample meet it.
+fn roofed_slab_and_shaft(p: IVec3) -> WorldVoxel {
+    if HIGH_ROOF.contains(p) {
+        WorldVoxel::Solid(STONE)
+    } else {
+        slab_and_shaft(p)
+    }
+}
+
+/// Where [`roofed_slab_and_shaft`] lays its roof.
+const HIGH_ROOF: VoxelRange =
+    VoxelRange::new(IVec3::new(96, 96, 0), IVec3::new(128, 112, 64));
+
+#[test]
+fn coarse_chunks_under_an_invalidated_range_regenerate_and_take_its_shade() {
+    let scene = LiveValue::new(Arc::new(slab_and_shaft) as Scene);
+    let script = ScriptedGenerator::default();
+    let mut app = meshing_app();
+    app.add_plugins(VoxelWorldPlugin::with_config(CoarseWorld {
+        scene: live_scene(&scene),
+        protected: 2,
+        script: Some(script.clone()),
+        ..default()
+    }))
+    .add_systems(Startup, spawn_camera::<CoarseWorld>);
+    update_until(&mut app, "the coarse chunks to show their light", |app| {
+        coarse_lit(app, &[SUNLIT, IN_SHAFT]) && light_is_settled(app)
+    });
+    assert_eq!(sky_at(&mut app, SUNLIT), 15.0);
+    assert_eq!(sky_at(&mut app, IN_SHAFT), 15.0);
+
+    scene.set(Arc::new(roofed_slab_and_shaft));
+    script.invalidate(HIGH_ROOF);
+    update_until(&mut app, "the roof to shade the coarse chunks", |app| {
+        light_is_settled(app)
+            && coarse_lit(app, &[SUNLIT, IN_SHAFT])
+            && sky_at(app, SUNLIT) < 15.0
+            && sky_at(app, IN_SHAFT) < 15.0
+    });
+}
+
+/// Returns the roof of [`high_roof`] over a floor 2 voxels thick at y = 0, so
+/// that the level-1 chunk at (2, 0, 0) holds the floor and its walk passes
+/// the roof.
+fn floor_under_high_roof(p: IVec3) -> WorldVoxel {
+    if (0..2).contains(&p.y) {
+        WorldVoxel::Solid(STONE)
+    } else {
+        high_roof(p)
+    }
+}
+
+/// The level-0 chunk position holding the roof of [`high_roof`].
+const ROOF_CHUNK: IVec3 = IVec3::new(2, 2, 0);
+const ON_FLOOR_UNDER_ROOF: IVec3 = IVec3::new(80, 2, 16);
+
+/// Builds a world of [`floor_under_high_roof`] whose generator gives every
+/// key but the level-0 key at `held`, and runs it until the coarse chunk
+/// [`ABOVE`] shows its light. Returns the world with the script of its
+/// generator.
+fn floor_app(held: Option<IVec3>) -> (App, ScriptedGenerator) {
+    let script = ScriptedGenerator::default();
+    if let Some(held) = held {
+        script.hold(ChunkKey::new(held, 0));
+    }
+    let mut app = meshing_app();
+    app.add_plugins(VoxelWorldPlugin::with_config(CoarseWorld {
+        scene: Arc::new(floor_under_high_roof),
+        script: Some(script.clone()),
+        ..default()
+    }))
+    .add_systems(Startup, spawn_camera::<CoarseWorld>);
+    update_until(&mut app, "the coarse chunk to show its light", |app| {
+        tag_of(app, ABOVE).is_some() && coarse_lit(app, &[ON_FLOOR_UNDER_ROOF])
+    });
+    (app, script)
+}
+
+/// Updates `app` until streaming is done and the chunk `shown` shows its
+/// light at `at`, without waiting for light to settle. It calls
+/// `each_frame` after every update.
+///
+/// Streaming is done once every chunk is Ready and no chunk has spawned or
+/// retired for 20 frames in a row, as in [`until_still`].
+fn until_streamed(
+    app: &mut App,
+    (shown, at): (ChunkKey, IVec3),
+    mut each_frame: impl FnMut(&mut App),
+) {
+    let mut still = 0;
+    let mut keys = chunk_keys::<CoarseWorld>(app);
+    update_until(app, "the world to stream in", |app| {
+        each_frame(app);
+        let now = chunk_keys::<CoarseWorld>(app);
+        let ready = now.iter().all(|key| {
+            chunk_status_of::<CoarseWorld>(app, *key) == Some(ChunkStatus::Ready)
+        });
+        still = if ready && now == keys { still + 1 } else { 0 };
+        keys = now;
+        still >= 20 && tag_of(app, shown).is_some() && coarse_lit(app, &[at])
+    });
+}
+
+/// Updates `app` until light has settled, calling `each_frame` after every
+/// update, and fails if that takes more than 20 frames.
+fn settle_within_20_frames(app: &mut App, mut each_frame: impl FnMut(&mut App)) {
+    let mut frames = 0;
+    while !light_is_settled(app) {
+        assert!(
+            frames < 20,
+            "light didn't settle within 20 frames of streaming in"
+        );
+        app.update();
+        each_frame(app);
+        frames += 1;
+    }
+}
+
+#[test]
+fn a_coarse_walk_doesnt_wait_for_level_0_voxels_the_generator_holds_back() {
+    let (mut reference, _) = floor_app(None);
+    until_still(&mut reference);
+    let shaded = sky_at(&mut reference, ON_FLOOR_UNDER_ROOF);
+    assert!(shaded < 15.0, "the roof doesn't shade the floor: {shaded}");
+
+    // The walk above the level-1 chunk reads the roof at level 1. No chunk of
+    // the world is at level 0 there, so nothing waits for the held key.
+    let held = ChunkKey::new(ROOF_CHUNK, 0);
+    let (mut app, script) = floor_app(Some(ROOF_CHUNK));
+    let mut wanted = false;
+    let mut note_held = |app: &mut App| {
+        assert!(
+            !chunk_keys::<CoarseWorld>(app).contains(&held),
+            "a chunk of the world holds the roof at level 0"
+        );
+        wanted |= script.wanted().contains(&held);
+    };
+    until_streamed(&mut app, (ABOVE, ON_FLOOR_UNDER_ROOF), &mut note_held);
+    // The light of this world takes a few dozen frames to settle once it has
+    // streamed in, with or without the key held, so it waits as the
+    // reference does rather than for a set number of frames.
+    update_until(&mut app, "light to settle", |app| {
+        note_held(app);
+        light_is_settled(app)
+    });
+    assert!(!wanted, "the roof was wanted at level 0");
+    assert_eq!(sky_at(&mut app, ON_FLOOR_UNDER_ROOF), shaded);
+}
+
+/// Ground below y = 16, under a roof from y = 384 to 448 over x 0..64,
+/// z 0..64.
+///
+/// The ground lies in [`GROUND`], the level-2 chunk at the origin. The roof
+/// lies in the level-2 key [`FAR_ROOF`], which the walk above that chunk
+/// passes and no chunk of the world holds.
+fn roof_far_above_ground(p: IVec3) -> WorldVoxel {
+    let roof =
+        (0..64).contains(&p.x) && (384..448).contains(&p.y) && (0..64).contains(&p.z);
+    if roof || p.y < 16 {
+        WorldVoxel::Solid(STONE)
+    } else {
+        WorldVoxel::Air
+    }
+}
+
+/// The level-2 chunk holding the ground of [`roof_far_above_ground`].
+const GROUND: ChunkKey = ChunkKey {
+    position: IVec3::ZERO,
+    lod_level: 2,
+};
+/// The level-2 key holding the roof of [`roof_far_above_ground`].
+const FAR_ROOF: ChunkKey = ChunkKey {
+    position: IVec3::new(0, 12, 0),
+    lod_level: 2,
+};
+/// A voxel on the ground under the roof of [`roof_far_above_ground`].
+const UNDER_FAR_ROOF: IVec3 = IVec3::new(32, 20, 32);
+
+/// Builds a world of [`roof_far_above_ground`] whose LOD levels start at
+/// level 2, so that it has no level-0 chunk. Its generator holds back every
+/// key at LOD level `held`, if any.
+fn level_2_app(held: Option<LodLevel>) -> (App, ScriptedGenerator) {
+    let script = ScriptedGenerator::default();
+    if let Some(level) = held {
+        script.hold_level(level);
+    }
+    let mut app = meshing_app();
+    app.add_plugins(VoxelWorldPlugin::with_config(CoarseWorld {
+        scene: Arc::new(roof_far_above_ground),
+        first_level: 2,
+        script: Some(script.clone()),
+        ..default()
+    }))
+    .add_systems(Startup, spawn_camera::<CoarseWorld>);
+    (app, script)
+}
+
+/// [`GROUND`] and a voxel it lights under the roof of
+/// [`roof_far_above_ground`], for [`until_streamed`].
+const GROUND_SHOWN: (ChunkKey, IVec3) = (GROUND, UNDER_FAR_ROOF);
+
+/// Returns the sky light under the roof of [`roof_far_above_ground`] once
+/// light has settled, under a generator that holds nothing back.
+fn sky_under_far_roof() -> f32 {
+    let (mut reference, _) = level_2_app(None);
+    until_streamed(&mut reference, GROUND_SHOWN, |_| {});
+    until_still(&mut reference);
+    let shaded = sky_at(&mut reference, UNDER_FAR_ROOF);
+    assert!(shaded < 15.0, "the roof doesn't shade the ground: {shaded}");
+    shaded
+}
+
+/// Returns the level-0 keys of the wanted data that `script` was handed
+/// last.
+fn level_0_wanted(script: &ScriptedGenerator) -> Vec<ChunkKey> {
+    let mut wanted = script.wanted();
+    wanted.retain(|key| key.lod_level == 0);
+    wanted
+}
+
+#[test]
+fn a_coarse_view_settles_its_light_with_every_level_0_key_held_back() {
+    let shaded = sky_under_far_roof();
+
+    let (mut app, script) = level_2_app(Some(0));
+    let mut level_0 = Vec::new();
+    let mut note_level_0 = |_: &mut App| level_0.extend(level_0_wanted(&script));
+    until_streamed(&mut app, GROUND_SHOWN, &mut note_level_0);
+    settle_within_20_frames(&mut app, &mut note_level_0);
+    assert!(level_0.is_empty(), "level-0 keys were wanted: {level_0:?}");
+    assert_eq!(sky_at(&mut app, UNDER_FAR_ROOF), shaded);
+}
+
+#[test]
+fn a_coarse_walk_waits_for_the_keys_of_its_own_level_and_settles_once_they_arrive() {
+    let shaded = sky_under_far_roof();
+
+    // The chunks of the world get their voxels as they spawn. The keys above
+    // them that the walk reads, the roof among them, stay held.
+    let (mut app, script) = level_2_app(Some(2));
+    until_streamed(&mut app, GROUND_SHOWN, |app| {
+        for key in chunk_keys::<CoarseWorld>(app) {
+            script.release(key);
+        }
+    });
+    assert!(
+        !chunk_keys::<CoarseWorld>(&mut app).contains(&FAR_ROOF),
+        "a chunk of the world holds the roof"
+    );
+    for _ in 0..20 {
+        app.update();
+    }
+    assert!(
+        !light_is_settled(&mut app),
+        "light settled without the roof"
+    );
+    assert!(
+        script.wanted().contains(&FAR_ROOF),
+        "the roof isn't wanted at level 2: {:?}",
+        script.wanted()
+    );
+    let level_0 = level_0_wanted(&script);
+    assert!(level_0.is_empty(), "level-0 keys are wanted: {level_0:?}");
+    let mut off_grid = script.wanted();
+    off_grid.retain(|key| {
+        key.position.rem_euclid(IVec3::splat(1 << key.lod_level)) != IVec3::ZERO
+    });
+    assert!(
+        off_grid.is_empty(),
+        "keys off the grid of their level are wanted: {off_grid:?}"
+    );
+
+    script.release_all();
+    until_still(&mut app);
+    assert_eq!(sky_at(&mut app, UNDER_FAR_ROOF), shaded);
 }
 
 /// Glass that drops light by 2 levels for each voxel crossed, until a test

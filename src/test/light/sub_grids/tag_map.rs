@@ -52,15 +52,15 @@ impl VoxelWorldConfig for FloorWorld {
         ChunkSpawnStrategy::Close
     }
 
-    fn voxel_lookup_delegate(&self) -> VoxelLookupDelegate<Self::MaterialIndex> {
-        Box::new(|_, _, _| {
-            Box::new(|position, _| {
+    fn generator(&self) -> impl VoxelWorldGenerator<Self::MaterialIndex> {
+        generator_fn(|_| {
+            |position: IVec3| {
                 if position.y == 0 {
                     WorldVoxel::Solid(STONE)
                 } else {
                     WorldVoxel::Air
                 }
-            })
+            }
         })
     }
 

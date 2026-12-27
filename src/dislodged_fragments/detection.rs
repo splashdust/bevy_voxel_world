@@ -17,6 +17,7 @@ use super::{FragmentDetection, FragmentDislodged};
 use crate::chunk_lifecycle::{ChunkLifecycle, ChunkRequests};
 use crate::chunk_map::ChunkMap;
 use crate::configuration::VoxelWorldConfig;
+use crate::generator::{SharedGenerator, WorldGenerator};
 use crate::grid::{GridId, GridKey};
 use crate::level_0_reader::Level0Reader;
 use crate::pool_budget::{JobKind, PoolBudget};
@@ -175,6 +176,7 @@ impl<C: VoxelWorldConfig> FragmentChecks<C> {
         edits: Res<VoxelEdits<C, C::MaterialIndex>>,
         chunk_map: Res<ChunkMap<C, C::MaterialIndex>>,
         configuration: Res<ConfigCopy<C>>,
+        generator: Res<WorldGenerator<C>>,
         mut budget: ResMut<PoolBudget<C>>,
         mut dislodged: MessageWriter<FragmentDislodged<C>>,
         #[cfg(feature = "sub_grids")] sub_grids: Res<SubGrids<C>>,
@@ -255,7 +257,13 @@ impl<C: VoxelWorldConfig> FragmentChecks<C> {
                     continue;
                 }
                 inputs.epoch = epoch;
-                checks.start(inputs, &detection, &edits, &chunk_map, &configuration);
+                checks.start(
+                    inputs,
+                    &detection,
+                    &edits,
+                    &chunk_map,
+                    &generator.generator,
+                );
             }
         }
         budget.set_running(JobKind::FragmentCheck, checks.running.len());
@@ -275,7 +283,7 @@ impl<C: VoxelWorldConfig> FragmentChecks<C> {
         sub_grids: Res<SubGrids<C>>,
         edits: Res<VoxelEdits<C, C::MaterialIndex>>,
         chunk_map: Res<ChunkMap<C, C::MaterialIndex>>,
-        configuration: Res<ConfigCopy<C>>,
+        generator: Res<WorldGenerator<C>>,
         handovers: Res<Handovers<C>>,
         mut commands: Commands,
         mut dislodged: MessageWriter<FragmentDislodged<C>>,
@@ -288,7 +296,7 @@ impl<C: VoxelWorldConfig> FragmentChecks<C> {
                 sub_grids: &sub_grids,
                 edits: &edits,
                 chunk_map: &chunk_map,
-                configuration: &configuration.0,
+                generator: &generator.generator,
                 handovers: &handovers,
                 commands: &mut commands,
             };
@@ -307,15 +315,15 @@ impl<C: VoxelWorldConfig> FragmentChecks<C> {
         detection: &FragmentDetection<C::MaterialIndex>,
         edits: &VoxelEdits<C, C::MaterialIndex>,
         chunk_map: &ChunkMap<C, C::MaterialIndex>,
-        configuration: &ConfigCopy<C>,
+        generator: &SharedGenerator<C::MaterialIndex>,
     ) {
-        let world = configuration.0.clone();
+        let world = generator.clone();
         let stamps = edits.stamps_in(inputs.grid);
         // A sub-grid is checked with no limit, so its largest piece keeps it.
         let (mut reader, limit) = match inputs.grid {
             #[cfg(feature = "sub_grids")]
             grid if grid != GridId::WORLD => (
-                Level0Reader::for_sub_grid_fragment_check(
+                Level0Reader::<C>::for_sub_grid_fragment_check(
                     world,
                     edits.reader_in(grid),
                     chunk_map.get_map(),
@@ -324,7 +332,7 @@ impl<C: VoxelWorldConfig> FragmentChecks<C> {
                 None,
             ),
             _ => (
-                Level0Reader::for_fragment_check(
+                Level0Reader::<C>::for_fragment_check(
                     world,
                     edits.reader(),
                     chunk_map.get_map(),

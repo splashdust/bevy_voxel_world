@@ -15,8 +15,9 @@ use crate::{
     chunk_map::*,
     configuration::{LodLevel, VoxelWorldConfig},
     edits::{EditDelta, EditsCommitted},
+    generator::WorldGenerator,
     grid::{GridId, GridKey},
-    material_table::WorldMaterials,
+    material_table::{MaterialTable, Seen, WorldMaterials},
     mesh_cache::*,
     meshing::FaceGroup,
     plugin::WorldMaterial,
@@ -25,6 +26,7 @@ use crate::{
         self, CameraSnapshot, ChunkLookup, FloodMemory, Occupancy, RayPoints,
     },
     translucency::TranslucentLook,
+    voxel::WorldVoxel,
     voxel_edits::{CommittedEdits, VoxelEdits},
     voxel_material::LoadingTexture,
     voxel_world::VoxelWorldCamera,
@@ -36,6 +38,7 @@ use crate::{
 /// published. The committed voxel edits tell which chunks' fill hints can't be
 /// trusted.
 struct Chunks<'a, C: VoxelWorldConfig> {
+    materials: &'a MaterialTable<C::MaterialIndex>,
     index: &'a ChunkIndex<C>,
     chunk_map: &'a ChunkMapData<C::MaterialIndex>,
     edits: &'a CommittedEdits<'a, C::MaterialIndex>,
@@ -68,6 +71,19 @@ impl<C: VoxelWorldConfig> ChunkLookup for Chunks<'_, C> {
         self.index
             .get(key)
             .map_or(Occupancy::Missing, |entity| self.published(key, entity))
+    }
+
+    fn blocks_ray(&self, key: ChunkKey, origin: Vec3, direction: Vec3) -> bool {
+        let Some(data) = self.chunk_map.get(&key) else {
+            return false;
+        };
+        let shape = UVec3::splat(PADDED_CHUNK_SIZE);
+        if data.data_shape != shape || data.mesh_shape != shape {
+            return false;
+        }
+        data.voxels.as_deref().is_some_and(|voxels| {
+            blocked_by_voxel(key, voxels, self.materials, origin, direction)
+        })
     }
 
     fn is_retiring(&self, key: ChunkKey) -> bool {
@@ -201,6 +217,7 @@ where
         chunks: Query<&Chunk<C>>,
         world_root: Query<Entity, With<WorldRoot<C>>>,
         configuration: Res<C>,
+        generator: Res<WorldGenerator<C>>,
         materials: Res<WorldMaterials<C>>,
         camera_info: CameraInfo<C>,
         mut ray_points: Local<RayPoints>,
@@ -211,13 +228,7 @@ where
         let cameras: Vec<_> = camera_info
             .iter()
             .filter(|(camera, _)| camera.is_active)
-            .map(|(camera, transform)| {
-                CameraSnapshot::new(
-                    transform.affine(),
-                    camera.clip_from_view(),
-                    camera.physical_viewport_size().unwrap_or_default(),
-                )
-            })
+            .map(|(camera, transform)| CameraSnapshot::of(camera, transform))
             .collect();
         let regenerated = requests.take_regenerated();
         if cameras.is_empty() {
@@ -242,6 +253,7 @@ where
         let chunk_map_read_lock = chunk_map.get_read_lock();
         let committed_edits = voxel_edits.committed();
         let lookup = Chunks::<C> {
+            materials: &materials.table,
             index: &index,
             chunk_map: &chunk_map_read_lock,
             edits: &committed_edits,
@@ -253,12 +265,11 @@ where
 
         #[cfg(feature = "trace")]
         let _plan_span = bevy::log::info_span!("streaming_policy_plan").entered();
-        // The policy checks every chunk each frame. It walks the chunk
-        // entities, which sit roughly in the order they spawned, rather than
-        // `ChunkIndex`, whose hash map scatters neighbouring chunks: those
-        // checks run measurably slower in the scattered order.
-        let plan = streaming_policy::plan(
+        // Walking the chunk entities keeps nearby chunks close in the
+        // traversal. A hash map scatters those checks across memory.
+        let plan = streaming_policy::plan_for(
             configuration.as_ref(),
+            generator.generator.as_ref(),
             &materials.table,
             &cameras,
             chunks
@@ -267,7 +278,7 @@ where
                 .map(Chunk::key),
             &lookup,
             budget
-                .spawn_budget(configuration.max_active_chunk_threads(), index.waiting()),
+                .spawn_budget(configuration.max_active_chunk_threads(), index.to_start()),
             &mut ray_points,
             &mut flood,
             &mut rand::rng(),
@@ -562,6 +573,115 @@ where
                     commands.entity(drawn).try_insert(MeshTag::new(tag.value));
                 }
             }
+        }
+    }
+}
+
+/// Does a positive-length part of this spawning ray cross an opaque
+/// voxel in the chunk interior? Traverse in cell coordinates, so a coarse
+/// chunk costs at most the same 3 * CHUNK_SIZE steps as a fine one.
+fn blocked_by_voxel<I: Copy + Eq + std::hash::Hash>(
+    key: ChunkKey,
+    voxels: &[WorldVoxel<I>],
+    materials: &MaterialTable<I>,
+    origin: Vec3,
+    direction: Vec3,
+) -> bool {
+    let edge = CHUNK_SIZE_I;
+    let from = (origin.as_dvec3() - key.min_voxel().as_dvec3()) / f64::from(key.extent());
+    let dir = direction.as_dvec3();
+    // Clip to the chunk. A ray parallel to a grid plane needn't step on
+    // that axis. In particular don't multiply zero by infinity at a face.
+    let mut enter = 0.0_f64;
+    let mut leave = f64::INFINITY;
+    for axis in 0..3 {
+        if dir[axis] == 0. {
+            if !(0.0..f64::from(edge)).contains(&from[axis]) {
+                return false;
+            }
+        } else {
+            let a = -from[axis] / dir[axis];
+            let b = (f64::from(edge) - from[axis]) / dir[axis];
+            enter = enter.max(a.min(b));
+            leave = leave.min(a.max(b));
+        }
+    }
+    if enter >= leave || !leave.is_finite() {
+        return false;
+    }
+    let mut cell = (from + dir * enter)
+        .floor()
+        .as_ivec3()
+        .clamp(IVec3::ZERO, IVec3::splat(edge - 1));
+    let mut next = bevy::math::DVec3::splat(f64::INFINITY);
+    let step = dir.signum().as_ivec3();
+    let spacing = dir.recip().abs();
+    for axis in 0..3 {
+        if dir[axis] != 0. {
+            let face = cell[axis] + i32::from(step[axis] > 0);
+            next[axis] = (f64::from(face) - from[axis]) / dir[axis];
+        }
+    }
+    let n = PADDED_CHUNK_SIZE as i32;
+    let mut lookup = materials.lookup();
+    loop {
+        let axis = next.min_position();
+        let exit = next[axis];
+        // At an edge or corner the walk may touch a voxel for zero
+        // distance. Such a voxel must not occlude the ray.
+        if exit > enter {
+            let index = cell.x + 1 + n * (cell.y + 1 + n * (cell.z + 1));
+            if let WorldVoxel::Solid(material) = voxels[index as usize] {
+                if lookup.get(material).seen == Seen::Opaque {
+                    return true;
+                }
+            }
+        }
+        if exit >= leave {
+            return false;
+        }
+        cell[axis] += step[axis];
+        if !(0..edge).contains(&cell[axis]) {
+            return false;
+        }
+        enter = exit;
+        next[axis] += spacing[axis];
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::prelude::Translucency;
+
+    #[test]
+    fn spawning_rays_stop_only_at_opaque_voxels_on_their_path() {
+        let materials =
+            MaterialTable::of_translucent(vec![(2u8, Translucency::blended())]);
+        let n = PADDED_CHUNK_SIZE as usize;
+        let mut voxels = vec![WorldVoxel::Air; n * n * n];
+        // An open chunk with a single stone in its middle still joins all
+        // six faces. Neither the nearby water nor the padding occludes.
+        let index = |x, y, z| x + n * (y + n * z);
+        voxels[index(0, 5, 6)] = WorldVoxel::Solid(1);
+        voxels[index(8, 5, 6)] = WorldVoxel::Solid(2);
+        voxels[index(9, 6, 6)] = WorldVoxel::Solid(1);
+        for level in [0, 2, 6] {
+            let key = ChunkKey::containing(IVec3::splat(-1), level);
+            let hit = |x, y, direction| {
+                let origin =
+                    key.world_position() + Vec3::new(x, y, 5.5) * key.extent() as f32;
+                blocked_by_voxel(key, &voxels, &materials, origin, direction)
+            };
+            assert!(!hit(-2., 4.5, Vec3::X));
+            assert!(hit(-2., 5.5, Vec3::X));
+            assert!(hit(35., 5.5, Vec3::NEG_X));
+            assert!(hit(4., 5.5, Vec3::X));
+            assert!(!hit(12., 5.5, Vec3::X));
+            assert!(!hit(-1., 5.5, Vec3::Y));
+            let diagonal = Vec3::new(1., 1., 0.).normalize();
+            assert!(hit(0., -3., diagonal));
+            assert!(!hit(0., -2., diagonal), "touches just the corner");
         }
     }
 }

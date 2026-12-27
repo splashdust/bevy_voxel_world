@@ -8,7 +8,8 @@ use std::time::{Duration, Instant};
 use bevy::ecs::system::RunSystemOnce;
 use bevy::prelude::*;
 
-use super::super::{chunk_status, meshing_app, spawn_camera, update_until};
+use super::super::scripted_generator::ScriptedGenerator;
+use super::super::{chunk_status, meshing_app, spawn_camera, update_until, LiveValue};
 use super::reference::Reference;
 use crate::chunk_map::ChunkMap;
 use crate::light::LightSettings;
@@ -20,6 +21,13 @@ pub(super) const LAMP: u8 = 2;
 pub(super) const DIM_LAMP: u8 = 3;
 
 pub(super) type Scene = Arc<dyn Fn(IVec3) -> WorldVoxel + Send + Sync>;
+
+/// Returns a scene that shows whichever scene `live` holds at the time of each
+/// lookup, so a test can change the voxels of a world after it has started.
+pub(super) fn live_scene(live: &LiveValue<Scene>) -> Scene {
+    let live = live.clone();
+    Arc::new(move |position| live.get()(position))
+}
 
 /// A world's fill hint for each level-0 chunk position.
 pub(super) type Hints = Arc<dyn Fn(IVec3) -> FillHint + Send + Sync>;
@@ -96,6 +104,9 @@ pub(super) struct LampWorld {
     pub hints: Option<Hints>,
     /// Holds back meshing the chunk at its position until it is released.
     pub mesh_hold: Option<Arc<Hold>>,
+    /// Answers `NotYet` for the chunk keys it hasn't released, and records
+    /// the wanted data, with the scene giving the voxels of the keys it has.
+    pub scripted: Option<ScriptedGenerator>,
     pub translucent: Vec<(u8, Translucency)>,
 }
 
@@ -112,6 +123,7 @@ impl Default for LampWorld {
             spawning_distance: 2,
             hints: None,
             mesh_hold: None,
+            scripted: None,
             translucent: Vec::new(),
         }
     }
@@ -137,20 +149,15 @@ impl VoxelWorldConfig for LampWorld {
         ChunkDespawnStrategy::FarAway
     }
 
-    fn chunk_fill_hint(&self, key: ChunkKey) -> FillHint {
-        match (&self.hints, key.lod_level) {
-            (Some(hints), 0) => hints(key.position),
-            _ => FillHint::Unknown,
-        }
-    }
-
-    fn voxel_lookup_delegate(&self) -> VoxelLookupDelegate<Self::MaterialIndex> {
+    fn generator(&self) -> impl VoxelWorldGenerator<Self::MaterialIndex> {
         let scene = self.scene.clone();
         let hold = self.hold.clone();
-        Box::new(move |chunk, _, _| {
+        let hints = self.hints.clone();
+        let scene = generator_fn(move |key: ChunkKey| {
+            let chunk = key.position;
             let scene = scene.clone();
             let hold = hold.clone().filter(|hold| hold.chunk == chunk);
-            Box::new(move |position, _| {
+            move |position: IVec3| {
                 // A chunk task generates its padding first, while a walk of a
                 // chunk below reads only voxels inside the chunks above it, so
                 // holding back the padding holds back the chunk's task alone.
@@ -159,8 +166,13 @@ impl VoxelWorldConfig for LampWorld {
                     hold.wait();
                 }
                 scene(position)
-            })
+            }
         })
+        .with_fill_hint(move |key| match (&hints, key.lod_level) {
+            (Some(hints), 0) => hints(key.position),
+            _ => FillHint::Unknown,
+        });
+        Scripted::new(scene, self.scripted.clone())
     }
 
     fn chunk_meshing_delegate(
@@ -189,6 +201,45 @@ impl VoxelWorldConfig for LampWorld {
 
     fn emissive_materials(&self) -> Vec<(Self::MaterialIndex, Emission)> {
         self.emissive.clone()
+    }
+}
+
+/// The generator of a [`LampWorld`], or of another lit test world: its
+/// scene, answering `NotYet` where its script says so, and reporting the
+/// invalidations of its script.
+pub(super) struct Scripted<G> {
+    scene: G,
+    script: Option<ScriptedGenerator>,
+}
+
+impl<G> Scripted<G> {
+    pub fn new(scene: G, script: Option<ScriptedGenerator>) -> Self {
+        Self { scene, script }
+    }
+}
+
+impl<G: VoxelWorldGenerator<u8>> VoxelWorldGenerator<u8> for Scripted<G> {
+    fn chunk(&self, key: ChunkKey) -> ChunkAnswer<VoxelLookupFn<u8>> {
+        match &self.script {
+            Some(script) if !script.gives(key) => ChunkAnswer::NotYet,
+            _ => self.scene.chunk(key),
+        }
+    }
+
+    fn fill_hint(&self, key: ChunkKey) -> FillHint<u8> {
+        self.scene.fill_hint(key)
+    }
+
+    fn want(&self, wanted: &[ChunkKey]) {
+        if let Some(script) = &self.script {
+            script.want(wanted);
+        }
+    }
+
+    fn take_invalidations(&self) -> Vec<VoxelRange> {
+        self.script
+            .as_ref()
+            .map_or_else(Vec::new, |script| script.take_invalidations())
     }
 }
 

@@ -95,7 +95,7 @@ fn spawn_player(
     cursor: Single<&CursorOptions>,
 ) {
     // This system will run every frame until the character controller has been created
-    
+
     // First, we need to wait for solid ground to exist. Both BVW and Avian need to
     // finish doing their things first.
     // So we can just cast an Avian ray straight down from high above until it hits

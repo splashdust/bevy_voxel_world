@@ -8,7 +8,7 @@
 /// busy until the next frame. Work started later can then still go ahead of
 /// work that is waiting.
 ///
-use std::marker::PhantomData;
+use std::{collections::HashSet, marker::PhantomData};
 
 use bevy::{prelude::*, tasks::AsyncComputeTaskPool};
 
@@ -145,24 +145,48 @@ impl<C> PoolBudget<C> {
     /// Priority chunks start first, oldest first. They are few and something
     /// waits on them, so they start whenever `cap` allows. The others start in
     /// their order, only as many as the running target leaves slots for.
+    ///
+    /// A chunk waiting for data starts no task and takes no slot, so the
+    /// chunks after it in start order start in its place. A waiting priority
+    /// chunk goes back on the priority queue, where it was.
     pub fn start_chunk_tasks<P: PendingChunks>(&mut self, cap: usize, chunks: &mut P) {
+        let mut waiting = Vec::new();
+        let mut seen = HashSet::new();
         while self.has_room(JobKind::Chunk, cap) {
             let Some(entity) = chunks.pop_priority() else {
                 break;
             };
-            if chunks.start(entity) {
-                self.started(JobKind::Chunk);
+            match chunks.start(entity) {
+                Start::Started => self.started(JobKind::Chunk),
+                // The queue can hold a chunk twice, and the chunk goes back
+                // only once.
+                Start::WaitsForData => {
+                    if seen.insert(entity) {
+                        waiting.push(entity);
+                    }
+                }
+                Start::NotPending => {}
             }
         }
+        chunks.put_back_priority(waiting);
 
-        let slots = self.slots(JobKind::Chunk, cap);
-        if slots == 0 {
-            return;
-        }
-        for entity in first_in_start_order(chunks.others(), slots) {
-            if chunks.start(entity) {
-                self.started(JobKind::Chunk);
+        let mut slots = self.slots(JobKind::Chunk, cap);
+        let mut candidates = chunks.others();
+        // A round only follows one in which chunks were waiting for data.
+        // Each round takes twice as many candidates as the round before, so
+        // many waiting chunks cost a few rounds rather than one per slot.
+        let mut round = slots;
+        while slots > 0 && !candidates.is_empty() {
+            for entity in take_first_in_start_order(&mut candidates, round) {
+                if slots == 0 {
+                    break;
+                }
+                if chunks.start(entity) == Start::Started {
+                    self.started(JobKind::Chunk);
+                    slots -= 1;
+                }
             }
+            round = round.saturating_mul(2);
         }
     }
 
@@ -184,30 +208,62 @@ pub(crate) trait PendingChunks {
     /// have moved on, in which case starting it does nothing.
     fn pop_priority(&mut self) -> Option<Entity>;
 
+    /// Puts `entities` back at the front of the priority queue, in their
+    /// order, oldest first.
+    fn put_back_priority(&mut self, entities: Vec<Entity>);
+
     /// The Pending chunks without priority, each with its order.
     fn others(&self) -> Vec<(Self::Order, Entity)>;
 
-    /// Starts the chunk's task. Returns whether it started.
-    fn start(&mut self, entity: Entity) -> bool;
+    /// Starts the task of the chunk, and returns whether it started.
+    fn start(&mut self, entity: Entity) -> Start;
+}
+
+/// What came of trying to start the task of a Pending chunk.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Start {
+    Started,
+    /// The chunk has since moved on from Pending, or despawned.
+    NotPending,
+    /// The generator doesn't have the voxels of the chunk yet, and the chunk
+    /// has no voxels of its own to start on. It stays Pending.
+    WaitsForData,
 }
 
 /// The `count` candidates first in start order, in the order to start them.
 ///
 /// The task pool runs tasks in the order they start, so the earliest in start
 /// order starts first.
+#[cfg(any(feature = "light_propagation", test))]
 pub(crate) fn first_in_start_order<O: Ord + Copy, T>(
     mut candidates: Vec<(O, T)>,
+    count: usize,
+) -> Vec<T> {
+    take_first_in_start_order(&mut candidates, count)
+}
+
+/// Takes the `count` candidates first in start order out of `candidates`, and
+/// returns them in the order to start them. The rest stay in `candidates`, in
+/// no order.
+///
+/// It costs time in proportion to the candidates, and to `count log count`
+/// for the sort.
+pub(crate) fn take_first_in_start_order<O: Ord + Copy, T>(
+    candidates: &mut Vec<(O, T)>,
     count: usize,
 ) -> Vec<T> {
     if count == 0 {
         return Vec::new();
     }
-    if candidates.len() > count {
+    let mut first = if candidates.len() > count {
         candidates.select_nth_unstable_by_key(count - 1, |&(order, _)| order);
-        candidates.truncate(count);
-    }
-    candidates.sort_unstable_by_key(|&(order, _)| order);
-    candidates.into_iter().map(|(_, item)| item).collect()
+        let rest = candidates.split_off(count);
+        std::mem::replace(candidates, rest)
+    } else {
+        std::mem::take(candidates)
+    };
+    first.sort_unstable_by_key(|&(order, _)| order);
+    first.into_iter().map(|(_, item)| item).collect()
 }
 
 #[cfg(test)]
@@ -293,6 +349,8 @@ mod tests {
         priority: Vec<Entity>,
         others: Vec<(u32, Entity)>,
         started: Vec<Entity>,
+        /// The chunks whose generator doesn't have their voxels yet.
+        waiting: Vec<Entity>,
     }
 
     impl Chunks {
@@ -304,7 +362,23 @@ mod tests {
                     .map(|&(order, i)| (order, entity(i)))
                     .collect(),
                 started: Vec::new(),
+                waiting: Vec::new(),
             }
+        }
+
+        /// Returns these chunks, with `waiting` waiting for data.
+        fn waiting(mut self, waiting: &[u32]) -> Self {
+            self.waiting = waiting.iter().map(|&i| entity(i)).collect();
+            self
+        }
+
+        /// Returns the priority queue, oldest first.
+        fn priority(&self) -> Vec<u32> {
+            self.priority
+                .iter()
+                .rev()
+                .map(|entity| entity.index_u32())
+                .collect()
         }
 
         fn started(&self) -> Vec<u32> {
@@ -322,14 +396,21 @@ mod tests {
             self.priority.pop()
         }
 
+        fn put_back_priority(&mut self, entities: Vec<Entity>) {
+            self.priority.extend(entities.into_iter().rev());
+        }
+
         fn others(&self) -> Vec<(u32, Entity)> {
             self.others.clone()
         }
 
-        fn start(&mut self, entity: Entity) -> bool {
+        fn start(&mut self, entity: Entity) -> Start {
+            if self.waiting.contains(&entity) {
+                return Start::WaitsForData;
+            }
             self.others.retain(|&(_, other)| other != entity);
             self.started.push(entity);
-            true
+            Start::Started
         }
     }
 
@@ -361,6 +442,44 @@ mod tests {
         let mut chunks = Chunks::new(&[], &[(3, 3), (1, 1), (2, 2)]);
         budget.start_chunk_tasks(100, &mut chunks);
         assert_eq!(chunks.started(), vec![1]);
+    }
+
+    #[test]
+    fn a_chunk_waiting_for_data_takes_no_slot_and_the_next_in_start_order_starts() {
+        let mut budget = budget(1);
+        budget.set_running(JobKind::Test, 2);
+        let mut chunks =
+            Chunks::new(&[], &[(3, 3), (1, 1), (2, 2), (4, 4)]).waiting(&[1, 3]);
+        budget.start_chunk_tasks(100, &mut chunks);
+        assert_eq!(chunks.started(), vec![2, 4]);
+    }
+
+    #[test]
+    fn past_many_chunks_waiting_for_data_only_as_many_start_as_there_are_slots() {
+        let mut budget = budget(1);
+        budget.set_running(JobKind::Test, 2);
+        let others: Vec<(u32, u32)> = (1..=10).rev().map(|i| (i, i)).collect();
+        let mut chunks = Chunks::new(&[], &others).waiting(&[1, 2, 3, 4, 5, 6]);
+        budget.start_chunk_tasks(100, &mut chunks);
+        assert_eq!(chunks.started(), vec![7, 8]);
+    }
+
+    #[test]
+    fn a_priority_chunk_waiting_for_data_goes_back_on_its_queue_in_its_place() {
+        let mut budget = budget(1);
+        let mut chunks = Chunks::new(&[5, 6, 7], &[]).waiting(&[5, 7]);
+        budget.start_chunk_tasks(100, &mut chunks);
+        assert_eq!(chunks.started(), vec![6]);
+        assert_eq!(chunks.priority(), vec![5, 7]);
+    }
+
+    #[test]
+    fn a_priority_chunk_waiting_for_data_leaves_room_up_to_the_cap() {
+        let mut budget = budget(1);
+        let mut chunks = Chunks::new(&[1, 2, 3, 4], &[]).waiting(&[1, 2]);
+        budget.start_chunk_tasks(2, &mut chunks);
+        assert_eq!(chunks.started(), vec![3, 4]);
+        assert_eq!(chunks.priority(), vec![1, 2]);
     }
 
     #[test]

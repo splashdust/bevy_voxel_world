@@ -1113,6 +1113,61 @@ fn a_translucent_face_beside_unset_shows_in_a_coarse_chunk() {
     assert_eq!(quads_of(&meshes, GLASS).len(), 2 * 6);
 }
 
+/// At LOD 2 the left and right water surfaces are one and three
+/// level-0 voxels above their common base. The exposed part of the step
+/// belongs to the right cell, even across a chunk boundary.
+#[test]
+fn lowered_water_tops_and_their_sides_meet_at_chunk_edges() {
+    for left in [0, 5, 32] {
+        let n = PADDED_CHUNK_SIZE as usize;
+        let shape = UVec3::splat(PADDED_CHUNK_SIZE);
+        let at = left + n * (2 + n * 2);
+        let mut array = vec![WorldVoxel::Air; n * n * n];
+        array[at..=at + 1].fill(WorldVoxel::Solid(WATER));
+        let mut input =
+            meshing_input(Arc::from(array), shape, shape, 2, Arc::new(|_| [0; 3]));
+        input.materials = translucent_materials();
+        input.lowered_tops = Some(Arc::from([(at as u16, 3), (at as u16 + 1, 1)]));
+        let meshes = generate_chunk_mesh(&input);
+        let water = meshes.get(input.materials.face_group(WATER)).unwrap();
+        let Some(VertexAttributeValues::Float32x3(positions)) =
+            water.attribute(Mesh::ATTRIBUTE_POSITION)
+        else {
+            panic!()
+        };
+        let mut steps = 0;
+        let mut tops = [0; 2];
+        let (quads, remainder) = positions.as_chunks::<4>();
+        assert!(remainder.is_empty());
+        for quad in quads {
+            let at_step = quad.iter().all(|p| p[0] == (left + 1) as f32);
+            let min = quad.iter().map(|p| p[1]).fold(f32::INFINITY, f32::min);
+            let max = quad.iter().map(|p| p[1]).fold(f32::NEG_INFINITY, f32::max);
+            if at_step {
+                assert_eq!((min, max), (2.25, 2.75));
+                steps += 1;
+            } else if max > 2.0 {
+                let side = usize::from(quad.iter().any(|p| p[0] > (left + 1) as f32));
+                assert_eq!(max, [2.25, 2.75][side]);
+                if min == max {
+                    tops[side] += 1;
+                } else {
+                    assert_eq!(min, 2.0);
+                }
+            }
+        }
+        // Both the outward and the reverse faces end at the same height.
+        assert_eq!(
+            tops,
+            [
+                if left == 0 { 0 } else { 2 },
+                if left == 32 { 0 } else { 2 }
+            ]
+        );
+        assert_eq!(steps, if left == 32 { 0 } else { 2 });
+    }
+}
+
 #[test]
 fn a_material_listed_twice_takes_its_first_entry() {
     let materials =

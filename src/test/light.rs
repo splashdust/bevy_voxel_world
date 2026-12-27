@@ -28,6 +28,8 @@ mod glowing;
 #[cfg(feature = "light_propagation")]
 mod hinted_air;
 #[cfg(feature = "light_propagation")]
+mod invalidation;
+#[cfg(feature = "light_propagation")]
 mod look;
 #[cfg(feature = "light_propagation")]
 mod materials;
@@ -59,6 +61,8 @@ mod slots;
 mod sub_grids;
 #[cfg(feature = "light_propagation")]
 mod voxel_light;
+#[cfg(feature = "light_propagation")]
+mod waiting_for_data;
 #[cfg(feature = "light_propagation")]
 mod wasm;
 
@@ -203,8 +207,8 @@ mod with_feature {
     use bevy::prelude::*;
 
     use super::super::{
-        chunk_keys, chunk_status, chunk_status_of, floor_voxel, meshing_app,
-        spawn_camera, update_until, FloorWorld,
+        chunk_keys, chunk_status, chunk_status_of, floor_generator, meshing_app,
+        spawn_camera, update_until,
     };
     use crate::light::LightSettings;
     use crate::prelude::*;
@@ -277,8 +281,8 @@ mod with_feature {
             2
         }
 
-        fn voxel_lookup_delegate(&self) -> VoxelLookupDelegate<Self::MaterialIndex> {
-            Box::new(|_, _, _| Box::new(|pos, _| floor_voxel(pos)))
+        fn generator(&self) -> impl VoxelWorldGenerator<Self::MaterialIndex> {
+            floor_generator()
         }
 
         fn light_propagation(&self) -> Option<LightPropagation> {
@@ -339,8 +343,8 @@ mod with_feature {
             2
         }
 
-        fn voxel_lookup_delegate(&self) -> VoxelLookupDelegate<Self::MaterialIndex> {
-            FloorWorld.voxel_lookup_delegate()
+        fn generator(&self) -> impl VoxelWorldGenerator<Self::MaterialIndex> {
+            floor_generator()
         }
 
         fn light_propagation(&self) -> Option<LightPropagation> {

@@ -18,7 +18,7 @@ So let there be dark!
 To do this, we can turn on the `light_propagation` feature of `bevy_voxel_world`. In your `cargo.toml`, change the BVW dependency to:
 
 ```toml
-bevy_voxel_world = { version = "0.20.0", features = ["light_propagation"] }
+bevy_voxel_world = { version = "0.21.0", features = ["light_propagation"] }
 ```
 
 Then, in your `VoxelWorldConfig` implementation, add this to activate light propagation:
@@ -190,10 +190,10 @@ App::new()
     // ...
 ```
 
-And behold, now you should be able to place glowing blocks of lava with the left mouse button!
+And behold, now you should be able to place glowing lava voxels with the left mouse button!
 
 <img alt="Glowing lava" src="img/lava.png" />
 
-Now you can go explore the caves and place lava blocks to see where you go!
+Now you can go explore the caves and place lava voxels to see where you go!
 
 Try adding some `Bloom` to the camera to put a nice glow around the emissive voxels :)

@@ -74,8 +74,8 @@ impl VoxelWorldConfig for BoxWorld {
         2
     }
 
-    fn voxel_lookup_delegate(&self) -> VoxelLookupDelegate<Self::MaterialIndex> {
-        Box::new(|_, _, _| Box::new(|position, _| voxel(position)))
+    fn generator(&self) -> impl VoxelWorldGenerator<Self::MaterialIndex> {
+        generator_fn(|_key| voxel)
     }
 }
 

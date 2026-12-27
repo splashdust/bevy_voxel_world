@@ -1,4 +1,7 @@
-//! Sky probes: settling the columns a chunk's own task left provisional.
+//! Sky probes
+//!
+//! This module settles the columns that the task of a chunk left
+//! provisional, with sky probes.
 //!
 //! A chunk whose task couldn't settle every column it lets sky light into waits
 //! here, with the positions above it whose voxels its answer takes in. A sky
@@ -23,6 +26,14 @@
 //! moved by the time it finishes, its mask is thrown away and the position is
 //! probed again.
 //!
+//! A probe of a position whose voxels the generator doesn't have yet doesn't
+//! start, and takes no thread. Its position stays queued and joins the wanted
+//! data, so the generator knows to load it, and the probe starts once the
+//! generator has the voxels. The positions where the walks of chunk tasks
+//! found voxels missing join the wanted data after them, before a probe has
+//! asked for them. The chunks below keep showing their provisional direct sky
+//! until the probe has run.
+//!
 //! A waiting chunk that retires ripples relights from its face neighbours,
 //! which may have read its provisional direct sky. A chunk retiring with every
 //! column settled relights nothing.
@@ -40,6 +51,8 @@ use super::faces::Face;
 use super::fill::driver::{field_of, SkyFillWork};
 use super::fill::open_cells;
 use super::filter::FilterTable;
+use super::invalidation::Touched;
+use super::lookups::level_0_lookup;
 use super::record::{FilterCounts, Recorded, SkyRecord};
 use super::relight::LightWork;
 use super::sky::{
@@ -52,7 +65,8 @@ use super::LightSettings;
 use crate::chunk::{ChunkKey, CHUNK_SIZE_F, CHUNK_SIZE_I, CHUNK_SIZE_U};
 use crate::chunk_map::ChunkMap;
 use crate::configuration::VoxelWorldConfig;
-use crate::pool_budget::{first_in_start_order, JobKind, PoolBudget};
+use crate::generator::{SharedGenerator, VoxelRange, WorldGenerator};
+use crate::pool_budget::{take_first_in_start_order, JobKind, PoolBudget};
 use crate::voxel_edits::VoxelEdits;
 use crate::voxel_world::VoxelWorldCamera;
 
@@ -199,6 +213,12 @@ pub(crate) struct SkyProbes<C: VoxelWorldConfig> {
     pub reads_cells: bool,
     /// The light filters of the world.
     pub filters: FilterTable<C::MaterialIndex>,
+    /// The positions whose probes the generator answered `NotYet`, in the
+    /// order they were asked.
+    not_yet: Vec<IVec3>,
+    /// The positions where the walks of chunk tasks found the generator
+    /// doesn't have the voxels yet, which no probe has asked for since.
+    walk_rows: Vec<IVec3>,
     _world: PhantomData<C>,
 }
 
@@ -214,11 +234,15 @@ impl<C: VoxelWorldConfig> SkyProbes<C> {
             relight: Vec::new(),
             touched: Vec::new(),
             reads_cells: false,
+            not_yet: Vec::new(),
+            walk_rows: Vec::new(),
             _world: PhantomData,
         }
     }
 
-    /// Whether no probe is running, and no chunk waits for one.
+    /// Returns whether no probe is running, and no chunk waits for one. A
+    /// chunk waits while a probe it needs waits for the generator to have its
+    /// voxels.
     pub fn is_settled(&self) -> bool {
         let none = HashSet::new();
         self.running.is_empty()
@@ -252,12 +276,13 @@ impl<C: VoxelWorldConfig> SkyProbes<C> {
         solved: &mut Solved,
         record: &mut SkyRecord,
         edits: &VoxelEdits<C, C::MaterialIndex>,
-        world: &C,
+        generator: &SharedGenerator<C::MaterialIndex>,
         view: &LightView,
     ) {
-        let Some(found) = solved.sky.take() else {
+        let Some(mut found) = solved.sky.take() else {
             return;
         };
+        let missing = std::mem::take(&mut found.missing);
         let inputs = solved.light.inputs.clone();
         let counts = edit_counts(edits, position, found.known.len());
         let fresh = found.generation == record.generation();
@@ -268,7 +293,14 @@ impl<C: VoxelWorldConfig> SkyProbes<C> {
                 .zip(found.edits.iter().zip(&counts))
                 .any(|(known, (noted, now))| *known && noted != now);
         let (sky, filtered, known) = if stale {
-            from_hints(world, edits, position, found.open, &counts, &self.filters)
+            from_hints(
+                generator,
+                edits,
+                position,
+                found.open,
+                &counts,
+                &self.filters,
+            )
         } else {
             (
                 inputs.columns.sky,
@@ -278,6 +310,11 @@ impl<C: VoxelWorldConfig> SkyProbes<C> {
         };
         let answer =
             self.settle(position, entity, (sky, filtered), known, &counts, record);
+        for above in missing {
+            if self.needs(above) && !self.walk_rows.contains(&above) {
+                self.walk_rows.push(above);
+            }
+        }
         if answer != inputs.columns {
             if !answer.lights_like(&inputs.columns) {
                 self.relight.push(position);
@@ -407,6 +444,27 @@ impl<C: VoxelWorldConfig> SkyProbes<C> {
         self.waiting.contains_key(&position)
     }
 
+    /// Returns whether a waiting chunk below `position` doesn't know the
+    /// voxels of `position` yet.
+    fn needs(&self, position: IVec3) -> bool {
+        let Some(heights) = self.columns.get(&position.xz()) else {
+            return false;
+        };
+        heights.iter().filter(|y| **y < position.y).any(|y| {
+            let below = IVec3::new(position.x, *y, position.z);
+            let index = (position.y - y - 1) as usize;
+            self.waiting[&below].known.get(index) == Some(&false)
+        })
+    }
+
+    /// Returns the positions probes wait to read until the generator has
+    /// their voxels, most wanted first: the positions whose probes the
+    /// generator answered `NotYet`, then those where walks of chunk tasks
+    /// found voxels missing.
+    pub fn wanted(&self) -> impl Iterator<Item = IVec3> + '_ {
+        self.not_yet.iter().chain(&self.walk_rows).copied()
+    }
+
     /// The chunks that started or stopped waiting since this was last called.
     pub fn take_touched(&mut self) -> Vec<IVec3> {
         std::mem::take(&mut self.touched)
@@ -529,13 +587,13 @@ impl<C: VoxelWorldConfig> SkyProbes<C> {
         padding: Columns,
         record: &mut SkyRecord,
         edits: &VoxelEdits<C, C::MaterialIndex>,
-        world: &C,
+        generator: &SharedGenerator<C::MaterialIndex>,
     ) -> ColumnAnswer {
         let window = self.rule.window(position.y);
         let open = if window == 0 { [!0; CHUNK] } else { padding };
         let counts = edit_counts(edits, position, super::sky::walkable(window) as usize);
         let (sky, filtered, known) =
-            from_hints(world, edits, position, open, &counts, &self.filters);
+            from_hints(generator, edits, position, open, &counts, &self.filters);
         self.settle(position, entity, (sky, filtered), known, &counts, record)
     }
 
@@ -549,9 +607,9 @@ impl<C: VoxelWorldConfig> SkyProbes<C> {
         position: IVec3,
         record: &mut SkyRecord,
         edits: &VoxelEdits<C, C::MaterialIndex>,
-        world: &C,
+        generator: &SharedGenerator<C::MaterialIndex>,
     ) -> ColumnAnswer {
-        self.answer_again(position, ENTRY, [!0; CHUNK], record, edits, world)
+        self.answer_again(position, ENTRY, [!0; CHUNK], record, edits, generator)
     }
 
     /// Gives the waiting chunk at `position` the entity `entity`: a chunk
@@ -569,6 +627,19 @@ impl<C: VoxelWorldConfig> SkyProbes<C> {
         self.rule = rule;
     }
 
+    /// Drops the running probes of the positions of `touched`, whose voxels
+    /// the generator changed. Waiting chunks probe them again.
+    pub fn drop_probes(&mut self, touched: &Touched) {
+        let probing = &mut self.probing;
+        self.running.retain(|probe| {
+            let keep = !touched.contains(probe.position);
+            if !keep {
+                probing.remove(&probe.position);
+            }
+            keep
+        });
+    }
+
     /// Forgets every waiting chunk and drops the running probes.
     fn clear(&mut self) {
         if self.reads_cells {
@@ -579,6 +650,8 @@ impl<C: VoxelWorldConfig> SkyProbes<C> {
         self.running.clear();
         self.probing.clear();
         self.relight.clear();
+        self.not_yet.clear();
+        self.walk_rows.clear();
     }
 
     /// Collects finished probes: records each mask whose position wasn't
@@ -637,14 +710,30 @@ impl<C: VoxelWorldConfig> SkyProbes<C> {
     /// Starts probes for the waiting chunks, fewest provisional columns first
     /// and nearest a camera among equals, as many as the task pool has idle
     /// threads. While chunk tasks keep every thread busy, none start.
+    ///
+    /// The positions whose probes the generator answered `NotYet` before are
+    /// asked again first. A probe the generator answers `NotYet` doesn't
+    /// start and takes no thread, so the next candidate is asked instead.
     pub fn start(
         mut probes: ResMut<Self>,
         mut budget: ResMut<PoolBudget<C>>,
         settings: Res<LightSettings<C>>,
         edits: Res<VoxelEdits<C, C::MaterialIndex>>,
         cameras: Query<&GlobalTransform, With<VoxelWorldCamera<C>>>,
-        configuration: Res<C>,
+        generator: Res<WorldGenerator<C>>,
     ) {
+        let probes = probes.as_mut();
+        // Positions no waiting chunk needs any more are no longer wanted.
+        let mut wanted = std::mem::take(&mut probes.not_yet);
+        wanted.retain(|position| probes.needs(*position));
+        probes.not_yet = wanted;
+        let mut rows = std::mem::take(&mut probes.walk_rows);
+        rows.retain(|position| {
+            probes.needs(*position)
+                && !probes.probing.contains(position)
+                && !probes.not_yet.contains(position)
+        });
+        probes.walk_rows = rows;
         if probes.waiting.is_empty() {
             return;
         }
@@ -659,45 +748,18 @@ impl<C: VoxelWorldConfig> SkyProbes<C> {
         if count == 0 {
             return;
         }
-        let cameras: Vec<Vec3> =
-            cameras.iter().map(|camera| camera.translation()).collect();
-        let candidates: Vec<((u32, u32), IVec3)> = probes
-            .waiting
-            .iter()
-            .filter_map(|(position, chunk)| {
-                let next = chunk.next(*position, &probes.probing)?;
-                let unproved = chunk.sky.iter().map(|column| column.count_ones()).sum();
-                Some(((unproved, distance_to_nearest(*position, &cameras)), next))
-            })
-            .collect();
-        if candidates.is_empty() {
-            return;
-        }
-        // Chunks above each other wait on the same positions, so more
-        // candidates than probes are taken to find enough different ones.
-        let mut targets = Vec::with_capacity(count);
-        for target in first_in_start_order(candidates, count * 4) {
-            if targets.len() == count {
-                break;
-            }
-            if !targets.contains(&target) {
-                targets.push(target);
-            }
-        }
-
-        let thread_pool = AsyncComputeTaskPool::get();
         let generation = settings.record.lock().unwrap().generation();
-        let delegate = configuration.voxel_lookup_delegate();
-        for position in targets {
-            let mut lookup = delegate(position, 0, None);
+        let mut start = |probes: &mut Self, position: IVec3| -> bool {
+            let Some(mut lookup) = level_0_lookup(&generator.generator, position) else {
+                return false;
+            };
             let bucket = edits.buckets(std::iter::once(position)).pop().flatten();
             let cells = probes.reads_cells;
             let filters = probes.filters.clone();
-            let task = thread_pool.spawn(async move {
+            let task = AsyncComputeTaskPool::get().spawn(async move {
                 #[cfg(feature = "trace")]
                 let _span = bevy::log::info_span!("sky_probe").entered();
-                let lookup = |at| lookup(at, None);
-                probe_position(position, lookup, bucket.as_deref(), cells, &filters)
+                probe_position(position, &mut lookup, bucket.as_deref(), cells, &filters)
             });
             probes.probing.insert(position);
             probes.running.push(Probe {
@@ -708,14 +770,68 @@ impl<C: VoxelWorldConfig> SkyProbes<C> {
             });
             budget.started(JobKind::SkyProbe);
             settings.counters().probes.fetch_add(1, Ordering::Relaxed);
+            true
+        };
+
+        let mut started = 0;
+        let mut not_yet = Vec::new();
+        for position in std::mem::take(&mut probes.not_yet) {
+            if started < count && start(probes, position) {
+                started += 1;
+            } else {
+                not_yet.push(position);
+            }
         }
+        // Positions answered `NotYet` before aren't candidates, so a chunk
+        // waiting on one of them can probe the positions above it meanwhile.
+        let mut skip = probes.probing.clone();
+        skip.extend(not_yet.iter().copied());
+        let cameras: Vec<Vec3> =
+            cameras.iter().map(|camera| camera.translation()).collect();
+        let mut candidates: Vec<((u32, u32), IVec3)> = probes
+            .waiting
+            .iter()
+            .filter_map(|(position, chunk)| {
+                let next = chunk.next(*position, &skip)?;
+                let unproved = chunk.sky.iter().map(|column| column.count_ones()).sum();
+                Some(((unproved, distance_to_nearest(*position, &cameras)), next))
+            })
+            .collect();
+        // Chunks above each other wait on the same positions, and the
+        // generator may not have some of them, so more candidates than
+        // probes are taken, more each round, to find enough to start.
+        let mut round = (count - started) * 4;
+        while started < count && !candidates.is_empty() {
+            for position in take_first_in_start_order(&mut candidates, round) {
+                if started == count {
+                    break;
+                }
+                if !skip.insert(position) {
+                    continue;
+                }
+                if start(probes, position) {
+                    started += 1;
+                } else {
+                    not_yet.push(position);
+                }
+            }
+            round = round.saturating_mul(2);
+        }
+        probes.walk_rows.retain(|position| !skip.contains(position));
+        probes.not_yet = not_yet;
     }
 }
 
-/// Picks up a `reset_light` call: forgets the sky record and the sky fill
-/// field, works every loaded
-/// chunk's column answer out again from its padding row, the fill hints and
-/// the loaded chunks' own voxels, and relights every chunk.
+/// Picks up a light reset: forgets the sky record and the sky fill field,
+/// works the column answer of every loaded chunk out again from its padding
+/// row, the fill hints and the voxels of the loaded chunks, and relights
+/// every chunk.
+///
+/// The voxels of a loaded chunk inside a range invalidated since the last
+/// reset are stale, so they stay out of the record.
+///
+/// With no reset asked for, it relights around the ranges invalidated since
+/// it last ran instead: see [`invalidation`](super::invalidation).
 pub(crate) fn reset_light<C: VoxelWorldConfig>(
     settings: Res<LightSettings<C>>,
     mut work: ResMut<LightWork<C>>,
@@ -723,9 +839,21 @@ pub(crate) fn reset_light<C: VoxelWorldConfig>(
     fill: Option<ResMut<SkyFillWork<C>>>,
     chunk_map: Res<ChunkMap<C, C::MaterialIndex>>,
     edits: Res<VoxelEdits<C, C::MaterialIndex>>,
-    configuration: Res<C>,
+    generator: Res<WorldGenerator<C>>,
 ) {
+    let invalidated = std::mem::take(&mut *settings.invalidated.lock().unwrap());
     if !settings.reset.swap(false, Ordering::AcqRel) {
+        if !invalidated.is_empty() {
+            super::invalidation::relight_around(
+                &invalidated,
+                &settings,
+                &mut work,
+                probes.map(|probes| probes.into_inner()),
+                &chunk_map,
+                &edits,
+                &generator.generator,
+            );
+        }
         return;
     }
     settings.walks.lock().unwrap().clear();
@@ -742,38 +870,56 @@ pub(crate) fn reset_light<C: VoxelWorldConfig>(
             &mut record,
             &chunk_map,
             &edits,
-            &configuration,
+            &generator.generator,
+            &invalidated,
             !regenerates,
         );
     }
     work.trigger_all();
 }
 
-/// Forgets every waiting chunk, records every loaded world chunk's own mask,
-/// and works each one's column answer out again from its padding row, the
-/// fill hints and `record`, under the sky rule of `probes`. Chunks whose
-/// answer changed get it in the world view `view`.
+/// Forgets every waiting chunk, records the own mask of every loaded world
+/// chunk, and works the column answer of each one out again from its padding
+/// row, the fill hints and `record`, under the sky rule of `probes`. Chunks
+/// whose answer changed get it in the world view `view`.
 ///
-/// With `record_solid` false, a chunk holding a solid voxel isn't recorded.
-/// Such chunks are about to generate again under a new split between opaque
-/// and translucent materials, so the inputs the view holds for them are
-/// stale. Each one records itself as its new light lands, and the chunks
-/// below read the positions above from sky probes until then.
+/// Two kinds of loaded chunk stay out of the record, since the inputs the
+/// view holds for them are stale:
+///
+/// - A chunk whose voxels touch a range of `stale`. The generator has changed
+///   those voxels since the chunk was generated.
+/// - With `record_solid` false, a chunk holding a solid voxel. Such chunks
+///   are about to generate again under a new split between opaque and
+///   translucent materials.
+///
+/// Each of them records itself as its new light lands, and the chunks below
+/// read its position from sky probes until then.
 ///
 /// Returns the positions of the chunks whose direct sky changed.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn answer_loaded_again<C: VoxelWorldConfig>(
     probes: &mut SkyProbes<C>,
     view: &LightView,
     record: &mut SkyRecord,
     chunk_map: &ChunkMap<C, C::MaterialIndex>,
     edits: &VoxelEdits<C, C::MaterialIndex>,
-    world: &C,
+    generator: &SharedGenerator<C::MaterialIndex>,
+    stale: &[VoxelRange],
     record_solid: bool,
 ) -> Vec<IVec3> {
     probes.clear();
+    let is_stale = |position: IVec3| {
+        let chunk = VoxelRange::of_chunk(ChunkKey::new(position, 0));
+        stale.iter().any(|range| {
+            range.min.cmplt(chunk.max).all() && chunk.min.cmplt(range.max).all()
+        })
+    };
     let loaded: Vec<(IVec3, Entity, ColumnAnswer)> = {
         let view = view.read();
-        for (position, chunk) in view.world_chunks() {
+        let fresh = view
+            .world_chunks()
+            .filter(|(position, _)| !is_stale(*position));
+        for (position, chunk) in fresh {
             let inputs = &chunk.light.inputs;
             if !record_solid && !matches!(inputs.solid(), super::inputs::Occupancy::Open)
             {
@@ -803,13 +949,13 @@ pub(crate) fn answer_loaded_again<C: VoxelWorldConfig>(
     let mut changed = Vec::new();
     for (position, entity, columns) in loaded.into_iter().chain(air) {
         let answer = if entity == ENTRY {
-            probes.answer_air(position, record, edits, world)
+            probes.answer_air(position, record, edits, generator)
         } else {
             let Some(data) = chunk_map.get(&ChunkKey::new(position, 0)) else {
                 continue;
             };
             let padding = padding_row(data, &probes.filters);
-            probes.answer_again(position, entity, padding, record, edits, world)
+            probes.answer_again(position, entity, padding, record, edits, generator)
         };
         if !answer.lights_like(&columns) {
             changed.push(position);
@@ -839,7 +985,7 @@ fn edit_counts<C, I: Copy + PartialEq>(
 /// settle. A hint is ignored for a position whose edit stamp in `counts`,
 /// read from `edits`, says it has edits.
 fn from_hints<C: VoxelWorldConfig>(
-    world: &C,
+    generator: &SharedGenerator<C::MaterialIndex>,
     edits: &VoxelEdits<C, C::MaterialIndex>,
     position: IVec3,
     open: Columns,
@@ -852,7 +998,7 @@ fn from_hints<C: VoxelWorldConfig>(
     for (index, count) in counts.iter().enumerate() {
         let above = position + IVec3::Y * (index as i32 + 1);
         let edited = edits.stamp_has_edits(*count);
-        let hint = world.chunk_fill_hint(ChunkKey::new(above, 0));
+        let hint = generator.fill_hint(ChunkKey::new(above, 0));
         match HintedColumns::of(hint, edited, filters) {
             HintedColumns::Clear(filters) => {
                 filters.add_to(&mut filtered);
@@ -873,12 +1019,12 @@ pub(crate) fn air_answer<C: VoxelWorldConfig>(
     position: IVec3,
     record: &mut SkyRecord,
     edits: &VoxelEdits<C, C::MaterialIndex>,
-    world: &C,
+    generator: &SharedGenerator<C::MaterialIndex>,
 ) -> ColumnAnswer {
     let window = rule.window(position.y);
     let counts = edit_counts(edits, position, super::sky::walkable(window) as usize);
     let (mut sky, mut filtered, mut known) =
-        from_hints(world, edits, position, [!0; CHUNK], &counts, filters);
+        from_hints(generator, edits, position, [!0; CHUNK], &counts, filters);
     for (index, known) in known.iter_mut().enumerate() {
         if *known {
             continue;

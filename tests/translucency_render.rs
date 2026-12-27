@@ -98,8 +98,8 @@ impl VoxelWorldConfig for ShadowWorld {
         3
     }
 
-    fn voxel_lookup_delegate(&self) -> VoxelLookupDelegate<Self::MaterialIndex> {
-        Box::new(|_, _, _| Box::new(|position, _| voxel(position)))
+    fn generator(&self) -> impl VoxelWorldGenerator<Self::MaterialIndex> {
+        generator_fn(|_key| voxel)
     }
 
     fn voxel_texture(&self) -> Option<(String, u32)> {

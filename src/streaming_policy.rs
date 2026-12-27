@@ -4,7 +4,7 @@
 /// and which to retire, and at which LOD level. It reads no Bevy world state, so
 /// it can be tested with plain values.
 ///
-use std::collections::VecDeque;
+use std::{collections::VecDeque, sync::Arc};
 
 use bevy::{
     camera::primitives::{Aabb, Frustum},
@@ -16,12 +16,15 @@ use bevy::{
 use rand::{Rng, RngExt};
 
 use crate::{
+    blended_order::is_orthographic,
     chunk::{
         chunk_containing, ChunkData, ChunkKey, CHUNK_SIZE_F, CHUNK_SIZE_I, MAX_LOD_LEVEL,
     },
     configuration::{
-        ChunkDespawnStrategy, ChunkSpawnStrategy, FillHint, LodLevel, VoxelWorldConfig,
+        CameraView, ChunkDespawnStrategy, ChunkSpawnStrategy, FillHint, LodLevel,
+        ViewProjection, VoxelWorldConfig,
     },
+    generator::{VoxelRange, VoxelWorldGenerator},
     material_table::{MaterialTable, Seen},
     voxel::WorldVoxel,
 };
@@ -48,6 +51,8 @@ pub(crate) struct CameraSnapshot {
     frustum: Frustum,
     /// In physical pixels; zero while the camera has no render target.
     viewport_size: UVec2,
+    /// What `chunk_lod_for_view` is told of the camera.
+    view: CameraView,
 }
 
 impl CameraSnapshot {
@@ -66,6 +71,59 @@ impl CameraSnapshot {
             view_from_clip: clip_from_view.inverse(),
             frustum: view_frustum(&clip_from_view, 0.0),
             viewport_size,
+            view: CameraView {
+                position,
+                projection: projection_of(&clip_from_view, viewport_size),
+            },
+        }
+    }
+
+    /// Snapshots a Bevy camera.
+    pub fn of(camera: &Camera, transform: &GlobalTransform) -> Self {
+        Self::new(
+            transform.affine(),
+            camera.clip_from_view(),
+            camera.physical_viewport_size().unwrap_or_default(),
+        )
+    }
+
+    /// Where the camera spawns and keeps chunks, and what it adds to the
+    /// streaming reach, for a world spawning chunks `spawning_distance` chunks
+    /// away.
+    pub fn reach(&self, spawning_distance: i32) -> CameraReach {
+        let spawning_distance_squared = spawning_distance.pow(2);
+        let (view_box, reach_squared) = match self.view.projection {
+            ViewProjection::Perspective => (None, spawning_distance_squared),
+            ViewProjection::Orthographic { half_size, .. } => {
+                let centre = Vec2::new(
+                    -self.clip_from_view.w_axis.x / self.clip_from_view.x_axis.x,
+                    -self.clip_from_view.w_axis.y / self.clip_from_view.y_axis.y,
+                );
+                let view_box = ViewBox {
+                    view_from_world: self.view_from_world,
+                    centre: centre.extend(0.0),
+                    half_size: half_size
+                        .extend((spawning_distance * CHUNK_SIZE_I) as f32),
+                };
+                // The farthest corner of the box from the eye, in chunks, and
+                // the most the position of a chunk can differ from where it
+                // lies, since positions count whole chunks from the chunk of
+                // the eye.
+                let corner = (centre.abs() + half_size)
+                    .extend(view_box.half_size.z)
+                    .length()
+                    / CHUNK_SIZE_F;
+                let radius = corner + 2.0 * HALF_DIAGONAL;
+                let reach_squared = (radius * radius).ceil() as i32;
+                (Some(view_box), reach_squared.max(spawning_distance_squared))
+            }
+        };
+        CameraReach {
+            view: self.view,
+            chunk_position: self.chunk_position,
+            view_box,
+            spawning_distance_squared,
+            reach_squared,
         }
     }
 
@@ -287,6 +345,11 @@ pub(crate) trait ChunkLookup {
     /// occupancy. Returns `None` when no chunk covers it.
     fn covering(&self, chunk_position: IVec3) -> Option<(ChunkKey, Occupancy)>;
 
+    /// Whether a published chunk blocks this particular straight ray.
+    fn blocks_ray(&self, _key: ChunkKey, _origin: Vec3, _direction: Vec3) -> bool {
+        false
+    }
+
     /// The occupancy of the chunk at `key`.
     fn occupancy(&self, key: ChunkKey) -> Occupancy;
 
@@ -336,10 +399,11 @@ pub(crate) struct StreamingPlan {
     pub retire: Vec<ChunkKey>,
 }
 
-/// Plans this frame's spawns and retirements.
+/// Plans the spawns and retirements of this frame.
 ///
 /// `chunks` are the chunks that exist, and `lookup` gives the occupancy of any
-/// chunk key. `materials` tells which materials a fill hint can be seen
+/// chunk key. `generator` is the generator of the world, which gives the fill
+/// hints, and `materials` tells which materials a fill hint can be seen
 /// through. `wanted` is how many chunks the chunk lifecycle could start right
 /// away beyond those already Pending.
 ///
@@ -348,8 +412,9 @@ pub(crate) struct StreamingPlan {
 /// points of the extra rays cast near earlier hits. `flood` holds what the
 /// flood fill of `Close` spawning keeps from one plan to the next.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn plan<C: VoxelWorldConfig>(
+pub(crate) fn plan_for<C: VoxelWorldConfig>(
     config: &C,
+    generator: &dyn VoxelWorldGenerator<C::MaterialIndex>,
     materials: &MaterialTable<C::MaterialIndex>,
     cameras: &[CameraSnapshot],
     chunks: impl IntoIterator<Item = ChunkKey>,
@@ -363,7 +428,7 @@ pub(crate) fn plan<C: VoxelWorldConfig>(
     if cameras.is_empty() {
         return plan;
     }
-    let planner = Planner::new(config, materials, cameras, lookup);
+    let planner = Planner::new(config, generator, materials, cameras, lookup);
 
     plan.spawn = planner.chunks_to_spawn(wanted, points, flood, rng);
     if planner.coarsest == 0 && lookup.coarsest_level() == 0 {
@@ -385,29 +450,60 @@ pub(crate) fn plan<C: VoxelWorldConfig>(
     plan
 }
 
+/// Runs [`plan_for`] with the generator of `config` built afresh, for the
+/// unit tests of the policy, which run without an app.
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+fn plan<C: VoxelWorldConfig>(
+    config: &C,
+    materials: &MaterialTable<C::MaterialIndex>,
+    cameras: &[CameraSnapshot],
+    chunks: impl IntoIterator<Item = ChunkKey>,
+    lookup: &impl ChunkLookup,
+    wanted: usize,
+    points: &mut RayPoints,
+    flood: &mut FloodMemory,
+    rng: &mut impl Rng,
+) -> StreamingPlan {
+    let generator = crate::generator::WorldGenerator::of(config);
+    plan_for(
+        config,
+        generator.as_ref(),
+        materials,
+        cameras,
+        chunks,
+        lookup,
+        wanted,
+        points,
+        flood,
+        rng,
+    )
+}
+
 /// One frame's view of the configuration, the cameras and the chunks that
 /// exist, and the rules that follow from them.
 struct Planner<'a, C: VoxelWorldConfig, L> {
     config: &'a C,
+    generator: &'a dyn VoxelWorldGenerator<C::MaterialIndex>,
     materials: &'a MaterialTable<C::MaterialIndex>,
     cameras: &'a [CameraSnapshot],
+    /// Where each of `cameras` spawns and keeps chunks.
+    reaches: Vec<CameraReach>,
     lookup: &'a L,
-    spawning_distance: i32,
-    spawning_distance_squared: i32,
     /// The protected radius, squared.
     protected_distance_squared: i32,
     /// Whether chunks out of view are spawned only inside the protected radius.
     /// True with `CloseAndInView` spawning, and also with `FarAwayOrOutOfView`
     /// despawning, since a chunk spawned out of view would retire right away.
     in_view_only: bool,
-    /// The coarsest LOD level the policy plans, which is the level `chunk_lod`
-    /// wants at the spawning distance.
+    /// The coarsest LOD level the policy plans. See [`coarsest_planned`].
     coarsest: LodLevel,
 }
 
 impl<'a, C: VoxelWorldConfig, L: ChunkLookup> Planner<'a, C, L> {
     fn new(
         config: &'a C,
+        generator: &'a dyn VoxelWorldGenerator<C::MaterialIndex>,
         materials: &'a MaterialTable<C::MaterialIndex>,
         cameras: &'a [CameraSnapshot],
         lookup: &'a L,
@@ -418,61 +514,39 @@ impl<'a, C: VoxelWorldConfig, L: ChunkLookup> Planner<'a, C, L> {
             || config.chunk_despawn_strategy()
                 == ChunkDespawnStrategy::FarAwayOrOutOfView;
 
-        let mut coarsest = 0;
-        for camera in cameras {
-            for axis in [
-                IVec3::X,
-                IVec3::Y,
-                IVec3::Z,
-                IVec3::NEG_X,
-                IVec3::NEG_Y,
-                IVec3::NEG_Z,
-            ] {
-                let far_chunk = camera.chunk_position + axis * spawning_distance;
-                coarsest =
-                    coarsest.max(config.chunk_lod(far_chunk, None, camera.position));
-            }
-        }
+        let reaches: Vec<CameraReach> = cameras
+            .iter()
+            .map(|camera| camera.reach(spawning_distance))
+            .collect();
+        let coarsest = coarsest_planned(&reaches, config);
 
         Self {
             config,
+            generator,
             materials,
             cameras,
+            reaches,
             lookup,
-            spawning_distance,
-            spawning_distance_squared: spawning_distance.pow(2),
             protected_distance_squared: (config.min_despawn_distance() as i32).pow(2),
             in_view_only,
-            coarsest: coarsest.min(MAX_LOD_LEVEL),
+            coarsest,
         }
     }
 
-    // --- LOD levels ---------------------------------------------------------
-    //
-    // The LOD level at a position is chosen from the top down. Starting from
-    // the coarsest chunk containing the position, a chunk is split while
-    // `chunk_lod` wants a finer level for it than it has.
-    //
-    // `chunk_lod` never wants finer detail farther away. So the chunk wanted at
-    // a position is the coarsest one, up to `coarsest`, for which `chunk_lod`
-    // wants its own level or coarser. That holds for a chunk but not for its
-    // parent exactly when the chunk is the wanted one.
-
-    /// The level `chunk_lod` wants for the chunk.
-    ///
-    /// `chunk_lod` is asked about the chunk's level-0 chunk nearest the nearest
-    /// camera. `previous` is the level of the chunk covering that position now,
-    /// passed on as `chunk_lod`'s `previous_lod`.
+    /// Returns the level `chunk_lod_for_view` wants for the chunk. See
+    /// [`asked`].
     fn asked(&self, key: ChunkKey, previous: Option<LodLevel>) -> LodLevel {
-        let (camera, nearest) = self
-            .cameras
-            .iter()
-            .map(|camera| (camera, nearest_chunk(key, camera.chunk_position)))
-            .min_by_key(|(camera, nearest)| {
-                nearest.distance_squared(camera.chunk_position)
-            })
-            .expect("the policy plans with at least one camera");
-        self.config.chunk_lod(nearest, previous, camera.position)
+        asked(&self.reaches, key, previous, self.config, self.reaching())
+    }
+
+    /// Whether a camera reaches a chunk, for which levels the chunk is asked
+    /// at: the chunk is in the range of the camera, or in its protected
+    /// radius.
+    fn reaching(&self) -> impl Fn(&CameraReach, ChunkKey) -> bool + Copy + '_ {
+        |camera, key| {
+            camera.holds(key, Range::Keep)
+                || camera.is_within(key, self.protected_distance_squared)
+        }
     }
 
     /// Whether the chunk is the one wanted at its position.
@@ -489,18 +563,17 @@ impl<'a, C: VoxelWorldConfig, L: ChunkLookup> Planner<'a, C, L> {
         }
     }
 
-    /// The key of the chunk wanted at a level-0 chunk position. `previous` is
-    /// the level of the chunk covering the position now.
+    /// Returns the key of the chunk wanted at a level-0 chunk position. See
+    /// [`wanted_key`].
     fn wanted_key(&self, chunk_position: IVec3, previous: Option<LodLevel>) -> ChunkKey {
-        let mut lod_level = 0;
-        while lod_level < self.coarsest {
-            let above = ChunkKey::containing_chunk(chunk_position, lod_level + 1);
-            if self.asked(above, previous) < above.lod_level {
-                break;
-            }
-            lod_level += 1;
-        }
-        ChunkKey::containing_chunk(chunk_position, lod_level)
+        wanted_key(
+            &self.reaches,
+            self.coarsest,
+            chunk_position,
+            previous,
+            self.config,
+            self.reaching(),
+        )
     }
 
     /// The key of the chunk wanted at a level-0 chunk position, given what
@@ -524,7 +597,7 @@ impl<'a, C: VoxelWorldConfig, L: ChunkLookup> Planner<'a, C, L> {
     /// reaches the chunk, since the hint doesn't know about voxel edits. A hint
     /// of a solid voxel takes one lookup in the material table.
     fn hinted(&self, key: ChunkKey) -> Option<Hint> {
-        let FillHint::Uniform(voxel) = self.config.chunk_fill_hint(key) else {
+        let FillHint::Uniform(voxel) = self.generator.fill_hint(key) else {
             return None;
         };
         if self.lookup.edits_reach(key) {
@@ -553,26 +626,29 @@ impl<'a, C: VoxelWorldConfig, L: ChunkLookup> Planner<'a, C, L> {
     /// hinted translucent spawns too, and is waited for as a chunk with no
     /// hint is.
     fn hint_stands_for(&self, key: ChunkKey) -> bool {
-        matches!(self.hinted(key), Some(Hint::StandsIn(_)))
-            && !self.is_close_to_any_camera(key, self.protected_distance_squared)
+        matches!(self.hinted(key), Some(Hint::StandsIn(_))) && !self.is_protected(key)
     }
 
     // --- Range and view -----------------------------------------------------
 
-    /// Whether the chunk's nearest point is within `distance_squared` chunks of
-    /// a camera.
-    fn is_close_to_any_camera(&self, key: ChunkKey, distance_squared: i32) -> bool {
-        self.cameras.iter().any(|camera| {
-            nearest_chunk(key, camera.chunk_position)
-                .distance_squared(camera.chunk_position)
-                <= distance_squared
-        })
+    /// Whether the chunk is in the `range` of a camera, as
+    /// [`CameraReach::holds`] decides.
+    fn in_range_of_any_camera(&self, key: ChunkKey, range: Range) -> bool {
+        self.reaches.iter().any(|camera| camera.holds(key, range))
+    }
+
+    /// Whether the nearest point of the chunk is within the protected radius
+    /// of a camera.
+    fn is_protected(&self, key: ChunkKey) -> bool {
+        self.reaches
+            .iter()
+            .any(|camera| camera.is_within(key, self.protected_distance_squared))
     }
 
     /// Whether no camera sees the chunk and it is outside every camera's
     /// protected radius.
     fn out_of_view_and_unprotected(&self, key: ChunkKey) -> bool {
-        !self.is_close_to_any_camera(key, self.protected_distance_squared)
+        !self.is_protected(key)
             && !self
                 .cameras
                 .iter()
@@ -596,7 +672,7 @@ impl<'a, C: VoxelWorldConfig, L: ChunkLookup> Planner<'a, C, L> {
     /// missing chunks.
     #[inline(never)]
     fn unwanted(&self, key: ChunkKey) -> Option<Unwanted> {
-        if !self.is_close_to_any_camera(key, self.spawning_distance_squared) {
+        if !self.in_range_of_any_camera(key, Range::Spawn) {
             Some(Unwanted::OutOfRange)
         } else if self.in_view_only && self.out_of_view_and_unprotected(key) {
             Some(Unwanted::OutOfView)
@@ -623,14 +699,11 @@ impl<'a, C: VoxelWorldConfig, L: ChunkLookup> Planner<'a, C, L> {
             || (!self.wants(key, Some(key.lod_level)) && self.covered(key))
     }
 
-    /// Whether an existing chunk is beyond the spawning distance plus
-    /// `RETIRE_MARGIN_SQUARED`, or out of view and unprotected under
-    /// `FarAwayOrOutOfView` despawning.
+    /// Whether an existing chunk is out of the range of every camera, with the
+    /// margin chunks get before they retire, or out of view and unprotected
+    /// under `FarAwayOrOutOfView` despawning.
     fn out_of_range_or_view(&self, key: ChunkKey) -> bool {
-        if !self.is_close_to_any_camera(
-            key,
-            self.spawning_distance_squared + RETIRE_MARGIN_SQUARED,
-        ) {
+        if !self.in_range_of_any_camera(key, Range::Keep) {
             return true;
         }
         self.config.chunk_despawn_strategy() == ChunkDespawnStrategy::FarAwayOrOutOfView
@@ -708,8 +781,10 @@ impl<'a, C: VoxelWorldConfig, L: ChunkLookup> Planner<'a, C, L> {
     /// translucent voxels don't lead on to the face it is heading for. So the
     /// ray may never reach a chunk behind those. The check follows the same
     /// rule along lines from each camera to the centre and the corners of the
-    /// chunk, through [`blocked_before`](Self::blocked_before). It leaves out
-    /// the lines out of view of the camera when only chunks in view are
+    /// chunk, through [`blocked_before`](Self::blocked_before), each from where
+    /// a spawning ray through the point starts: the eye of a perspective
+    /// camera, or the back of the view box of an orthographic camera. It leaves
+    /// out the lines out of view of the camera when only chunks in view are
     /// spawned, since no ray goes there.
     ///
     /// Any line that gets through means rays can reach the chunk, so it spawns
@@ -725,26 +800,49 @@ impl<'a, C: VoxelWorldConfig, L: ChunkLookup> Planner<'a, C, L> {
     /// Chunks in the protected radius of a camera always spawn, so they are
     /// never hidden.
     fn hidden(&self, key: ChunkKey) -> bool {
-        if self.is_close_to_any_camera(key, self.protected_distance_squared) {
+        if self.is_protected(key) {
             return false;
         }
         // The corners are moved one voxel in, so that they lie in the chunk.
         let min = key.world_position() + Vec3::ONE;
         let size = key.voxel_extent() as f32 - 2.0;
-        self.cameras.iter().all(|camera| {
-            std::iter::once(key.centre())
-                .chain((0..8).map(|corner| {
-                    min + Vec3::new(
-                        (corner & 1) as f32,
-                        ((corner >> 1) & 1) as f32,
-                        (corner >> 2) as f32,
-                    ) * size
-                }))
-                .all(|point| {
-                    (self.in_view_only && !camera.sees_point(point, 0.0))
-                        || self.blocked_before(camera.position, point, key)
-                })
-        })
+        self.cameras
+            .iter()
+            .zip(&self.reaches)
+            .all(|(camera, reach)| {
+                std::iter::once(key.centre())
+                    .chain((0..8).map(|corner| {
+                        min + Vec3::new(
+                            (corner & 1) as f32,
+                            ((corner >> 1) & 1) as f32,
+                            (corner >> 2) as f32,
+                        ) * size
+                    }))
+                    .all(|point| {
+                        (self.in_view_only && !camera.sees_point(point, 0.0))
+                            || self.blocked_before(
+                                reach.ray_origin_towards(point),
+                                point,
+                                key,
+                            )
+                    })
+            })
+    }
+
+    /// Spawning and retiring must agree on which lines get through. During
+    /// a LOD change the chunk behind a missing one can have a different
+    /// extent, so only check voxels of an actual crossing at this level.
+    fn lets_ray_through(
+        &self,
+        crossing: &Crossing,
+        occupancy: Occupancy,
+        origin: Vec3,
+        direction: Vec3,
+    ) -> bool {
+        occupancy.lets_through(crossing.entry, crossing.exit)
+            && !(self.config.occlude_spawning_rays()
+                && matches!(crossing.occupancy, Occupancy::Mixed(_))
+                && self.lookup.blocks_ray(crossing.key, origin, direction))
     }
 
     /// Whether a line from `from` to `to`, a point in the chunk at `target`,
@@ -771,7 +869,7 @@ impl<'a, C: VoxelWorldConfig, L: ChunkLookup> Planner<'a, C, L> {
                     .map_or(crossing.behind, Hint::occupancy),
                 occupancy => occupancy,
             };
-            blocked = !occupancy.lets_through(crossing.entry, crossing.exit);
+            blocked = !self.lets_ray_through(crossing, occupancy, from, *direction);
             !blocked
         });
         blocked
@@ -783,7 +881,7 @@ impl<'a, C: VoxelWorldConfig, L: ChunkLookup> Planner<'a, C, L> {
     /// them from plan to plan.
     fn flood_inputs(&self) -> (FloodSettings, Vec<FloodCamera>) {
         let settings = FloodSettings {
-            spawning_distance: self.spawning_distance,
+            spawning_distance: self.config.spawning_distance() as i32,
             protected_distance_squared: self.protected_distance_squared,
             in_view_only: self.in_view_only,
             coarsest: self.coarsest,
@@ -793,7 +891,12 @@ impl<'a, C: VoxelWorldConfig, L: ChunkLookup> Planner<'a, C, L> {
             .iter()
             .map(|camera| FloodCamera {
                 position: camera.position,
-                view: self.in_view_only.then_some((
+                view: (self.in_view_only
+                    || matches!(
+                        camera.view.projection,
+                        ViewProjection::Orthographic { .. }
+                    ))
+                .then_some((
                     camera.world_from_view,
                     camera.clip_from_view,
                     camera.viewport_size,
@@ -888,7 +991,7 @@ impl<'a, C: VoxelWorldConfig, L: ChunkLookup> Planner<'a, C, L> {
                 };
 
             let found_by_ray = self.queue_chunks_intersecting_ray_from_point(
-                &cameras[camera_index],
+                camera_index,
                 point,
                 &mut chunks_deque,
                 &mut queued,
@@ -1024,9 +1127,9 @@ impl<'a, C: VoxelWorldConfig, L: ChunkLookup> Planner<'a, C, L> {
     /// Shoots a ray from the given point and queues yet unpublished chunks.
     /// Returns how many were added to the queue.
     ///
-    /// The ray is first clipped to the reach of the camera, the spawning
-    /// distance around it, as [`clip_to_reach`] does, so it marches only where
-    /// chunks can spawn, wherever the near plane lies.
+    /// The ray is first clipped to where the camera spawns chunks, as
+    /// [`CameraReach::clip_ray`] does, so it marches only there, wherever the
+    /// near plane lies.
     ///
     /// The ray visits every chunk it crosses, through [`walk`](Self::walk).
     /// Far from the camera, where `chunk_lod` asks for large chunks, the chunks
@@ -1044,7 +1147,9 @@ impl<'a, C: VoxelWorldConfig, L: ChunkLookup> Planner<'a, C, L> {
     /// and translucent voxels of the chunk join the face the ray leaves by to
     /// the face it came in by, as [`Occupancy::lets_through`] decides. The ray
     /// sees out of the chunk only along such voxels, so it can't see out by any
-    /// other face. The chunk the ray starts in lets it out by any face.
+    /// other face. That check lets a ray out of its starting chunk by any
+    /// face. With `occlude_spawning_rays`, the ray must also have a straight
+    /// path through the chunk's voxels, including in its starting chunk.
     ///
     /// When the ray reaches a chunk that has not been spawned yet, it queues it
     /// and continues. It queues at most `RAY_LOOKAHEAD` such chunks, then stops.
@@ -1070,16 +1175,16 @@ impl<'a, C: VoxelWorldConfig, L: ChunkLookup> Planner<'a, C, L> {
     /// hinted lake is reached in one go too.
     fn queue_chunks_intersecting_ray_from_point(
         &self,
-        camera: &CameraSnapshot,
+        camera_index: usize,
         point: Vec2,
         queue: &mut VecDeque<ChunkKey>,
         queued: &mut HashSet<ChunkKey>,
     ) -> usize {
+        let camera = &self.cameras[camera_index];
         let Some(ray) = camera.viewport_ray(point) else {
             return 0;
         };
-        let reach = (self.spawning_distance * CHUNK_SIZE_I) as f32;
-        let Some((origin, length)) = clip_to_reach(ray, camera.position, reach) else {
+        let Some((origin, length)) = self.reaches[camera_index].clip_ray(ray) else {
             return 0;
         };
         let direction = *ray.direction;
@@ -1153,7 +1258,7 @@ impl<'a, C: VoxelWorldConfig, L: ChunkLookup> Planner<'a, C, L> {
                 // Past a chunk with opaque voxels, the next one is likely opaque.
                 Occupancy::Mixed(_) => {
                     lookahead = lookahead.min(1);
-                    occupancy.lets_through(crossing.entry, crossing.exit)
+                    self.lets_ray_through(crossing, occupancy, origin, direction)
                 }
                 Occupancy::Opaque | Occupancy::Unpublished => false,
             }
@@ -1329,6 +1434,130 @@ impl<'a, C: VoxelWorldConfig, L: ChunkLookup> Planner<'a, C, L> {
     }
 }
 
+// --- LOD levels -------------------------------------------------------------
+//
+// The LOD level at a position is chosen from the top down. Starting from the
+// coarsest chunk containing the position, a chunk is split while `chunk_lod`
+// wants a finer level for it than it has.
+//
+// `chunk_lod` never wants finer detail farther away. So the chunk wanted at a
+// position is the coarsest one, up to the coarsest level planned, for which
+// `chunk_lod` wants its own level or coarser. That holds for a chunk but not
+// for its parent exactly when the chunk is the wanted one.
+//
+// These functions go by the reaches of the cameras alone, so the planner and
+// the streaming reach share them.
+
+/// The `chunk_lod_for_view` of a config, behind a trait object so that
+/// [`StreamingReach`] needn't name the config type.
+pub(crate) trait LodChooser: Send + Sync + 'static {
+    /// Calls `chunk_lod_for_view`.
+    fn lod_of(
+        &self,
+        chunk_position: IVec3,
+        previous: Option<LodLevel>,
+        view: &CameraView,
+    ) -> LodLevel;
+}
+
+impl<C: VoxelWorldConfig> LodChooser for C {
+    fn lod_of(
+        &self,
+        chunk_position: IVec3,
+        previous: Option<LodLevel>,
+        view: &CameraView,
+    ) -> LodLevel {
+        self.chunk_lod_for_view(chunk_position, previous, view)
+    }
+}
+
+/// Returns the coarsest LOD level the policy plans, which is the level
+/// `chunk_lod_for_view` wants at the edge of the streaming reach of each
+/// camera, along the six axes from the camera.
+fn coarsest_planned(
+    cameras: &[CameraReach],
+    lod: &(impl LodChooser + ?Sized),
+) -> LodLevel {
+    let mut coarsest = 0;
+    for camera in cameras {
+        let radius = camera.reach_radius();
+        for axis in [
+            IVec3::X,
+            IVec3::Y,
+            IVec3::Z,
+            IVec3::NEG_X,
+            IVec3::NEG_Y,
+            IVec3::NEG_Z,
+        ] {
+            let far_chunk = camera.chunk_position + axis * radius;
+            coarsest = coarsest.max(lod.lod_of(far_chunk, None, &camera.view));
+        }
+    }
+    coarsest.min(MAX_LOD_LEVEL)
+}
+
+/// Returns the level `chunk_lod_for_view` wants for the chunk: the finest any
+/// camera that `reaching` says reaches the chunk wants, or, when none does,
+/// the level the nearest camera wants.
+///
+/// Each camera is asked about whichever level-0 chunk of the chunk lies nearest
+/// it. `previous` is the level of the chunk covering that position now, passed
+/// on as the `previous_lod`. Under a `chunk_lod` that goes by distance alone,
+/// the finest level is that of the nearest camera, so perspective cameras get
+/// the levels they got when only the nearest camera was asked.
+///
+/// The cost is a call for each camera reaching the chunk. Panics when there
+/// are no cameras.
+fn asked(
+    cameras: &[CameraReach],
+    key: ChunkKey,
+    previous: Option<LodLevel>,
+    lod: &(impl LodChooser + ?Sized),
+    reaching: impl Fn(&CameraReach, ChunkKey) -> bool,
+) -> LodLevel {
+    let ask = |camera: &CameraReach| {
+        lod.lod_of(
+            nearest_chunk(key, camera.chunk_position),
+            previous,
+            &camera.view,
+        )
+    };
+    cameras
+        .iter()
+        .filter(|camera| reaching(camera, key))
+        .map(ask)
+        .min()
+        .unwrap_or_else(|| {
+            let nearest = cameras
+                .iter()
+                .min_by_key(|camera| camera.chunks_squared_to(key))
+                .expect("the policy plans with at least one camera");
+            ask(nearest)
+        })
+}
+
+/// Returns the key of the chunk wanted at a level-0 chunk position, at
+/// `coarsest` or finer. `previous` is the level of the chunk covering the
+/// position now. See [`asked`] for `reaching`.
+fn wanted_key(
+    cameras: &[CameraReach],
+    coarsest: LodLevel,
+    chunk_position: IVec3,
+    previous: Option<LodLevel>,
+    lod: &(impl LodChooser + ?Sized),
+    reaching: impl Fn(&CameraReach, ChunkKey) -> bool + Copy,
+) -> ChunkKey {
+    let mut lod_level = 0;
+    while lod_level < coarsest {
+        let above = ChunkKey::containing_chunk(chunk_position, lod_level + 1);
+        if asked(cameras, above, previous, lod, reaching) < above.lod_level {
+            break;
+        }
+        lod_level += 1;
+    }
+    ChunkKey::containing_chunk(chunk_position, lod_level)
+}
+
 /// Where the spawning rays of each camera go through its viewport, carried
 /// from one plan to the next.
 ///
@@ -1404,8 +1633,9 @@ const RECROSSED_PER_PLAN: usize = 512;
 /// What the flood fill found around a crossed chunk holds until one of these
 /// changes it:
 ///
-/// - A camera moves, or turns while only chunks in view spawn. Which chunks
-///   are in range or in view, and at which level, can then change anywhere, so
+/// - A camera moves, or its view changes when the view decides the range
+///   or which chunks spawn. Which chunks are in range or in view, and at
+///   which level, can then change anywhere, so
 ///   every crossed chunk turns stale. Each plan crosses the oldest stale ones
 ///   again, `RECROSSED_PER_PLAN` of them, so the cost of a moving camera is
 ///   bounded. Until then the flood fill still stops at a stale chunk. The
@@ -1429,8 +1659,7 @@ pub(crate) struct FloodMemory {
     /// What the last plan decided its range, view and levels from. A change
     /// clears the memory.
     settings: Option<FloodSettings>,
-    /// Where the cameras of the last plan were, and with only chunks in view
-    /// spawning, what they saw. A change makes every crossed chunk stale.
+    /// The cameras of the last plan. A change makes every crossed chunk stale.
     cameras: Vec<FloodCamera>,
     /// How many times `cameras` changed. A crossed chunk is stale when it was
     /// last crossed in an earlier era than this one.
@@ -1458,7 +1687,7 @@ struct FloodSettings {
 }
 
 /// What the flood fill depends on of one camera: its position, and its view
-/// when only chunks in view spawn.
+/// when only chunks in view spawn or its orthographic view decides the range.
 #[derive(Clone, Copy, PartialEq)]
 struct FloodCamera {
     position: Vec3,
@@ -1466,11 +1695,20 @@ struct FloodCamera {
 }
 
 impl FloodMemory {
-    /// Forgets every chunk the flood fill crossed, so that the next flood fill
-    /// crosses afresh every hinted chunk it reaches.
+    /// Starts the next flood fill at every crossed chunk too. Its hint may
+    /// have changed, and chunks spawned since can block the way back to it.
     pub fn forget(&mut self) {
-        let seeds = std::mem::take(&mut self.seeds);
-        *self = Self { seeds, ..default() };
+        let mut previous = std::mem::take(self);
+        self.seeds = previous.seeds;
+        self.seeds.reserve(previous.crossed.len());
+        // Take each key once, in crossing order, even if an earlier crossing
+        // of the same key is still in the queue.
+        for (key, era) in previous.order {
+            if previous.crossed.get(&key) == Some(&era) {
+                previous.crossed.remove(&key);
+                self.seeds.push(key.position);
+            }
+        }
     }
 
     /// Has the next flood fill start from the level-0 chunks around each of
@@ -1775,6 +2013,185 @@ fn nearest_chunk(key: ChunkKey, chunk_position: IVec3) -> IVec3 {
     chunk_position.clamp(key.position, key.position + (key.extent() - 1))
 }
 
+// --- Camera reach -----------------------------------------------------------
+
+/// How a camera with the projection `clip_from_view` and a viewport of
+/// `viewport_size` physical pixels projects.
+///
+/// Bevy computes the projection matrix once the camera has a render target,
+/// and until then it is the identity, which looks orthographic. A camera with
+/// no viewport is therefore taken as perspective.
+fn projection_of(clip_from_view: &Mat4, viewport_size: UVec2) -> ViewProjection {
+    if viewport_size.cmpeq(UVec2::ZERO).any() || !is_orthographic(clip_from_view) {
+        return ViewProjection::Perspective;
+    }
+    // An orthographic projection maps the view rectangle onto -1 to 1.
+    let half_size =
+        Vec2::new(1.0 / clip_from_view.x_axis.x, 1.0 / clip_from_view.y_axis.y).abs();
+    ViewProjection::Orthographic {
+        half_size,
+        world_units_per_pixel: half_size.x * 2.0 / viewport_size.x as f32,
+    }
+}
+
+/// Which of the two ranges a camera spawns and keeps chunks in.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Range {
+    /// Where chunks spawn.
+    Spawn,
+    /// Where chunks stay once spawned: a little wider, so that a chunk at
+    /// the edge doesn't retire and spawn again as the camera moves to and fro.
+    Keep,
+}
+
+/// The margin past the view box of an orthographic camera, in voxels, before a
+/// chunk retires. See [`Range::Keep`].
+const RETIRE_MARGIN_VOXELS: f32 = CHUNK_SIZE_F / 2.0;
+
+/// Where one camera spawns and keeps chunks, and what it adds to the
+/// streaming reach. [`CameraSnapshot::reach`] builds it.
+///
+/// A perspective camera spawns chunks within the spawning distance around it,
+/// and its streaming reach is that sphere.
+///
+/// An orthographic camera spawns chunks in its view box: its view rectangle
+/// around the eye, the spawning distance deep on either side along its view
+/// direction. So it fills what it shows, however far it is zoomed out. Its
+/// streaming reach is the sphere around that box, and at least the spawning
+/// distance, so that the view never narrows the reach. A box that turns with
+/// the camera would.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct CameraReach {
+    view: CameraView,
+    /// The level-0 chunk the camera is in.
+    chunk_position: IVec3,
+    /// The view box of an orthographic camera; `None` for a perspective camera.
+    view_box: Option<ViewBox>,
+    spawning_distance_squared: i32,
+    /// The squared radius of the streaming reach, in chunks.
+    reach_squared: i32,
+}
+
+impl CameraReach {
+    /// Whether the chunk at `key` is in the `range` of the camera.
+    #[inline]
+    fn holds(&self, key: ChunkKey, range: Range) -> bool {
+        match &self.view_box {
+            None => {
+                let margin = match range {
+                    Range::Spawn => 0,
+                    Range::Keep => RETIRE_MARGIN_SQUARED,
+                };
+                self.chunks_squared_to(key) <= self.spawning_distance_squared + margin
+            }
+            Some(view_box) => {
+                let margin = match range {
+                    Range::Spawn => 0.0,
+                    Range::Keep => RETIRE_MARGIN_VOXELS,
+                };
+                view_box.overlaps(key, margin)
+            }
+        }
+    }
+
+    /// Whether the chunk at `key` is within `distance_squared` chunks of the
+    /// camera.
+    #[inline]
+    fn is_within(&self, key: ChunkKey, distance_squared: i32) -> bool {
+        self.chunks_squared_to(key) <= distance_squared
+    }
+
+    /// The squared distance, in chunks, from the chunk of the camera to the
+    /// nearest level-0 chunk of the chunk at `key`.
+    #[inline]
+    fn chunks_squared_to(&self, key: ChunkKey) -> i32 {
+        nearest_chunk(key, self.chunk_position).distance_squared(self.chunk_position)
+    }
+
+    /// The radius of the streaming reach, in whole chunks.
+    fn reach_radius(&self) -> i32 {
+        (self.reach_squared as f32).sqrt().ceil() as i32
+    }
+
+    /// Clips a spawning ray of the camera to where it spawns chunks. Returns
+    /// where the clipped ray starts, and its length, or `None` when the ray
+    /// misses it.
+    ///
+    /// The ray of a perspective camera is clipped to the sphere of the spawning
+    /// distance, as [`clip_to_reach`] does. The ray of an orthographic camera
+    /// runs along its view direction, and is clipped to the depth of its view
+    /// box, so that it starts at the first chunk that can spawn. A ray that
+    /// started farther back would spend its lookahead on chunks out of range.
+    fn clip_ray(&self, ray: Ray3d) -> Option<(Vec3, f32)> {
+        let Some(view_box) = &self.view_box else {
+            let reach = (self.spawning_distance_squared as f32).sqrt() * CHUNK_SIZE_F;
+            return clip_to_reach(ray, self.view.position, reach);
+        };
+        let origin = view_box.view_from_world.transform_point3(ray.origin);
+        let direction = view_box.view_from_world.transform_vector3(*ray.direction);
+        let depth = view_box.half_size.z;
+        if direction.z.abs() <= f32::EPSILON {
+            return (origin.z.abs() <= depth).then_some((ray.origin, 2.0 * depth));
+        }
+        let (a, b) = (
+            (depth - origin.z) / direction.z,
+            (-depth - origin.z) / direction.z,
+        );
+        let (enter, exit) = (a.min(b).max(0.0), a.max(b));
+        // Lengths in view space are lengths in the world, the view transform
+        // being a rotation and a translation.
+        (exit > enter).then(|| (ray.origin + *ray.direction * enter, exit - enter))
+    }
+
+    /// Where a spawning ray through `point` starts, as
+    /// [`clip_ray`](Self::clip_ray) clips it: the eye for a perspective
+    /// camera, and for an orthographic one the point moved back along the
+    /// view direction to the back of the view box.
+    fn ray_origin_towards(&self, point: Vec3) -> Vec3 {
+        let Some(view_box) = &self.view_box else {
+            return self.view.position;
+        };
+        let in_view = view_box.view_from_world.transform_point3(point);
+        // The view looks along -Z, so behind the eye is +Z.
+        view_box
+            .view_from_world
+            .inverse()
+            .transform_point3(in_view.truncate().extend(view_box.half_size.z))
+    }
+}
+
+/// The view box of an orthographic camera, in view space.
+#[derive(Clone, Copy, Debug)]
+struct ViewBox {
+    view_from_world: Affine3A,
+    centre: Vec3,
+    /// Half the view rectangle, and the spawning distance as deep, in voxels.
+    half_size: Vec3,
+}
+
+impl ViewBox {
+    /// Whether the chunk at `key` overlaps the box widened by `margin` voxels
+    /// on every side.
+    ///
+    /// The chunk is taken as the box around it in view space, which is the
+    /// chunk itself when the camera looks along an axis.
+    #[inline]
+    fn overlaps(&self, key: ChunkKey, margin: f32) -> bool {
+        let half_extent = key.voxel_extent() as f32 / 2.0;
+        let centre = self.view_from_world.transform_point3(key.centre());
+        let matrix = self.view_from_world.matrix3;
+        let half_in_view = Vec3::new(
+            matrix.row(0).abs().element_sum(),
+            matrix.row(1).abs().element_sum(),
+            matrix.row(2).abs().element_sum(),
+        ) * half_extent;
+        (centre - self.centre)
+            .abs()
+            .cmplt(self.half_size + half_in_view + margin)
+            .all()
+    }
+}
+
 // --- Start order ------------------------------------------------------------
 
 /// A camera's position, as [`StartOrder`] measures distances from it.
@@ -1858,12 +2275,10 @@ impl StartOrder {
 /// `eye`. Returns where the clipped ray starts, and its length, or `None` when
 /// the ray misses the reach.
 ///
-/// A ray starts on the near plane, which can lie far behind the eye. The near
-/// plane of an orthographic camera lies there when the camera is set to show
-/// what lies behind the point it looks at. Clipping makes where the ray marches
-/// independent of the near plane. The near plane of a perspective camera
-/// lies just in front of its eye, so its rays start where they did, and march
-/// out to the reach.
+/// A ray starts on the near plane, which can lie anywhere, even behind the
+/// eye. Clipping makes where the ray marches independent of the near plane.
+/// The near plane of a perspective camera usually lies just in front of its
+/// eye, so its rays start there, and march out to the reach.
 fn clip_to_reach(ray: Ray3d, eye: Vec3, reach: f32) -> Option<(Vec3, f32)> {
     let to_eye = eye - ray.origin;
     let along = to_eye.dot(*ray.direction);
@@ -1889,10 +2304,231 @@ fn passed(chunk_position: IVec3, eye: Vec3, direction: Vec3) -> bool {
 /// Half the diagonal of a cube of side 1 (`√3 / 2`, rounded up).
 const HALF_DIAGONAL: f32 = 0.87;
 
+// --- Streaming reach --------------------------------------------------------
+
+/// Where the streaming policy of a world wants chunks, and at which LOD
+/// level, going by the distance from its cameras alone.
+///
+/// The world hands one to its generator each frame, through
+/// [`VoxelWorldGenerator::reach`]. A generator asks it about the voxel ranges
+/// its data covers, to hold data for places the world may soon show, and to
+/// drop data the world has moved away from:
+///
+/// - [`finest_level_in`](Self::finest_level_in) tells whether a range is in
+///   reach, and at which level;
+/// - [`still_reaches`](Self::still_reaches) tells whether something held
+///   over a range should stay;
+/// - [`bounds`](Self::bounds) gives a range around everything in reach, to
+///   walk a grid of ranges by;
+/// - [`distance_to`](Self::distance_to) tells how far a range is from the
+///   nearest camera, to load what is nearest first.
+///
+/// # What the reach covers
+///
+/// A range is in reach when part of it is within
+/// [`spawning_distance`](crate::prelude::VoxelWorldConfig::spawning_distance)
+/// chunks of a perspective camera, and the level wanted there is the finest
+/// that [`chunk_lod_for_view`](crate::prelude::VoxelWorldConfig::chunk_lod_for_view)
+/// gives for the cameras reaching it, which by default calls
+/// [`chunk_lod`](crate::prelude::VoxelWorldConfig::chunk_lod). Only the
+/// distance counts. The view of a camera, fill hints, solid chunks that hide
+/// others, and which chunks exist don't narrow the reach. So under the
+/// default
+/// [`FarAwayOrOutOfView`](crate::prelude::ChunkDespawnStrategy::FarAwayOrOutOfView)
+/// despawning, the chunks behind a camera retire when the camera turns round,
+/// but the reach stays the same, and so does what a generator holds by it.
+///
+/// An orthographic camera spawns chunks across its view rectangle, the
+/// spawning distance deep on either side, so its reach grows with how wide
+/// it shows: it is the sphere around that box, and never less than the
+/// spawning distance. The sphere doesn't turn with the camera, so the view
+/// still doesn't narrow the reach.
+///
+/// Something held leaves the reach later than it entered:
+///
+/// - only once it is past the reach plus the margin that chunks get before
+///   they retire;
+/// - or only once just levels coarser than the held level are wanted, as
+///   `chunk_lod` judges with the held level as its `previous_lod`. So the
+///   hysteresis a game builds into `chunk_lod` applies to the reach too.
+///
+/// While the world has no camera, it hands over the reach of the last frame
+/// that had one, just as its chunks stay. Before any camera, nothing is in
+/// reach.
+///
+/// # Building one
+///
+/// Only a world builds a streaming reach, from its own cameras. A generator
+/// fed by a server can forward the reach it receives to the server, as the
+/// interest area of its client. A clone is cheap, so a generator can keep the
+/// reach of the last frame.
+#[derive(Clone)]
+pub struct StreamingReach {
+    cameras: Vec<CameraReach>,
+    lod: Arc<dyn LodChooser>,
+    /// The coarsest level planned. See [`coarsest_planned`].
+    coarsest: LodLevel,
+}
+
+impl StreamingReach {
+    /// Builds the reach of the world with `config`, for `cameras`.
+    pub(crate) fn new<C: VoxelWorldConfig>(
+        config: Arc<C>,
+        cameras: &[CameraSnapshot],
+    ) -> Self {
+        let spawning_distance = config.spawning_distance() as i32;
+        let cameras: Vec<CameraReach> = cameras
+            .iter()
+            .map(|camera| camera.reach(spawning_distance))
+            .collect();
+        Self {
+            coarsest: coarsest_planned(&cameras, config.as_ref()),
+            cameras,
+            lod: config,
+        }
+    }
+
+    /// Returns the finest LOD level wanted anywhere in `range`, or `None`
+    /// when the range is out of reach.
+    ///
+    /// Level 0 is the finest. For example, with a `chunk_lod` that wants
+    /// level 0 near the camera and level 2 far off, a range reaching from the
+    /// camera to far away gets level 0.
+    pub fn finest_level_in(&self, range: VoxelRange) -> Option<LodLevel> {
+        self.finest_within(range, 0, None)
+    }
+
+    /// Returns whether something held at `level` over `range` stays in
+    /// reach. It leaves once this returns false.
+    ///
+    /// See [What the reach covers](Self#what-the-reach-covers) for why
+    /// something held stays a little longer than
+    /// [`finest_level_in`](Self::finest_level_in) would keep it.
+    pub fn still_reaches(&self, range: VoxelRange, level: LodLevel) -> bool {
+        self.finest_within(range, RETIRE_MARGIN_SQUARED, Some(level))
+            .is_some_and(|finest| finest <= level)
+    }
+
+    /// Returns a voxel range that covers everything in reach, or `None` when
+    /// the world has no camera.
+    ///
+    /// The range is the smallest voxel range around the cameras that covers
+    /// everything in reach, so it covers corners out of reach too. A generator walks it to find the ranges of its own data that
+    /// could be in reach, then asks [`finest_level_in`](Self::finest_level_in)
+    /// about each.
+    pub fn bounds(&self) -> Option<VoxelRange> {
+        self.cameras
+            .iter()
+            .map(|camera| {
+                let reach = IVec3::splat(camera.reach_radius());
+                VoxelRange::new(
+                    (camera.chunk_position - reach)
+                        .saturating_mul(IVec3::splat(CHUNK_SIZE_I)),
+                    (camera.chunk_position + reach + 1)
+                        .saturating_mul(IVec3::splat(CHUNK_SIZE_I)),
+                )
+            })
+            .reduce(|a, b| VoxelRange::new(a.min.min(b.min), a.max.max(b.max)))
+    }
+
+    /// Returns the coarsest LOD level the world plans for its cameras now.
+    /// The world wants no chunk coarser than this.
+    ///
+    /// A generator that stores its data at several levels can ask the reach
+    /// about each level up to this one, and skip the coarser levels, which no
+    /// chunk reads.
+    pub fn coarsest_level(&self) -> LodLevel {
+        self.coarsest
+    }
+
+    /// Returns the distance in voxels from the nearest camera to `range`, or
+    /// `None` when the world has no camera or the range is empty.
+    ///
+    /// A camera inside the range is at distance 0. A generator that loads
+    /// data for several ranges in reach can load the nearest first. The cost
+    /// grows with the cameras, whatever the size of the range.
+    pub fn distance_to(&self, range: VoxelRange) -> Option<f32> {
+        if range.max.cmple(range.min).any() {
+            return None;
+        }
+        let (min, max) = (range.min.as_vec3(), range.max.as_vec3());
+        self.cameras
+            .iter()
+            .map(|camera| {
+                let eye = camera.view.position;
+                eye.clamp(min, max).distance(eye)
+            })
+            .reduce(f32::min)
+    }
+
+    /// Returns the finest level wanted in `range` within the reach of each
+    /// camera widened by `margin_squared` chunks, with `previous` passed on to
+    /// `chunk_lod_for_view`.
+    ///
+    /// `chunk_lod_for_view` never wants finer detail farther from a camera,
+    /// so the finest level is the one wanted at the level-0 chunk of the range
+    /// nearest some camera. The cost grows with the square of the cameras,
+    /// whatever the size of the range.
+    fn finest_within(
+        &self,
+        range: VoxelRange,
+        margin_squared: i32,
+        previous: Option<LodLevel>,
+    ) -> Option<LodLevel> {
+        if range.max.cmple(range.min).any() {
+            return None;
+        }
+        let first = chunk_containing(range.min);
+        let last = chunk_containing(range.max - 1);
+        let within = |camera: &CameraReach, offset_squared: i64| {
+            offset_squared <= i64::from(camera.reach_squared + margin_squared)
+        };
+        self.cameras
+            .iter()
+            .filter_map(|camera| {
+                let nearest = camera.chunk_position.clamp(first, last);
+                let offset = (nearest - camera.chunk_position).as_i64vec3();
+                within(camera, offset.length_squared()).then(|| {
+                    wanted_key(
+                        &self.cameras,
+                        self.coarsest,
+                        nearest,
+                        previous,
+                        self.lod.as_ref(),
+                        |camera, key| {
+                            let nearest = nearest_chunk(key, camera.chunk_position);
+                            let offset = (nearest - camera.chunk_position).as_i64vec3();
+                            within(camera, offset.length_squared())
+                        },
+                    )
+                    .lod_level
+                })
+            })
+            .min()
+    }
+}
+
+impl std::fmt::Debug for StreamingReach {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StreamingReach")
+            .field(
+                "cameras",
+                &self
+                    .cameras
+                    .iter()
+                    .map(|camera| camera.view)
+                    .collect::<Vec<_>>(),
+            )
+            .field("coarsest", &self.coarsest)
+            .finish()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::chunk::CHUNK_SIZE_F;
+    use crate::prelude::{generator_fn, VoxelWorldGenerator, VoxelWorldGeneratorExt};
     use crate::translucency::Translucency;
     use bevy::{camera::CameraProjection, platform::collections::HashMap};
     use rand::{rngs::StdRng, SeedableRng};
@@ -1907,6 +2543,7 @@ mod tests {
         min_despawn_distance: u32,
         /// `CloseAndInView` spawning when set, `Close` otherwise.
         spawn_in_view: bool,
+        occlude_rays: bool,
         /// `FarAwayOrOutOfView` despawning when set, `FarAway` otherwise.
         despawn_out_of_view: bool,
         max_spawn_per_frame: usize,
@@ -1917,8 +2554,10 @@ mod tests {
         far_lod: LodLevel,
         /// Whether `chunk_lod` keeps the level a position has.
         sticky_lod: bool,
-        /// The fill hints of particular chunks, and of every other chunk. A
-        /// rule, when set, gives the hint of every chunk instead.
+        /// The level an orthographic camera wants across all it shows, in
+        /// place of the level of `chunk_lod`.
+        orthographic_lod: Option<LodLevel>,
+        /// The fill hints of particular chunks, and of every other chunk.
         hinted: HashMap<ChunkKey, FillHint<u8>>,
         hint_elsewhere: FillHint<u8>,
         hint_rule: Option<fn(ChunkKey) -> FillHint<u8>>,
@@ -1934,12 +2573,14 @@ mod tests {
                 spawning_distance: 3,
                 min_despawn_distance: 1,
                 spawn_in_view: false,
+                occlude_rays: false,
                 despawn_out_of_view: false,
                 max_spawn_per_frame: 10_000,
                 spawning_rays: 100,
                 lod_bands: Vec::new(),
                 far_lod: 0,
                 sticky_lod: false,
+                orthographic_lod: None,
                 hinted: HashMap::new(),
                 hint_elsewhere: FillHint::Unknown,
                 hint_rule: None,
@@ -1959,6 +2600,10 @@ mod tests {
 
         fn min_despawn_distance(&self) -> u32 {
             self.min_despawn_distance
+        }
+
+        fn occlude_spawning_rays(&self) -> bool {
+            self.occlude_rays
         }
 
         fn chunk_spawn_strategy(&self) -> ChunkSpawnStrategy {
@@ -2004,15 +2649,28 @@ mod tests {
                 .map_or(self.far_lod, |(_, lod_level)| *lod_level)
         }
 
-        fn chunk_fill_hint(&self, key: ChunkKey) -> FillHint<u8> {
-            self.hint_calls.fetch_add(1, Ordering::Relaxed);
-            if let Some(rule) = self.hint_rule {
-                return rule(key);
+        fn chunk_lod_for_view(
+            &self,
+            chunk_position: IVec3,
+            previous_lod: Option<LodLevel>,
+            view: &CameraView,
+        ) -> LodLevel {
+            match (view.projection, self.orthographic_lod) {
+                (ViewProjection::Orthographic { .. }, Some(lod_level)) => lod_level,
+                _ => self.chunk_lod(chunk_position, previous_lod, view.position),
             }
-            self.hinted
-                .get(&key)
-                .copied()
-                .unwrap_or(self.hint_elsewhere)
+        }
+
+        fn generator(&self) -> impl VoxelWorldGenerator<u8> {
+            let (hinted, hint_elsewhere) = (self.hinted.clone(), self.hint_elsewhere);
+            let (rule, calls) = (self.hint_rule, self.hint_calls.clone());
+            generator_fn(|_| |_| WorldVoxel::Unset).with_fill_hint(move |key| {
+                calls.fetch_add(1, Ordering::Relaxed);
+                rule.map_or_else(
+                    || hinted.get(&key).copied().unwrap_or(hint_elsewhere),
+                    |rule| rule(key),
+                )
+            })
         }
 
         fn translucent_materials(&self) -> Vec<(u8, Translucency)> {
@@ -2053,6 +2711,11 @@ mod tests {
     type Occupied = HashMap<ChunkKey, Occupancy>;
 
     impl ChunkLookup for Occupied {
+        // A wall across the ray, even when the air connects around it.
+        fn blocks_ray(&self, key: ChunkKey, _: Vec3, _: Vec3) -> bool {
+            self.occupancy(key) == MIXED
+        }
+
         fn covering(&self, chunk_position: IVec3) -> Option<(ChunkKey, Occupancy)> {
             (0..=MAX_LOD_LEVEL).find_map(|lod_level| {
                 let key = ChunkKey::containing_chunk(chunk_position, lod_level);
@@ -2615,10 +3278,10 @@ mod tests {
         let plan = plan_with(&config, &[camera], &air_around(C));
 
         let spawned = spawned(&plan);
-        let reach = within(C, 4);
+        let reach = in_rectangle(C, 6.0, 4);
         assert!(
             spawned.iter().all(|position| reach.contains(position)),
-            "a chunk beyond the spawning distance spawned: {spawned:?}"
+            "a chunk outside the view box spawned: {spawned:?}"
         );
         // Beyond the protected radius, to either side of the eye.
         for side in [IVec3::new(-2, 0, 0), IVec3::new(2, 0, 0)] {
@@ -2627,6 +3290,207 @@ mod tests {
                 "nothing spawned {side} chunks to the side: {spawned:?}"
             );
         }
+    }
+
+    /// Every level-0 chunk an orthographic camera at the centre of `chunk`,
+    /// looking along -Z, reaches when `width` chunks across with a 16:9 view:
+    /// its view rectangle, `depth` chunks deep on either side.
+    fn in_rectangle(chunk: IVec3, width: f32, depth: i32) -> HashSet<IVec3> {
+        let half = Vec2::new(width, width * 9.0 / 16.0) * 0.5;
+        let mut positions = HashSet::new();
+        let reach = half.ceil().as_ivec2();
+        for x in -reach.x..=reach.x {
+            for y in -reach.y..=reach.y {
+                for z in -depth..=depth {
+                    // The chunk spans offsets x - 0.5 to x + 0.5 from the eye.
+                    let near =
+                        (Vec2::new(x as f32, y as f32).abs() - 0.5).max(Vec2::ZERO);
+                    if near.cmplt(half).all() {
+                        positions.insert(chunk + IVec3::new(x, y, z));
+                    }
+                }
+            }
+        }
+        positions
+    }
+
+    #[test]
+    fn an_orthographic_camera_spawns_across_a_view_wider_than_the_spawning_distance() {
+        let config = TestWorld {
+            spawning_distance: 2,
+            ..default()
+        };
+        let camera = orthographic_camera(C, Vec3::NEG_Z, 16.0, 10_000.0);
+        let rectangle = in_rectangle(C, 16.0, 2);
+
+        let mut occupied = air_around(C);
+        let mut spawned_in = HashSet::new();
+        for _ in 0..20 {
+            let plan = plan_wanting(&config, &[camera], &occupied, 10_000);
+            for position in spawned(&plan) {
+                spawned_in.insert(position);
+                occupied.insert(existing(position), Occupancy::Open);
+            }
+        }
+
+        let outside = spawned_in.difference(&rectangle).count();
+        assert_eq!(outside, 0, "chunks outside the rectangle spawned");
+        let missing = rectangle
+            .iter()
+            .filter(|position| !occupied.contains_key(&existing(**position)))
+            .count();
+        assert_eq!(missing, 0, "chunks in the rectangle never spawned");
+    }
+
+    #[test]
+    fn an_orthographic_camera_keeps_chunks_across_its_view() {
+        let config = TestWorld {
+            spawning_distance: 2,
+            ..default()
+        };
+        let camera = orthographic_camera(C, Vec3::NEG_Z, 16.0, 10_000.0);
+        let kept = [
+            IVec3::new(7, 0, 0),
+            IVec3::new(-7, 4, 2),
+            IVec3::new(0, 0, -2),
+        ];
+        let retired = [
+            IVec3::new(10, 0, 0),
+            IVec3::new(0, 6, 0),
+            IVec3::new(0, 0, 4),
+        ];
+        let occupied = level_0(
+            kept.iter().chain(&retired).map(|offset| C + *offset),
+            Occupancy::Open,
+        );
+
+        let plan = plan_with(&config, &[camera], &occupied);
+
+        for offset in kept {
+            assert!(
+                !plan.retire.contains(&existing(C + offset)),
+                "{offset} retired"
+            );
+        }
+        for offset in retired {
+            assert!(
+                plan.retire.contains(&existing(C + offset)),
+                "{offset} stayed"
+            );
+        }
+    }
+
+    /// Runs `check` with a planner over `cameras`, with no chunks.
+    fn with_planner(
+        config: &TestWorld,
+        cameras: &[CameraSnapshot],
+        check: impl FnOnce(&Planner<TestWorld, Occupied>),
+    ) {
+        let generator = crate::generator::WorldGenerator::of(config);
+        let materials = MaterialTable::of_config(config, 0);
+        let lookup = Occupied::default();
+        check(&Planner::new(
+            config,
+            generator.as_ref(),
+            &materials,
+            cameras,
+            &lookup,
+        ));
+    }
+
+    #[test]
+    fn a_camera_is_told_orthographic_from_its_projection_matrix() {
+        let perspective = camera(C, Vec3::NEG_Z);
+        let orthographic = orthographic_camera(C, Vec3::NEG_Z, 16.0, 100.0);
+
+        assert_eq!(perspective.view.projection, ViewProjection::Perspective);
+        assert_eq!(perspective.view.world_units_per_pixel(), None);
+        let ViewProjection::Orthographic {
+            half_size,
+            world_units_per_pixel,
+        } = orthographic.view.projection
+        else {
+            panic!("not orthographic: {:?}", orthographic.view);
+        };
+        // 16 chunks of 32 voxels across 1280 pixels, at 16:9.
+        assert!((half_size - Vec2::new(256.0, 144.0)).abs().max_element() < 1e-3);
+        assert!((world_units_per_pixel - 0.4).abs() < 1e-6);
+    }
+
+    #[test]
+    fn a_camera_without_a_viewport_is_perspective() {
+        // The matrix Bevy gives is the identity until the camera has a
+        // render target.
+        let camera = CameraSnapshot::new(Affine3A::IDENTITY, Mat4::IDENTITY, UVec2::ZERO);
+
+        assert_eq!(camera.view.projection, ViewProjection::Perspective);
+    }
+
+    #[test]
+    fn a_chunk_takes_the_finest_level_any_camera_reaching_it_wants() {
+        let config = TestWorld {
+            spawning_distance: 4,
+            lod_bands: vec![(2, 0)],
+            far_lod: 2,
+            orthographic_lod: Some(0),
+            ..default()
+        };
+        let perspective = camera(C, Vec3::NEG_Z);
+        // Its rectangle, 32 chunks across, takes in the surroundings of the
+        // perspective camera, though it is farther from them.
+        let orthographic =
+            orthographic_camera(C + 10 * IVec3::X, Vec3::NEG_Z, 32.0, 10_000.0);
+        let chunk = existing(C + 4 * IVec3::X);
+
+        with_planner(&config, &[perspective], |planner| {
+            assert_eq!(planner.asked(chunk, None), 2);
+        });
+        with_planner(&config, &[perspective, orthographic], |planner| {
+            assert_eq!(planner.asked(chunk, None), 0);
+        });
+    }
+
+    #[test]
+    fn a_coarser_camera_nearer_a_chunk_does_not_coarsen_it() {
+        let config = TestWorld {
+            spawning_distance: 4,
+            lod_bands: vec![(3, 0)],
+            far_lod: 1,
+            orthographic_lod: Some(2),
+            ..default()
+        };
+        let perspective = camera(C, Vec3::NEG_Z);
+        let orthographic =
+            orthographic_camera(C + 3 * IVec3::X, Vec3::NEG_Z, 16.0, 10_000.0);
+        // Two chunks from the perspective camera, one from the orthographic.
+        let chunk = existing(C + 2 * IVec3::X);
+
+        with_planner(&config, &[perspective, orthographic], |planner| {
+            assert_eq!(planner.asked(chunk, None), 0);
+        });
+    }
+
+    #[test]
+    fn a_level_uniform_across_an_orthographic_view_stays_uniform() {
+        let config = TestWorld {
+            spawning_distance: 2,
+            lod_bands: vec![(2, 0)],
+            far_lod: 2,
+            orthographic_lod: Some(1),
+            ..default()
+        };
+        let camera = orthographic_camera(C, Vec3::NEG_Z, 16.0, 10_000.0);
+
+        with_planner(&config, &[camera], |planner| {
+            for position in in_rectangle(C, 16.0, 2) {
+                assert_eq!(
+                    planner.wanted_key_at(position),
+                    ChunkKey::containing_chunk(position, 1),
+                    "at {}",
+                    position - C
+                );
+            }
+        });
     }
 
     /// The chunks around a camera's chunk, published as air, so rays pass out
@@ -2707,7 +3571,9 @@ mod tests {
         let cameras = [camera(C, Vec3::NEG_Z)];
         let occupied = Occupied::new();
         let materials = MaterialTable::of_config(&config, 0);
-        let planner = Planner::new(&config, &materials, &cameras, &occupied);
+        let generator = crate::generator::WorldGenerator::of(&config);
+        let planner =
+            Planner::new(&config, generator.as_ref(), &materials, &cameras, &occupied);
         let length = 6.0 * CHUNK_SIZE_F;
 
         for (origin, direction) in segments(&mut StdRng::seed_from_u64(3)) {
@@ -2755,7 +3621,9 @@ mod tests {
         let cameras = [camera(C, Vec3::NEG_Z)];
         let occupied = Occupied::new();
         let materials = MaterialTable::of_config(&config, 0);
-        let planner = Planner::new(&config, &materials, &cameras, &occupied);
+        let generator = crate::generator::WorldGenerator::of(&config);
+        let planner =
+            Planner::new(&config, generator.as_ref(), &materials, &cameras, &occupied);
         let length = 12.0 * CHUNK_SIZE_F;
 
         for (origin, direction) in segments(&mut StdRng::seed_from_u64(4)) {
@@ -2863,10 +3731,12 @@ mod tests {
     ) -> (Vec<ChunkKey>, usize) {
         let cameras = [camera(C, Vec3::NEG_Z)];
         let materials = MaterialTable::of_config(config, 0);
-        let planner = Planner::new(config, &materials, &cameras, occupied);
+        let generator = crate::generator::WorldGenerator::of(config);
+        let planner =
+            Planner::new(config, generator.as_ref(), &materials, &cameras, occupied);
         let mut queue = VecDeque::new();
         let found = planner.queue_chunks_intersecting_ray_from_point(
-            &cameras[0],
+            0,
             point,
             &mut queue,
             &mut HashSet::new(),
@@ -2898,7 +3768,9 @@ mod tests {
         let occupied = level_0(within(C, distance), Occupancy::Open);
         let cameras = [camera(C, Vec3::NEG_Z)];
         let materials = MaterialTable::of_config(&config, 0);
-        let planner = Planner::new(&config, &materials, &cameras, &occupied);
+        let generator = crate::generator::WorldGenerator::of(&config);
+        let planner =
+            Planner::new(&config, generator.as_ref(), &materials, &cameras, &occupied);
         let length = (distance * CHUNK_SIZE_I) as f32;
         let corner = [Vec2::ZERO, Vec2::new(1280.0, 0.0), Vec2::new(0.0, 720.0)]
             .into_iter()
@@ -2948,6 +3820,38 @@ mod tests {
                 "the ray reaches no missing chunk, hinted {hint:?}"
             );
         }
+    }
+
+    #[test]
+    fn a_wall_can_stop_a_spawning_ray_even_when_all_faces_connect() {
+        let mut config = TestWorld {
+            spawning_distance: 6,
+            spawn_in_view: true,
+            ..default()
+        };
+        let mut occupied = air_around(C);
+        occupied.insert(existing(ahead(2)), MIXED);
+        let hidden = |config: &TestWorld| {
+            let cameras = [camera(C, Vec3::NEG_Z)];
+            let materials = MaterialTable::of_config(config, 0);
+            let generator = crate::generator::WorldGenerator::of(config);
+            Planner::new(config, generator.as_ref(), &materials, &cameras, &occupied)
+                .hidden(existing(ahead(3)))
+        };
+        assert!(!hidden(&config));
+        let centre = Vec2::new(640., 360.);
+        assert_eq!(
+            queued_by_ray(&config, &occupied, centre).0,
+            [existing(ahead(3))]
+        );
+
+        config.occlude_rays = true;
+        assert!(hidden(&config));
+        assert_eq!(queued_by_ray(&config, &occupied, centre), (vec![], 0));
+        occupied.insert(existing(ahead(2)), Occupancy::Open);
+        assert!(queued_by_ray(&config, &occupied, centre)
+            .0
+            .contains(&existing(ahead(3))));
     }
 
     #[test]
@@ -3134,7 +4038,9 @@ mod tests {
 
         let hidden = |config: &TestWorld| {
             let materials = MaterialTable::of_config(config, 0);
-            Planner::new(config, &materials, &cameras, &occupied).hidden(far)
+            let generator = crate::generator::WorldGenerator::of(config);
+            Planner::new(config, generator.as_ref(), &materials, &cameras, &occupied)
+                .hidden(far)
         };
 
         assert!(!hidden(&glass), "glass hid the chunk");
@@ -3983,6 +4889,199 @@ mod tests {
         assert!(!plan.spawn.contains(&existing(far_ahead)));
     }
 
+    // --- Streaming reach ----------------------------------------------------
+
+    /// Returns the streaming reach of `config` for cameras at the centres of
+    /// `cameras`.
+    fn reach_of(config: TestWorld, cameras: &[IVec3]) -> StreamingReach {
+        let cameras: Vec<_> = cameras
+            .iter()
+            .map(|&chunk| camera(chunk, Vec3::NEG_Z))
+            .collect();
+        StreamingReach::new(Arc::new(config), &cameras)
+    }
+
+    fn chunk_at(position: IVec3) -> VoxelRange {
+        VoxelRange::of_chunk(existing(position))
+    }
+
+    /// Returns a world with level 0 within two chunks of the camera, and
+    /// level 1 beyond.
+    fn two_bands() -> TestWorld {
+        TestWorld {
+            spawning_distance: 4,
+            lod_bands: vec![(2, 0)],
+            far_lod: 1,
+            ..default()
+        }
+    }
+
+    #[test]
+    fn the_reach_holds_the_spawning_distance_at_the_level_chunk_lod_wants() {
+        let reach = reach_of(two_bands(), &[C]);
+
+        assert_eq!(reach.finest_level_in(chunk_at(C)), Some(0));
+        assert_eq!(reach.finest_level_in(chunk_at(C + IVec3::X)), Some(0));
+        assert_eq!(reach.finest_level_in(chunk_at(C + 3 * IVec3::X)), Some(1));
+        assert_eq!(reach.finest_level_in(chunk_at(C + 4 * IVec3::Y)), Some(1));
+        assert_eq!(
+            reach.finest_level_in(chunk_at(C + IVec3::new(4, 1, 0))),
+            None
+        );
+        assert_eq!(reach.finest_level_in(chunk_at(C + 50 * IVec3::X)), None);
+    }
+
+    #[test]
+    fn the_finest_level_in_a_range_is_the_finest_anywhere_in_it() {
+        let reach = reach_of(two_bands(), &[C]);
+        let voxel = |chunk: IVec3| chunk * CHUNK_SIZE_I;
+
+        // From three chunks out to far beyond the spawning distance.
+        let far = VoxelRange::new(voxel(C + 3 * IVec3::X), voxel(C + 100 * IVec3::ONE));
+        assert_eq!(reach.finest_level_in(far), Some(1));
+        // From far behind the camera to three chunks ahead of it.
+        let through =
+            VoxelRange::new(voxel(C - 100 * IVec3::ONE), voxel(C + 3 * IVec3::ONE));
+        assert_eq!(reach.finest_level_in(through), Some(0));
+        assert_eq!(reach.finest_level_in(VoxelRange::EVERYTHING), Some(0));
+    }
+
+    #[test]
+    fn an_empty_range_is_out_of_reach() {
+        let reach = reach_of(two_bands(), &[C]);
+        let at_camera = C * CHUNK_SIZE_I;
+
+        assert_eq!(
+            reach.finest_level_in(VoxelRange::new(at_camera, at_camera)),
+            None
+        );
+        assert!(!reach.still_reaches(VoxelRange::new(at_camera, at_camera), 1));
+    }
+
+    #[test]
+    fn something_held_leaves_only_past_the_retire_margin() {
+        let reach = reach_of(
+            TestWorld {
+                spawning_distance: 3,
+                ..default()
+            },
+            &[C],
+        );
+
+        // Squared distances of 10 and 11 chunks, past the spawning distance
+        // of 3 and either side of the retire margin of 1.
+        let in_margin = chunk_at(C + IVec3::new(3, 1, 0));
+        let past_margin = chunk_at(C + IVec3::new(3, 1, 1));
+        assert_eq!(reach.finest_level_in(in_margin), None);
+        assert!(reach.still_reaches(in_margin, 0));
+        assert!(!reach.still_reaches(past_margin, 0));
+        assert!(reach.still_reaches(chunk_at(C), 0));
+    }
+
+    #[test]
+    fn something_held_leaves_once_only_coarser_levels_are_wanted() {
+        let reach = reach_of(two_bands(), &[C]);
+        let level_1_band = chunk_at(C + 3 * IVec3::X);
+
+        assert!(!reach.still_reaches(level_1_band, 0));
+        assert!(reach.still_reaches(level_1_band, 1));
+        assert!(reach.still_reaches(level_1_band, 2));
+    }
+
+    #[test]
+    fn the_leaving_test_asks_chunk_lod_about_the_held_level() {
+        let reach = reach_of(
+            TestWorld {
+                sticky_lod: true,
+                ..two_bands()
+            },
+            &[C],
+        );
+        let level_1_band = chunk_at(C + 3 * IVec3::X);
+
+        // `chunk_lod` keeps the level it is told is held, so level 0 stays.
+        assert_eq!(reach.finest_level_in(level_1_band), Some(1));
+        assert!(reach.still_reaches(level_1_band, 0));
+    }
+
+    #[test]
+    fn the_reach_answers_for_the_nearest_of_several_cameras() {
+        let other = C + 20 * IVec3::X;
+        let reach = reach_of(two_bands(), &[C, other]);
+
+        assert_eq!(reach.finest_level_in(chunk_at(other + IVec3::Y)), Some(0));
+        assert_eq!(reach.finest_level_in(chunk_at(C + 10 * IVec3::X)), None);
+    }
+
+    #[test]
+    fn the_bounds_cover_the_spawning_distance_around_every_camera() {
+        let other = C + IVec3::new(20, -5, 0);
+        let reach = reach_of(two_bands(), &[C, other]);
+
+        assert_eq!(
+            reach.bounds(),
+            Some(VoxelRange::new(
+                IVec3::new(6, 1, 6) * CHUNK_SIZE_I,
+                IVec3::new(35, 15, 15) * CHUNK_SIZE_I,
+            ))
+        );
+    }
+
+    #[test]
+    fn an_orthographic_cameras_reach_covers_its_view_box() {
+        let config = TestWorld {
+            spawning_distance: 2,
+            lod_bands: vec![(3, 0)],
+            far_lod: 1,
+            ..default()
+        };
+        let perspective =
+            StreamingReach::new(Arc::new(config.clone()), &[camera(C, Vec3::NEG_Z)]);
+        let camera = orthographic_camera(C, Vec3::NEG_Z, 16.0, 10_000.0);
+        let reach = StreamingReach::new(Arc::new(config), &[camera]);
+
+        // Each chunk the camera spawns is in reach, the farthest corner too.
+        let bounds = reach.bounds().unwrap();
+        for position in in_rectangle(C, 16.0, 2) {
+            let range = chunk_at(position);
+            assert!(
+                reach.finest_level_in(range).is_some(),
+                "{} out of reach",
+                position - C
+            );
+            assert!(
+                bounds.min.cmple(range.min).all() && bounds.max.cmpge(range.max).all(),
+                "{} out of bounds",
+                position - C
+            );
+        }
+        // Eight chunks off to the side, which a perspective camera doesn't reach.
+        let side = chunk_at(C + 8 * IVec3::X);
+        assert_eq!(perspective.finest_level_in(side), None);
+        assert_eq!(reach.distance_to(side), Some(7.5 * CHUNK_SIZE_F));
+        // The levels out there are planned for.
+        assert_eq!(perspective.coarsest_level(), 0);
+        assert_eq!(reach.coarsest_level(), 1);
+    }
+
+    #[test]
+    fn a_narrow_orthographic_view_still_reaches_the_spawning_distance() {
+        let camera = orthographic_camera(C, Vec3::NEG_Z, 1.0, 10_000.0);
+        let reach = StreamingReach::new(Arc::new(two_bands()), &[camera]);
+
+        assert!(reach.finest_level_in(chunk_at(C + 4 * IVec3::X)).is_some());
+        assert!(reach.finest_level_in(chunk_at(C + 4 * IVec3::Y)).is_some());
+    }
+
+    #[test]
+    fn with_no_camera_nothing_is_in_reach() {
+        let reach = reach_of(two_bands(), &[]);
+
+        assert_eq!(reach.bounds(), None);
+        assert_eq!(reach.finest_level_in(VoxelRange::EVERYTHING), None);
+        assert!(!reach.still_reaches(VoxelRange::EVERYTHING, 0));
+    }
+
     // --- The flood memory -----------------------------------------------------
 
     /// A small world of general content, in rows of chunks along y: rock below
@@ -4014,7 +5113,7 @@ mod tests {
     /// The occupancy a chunk of `config` publishes with: that of its fill hint,
     /// or opaque in places where it has none.
     fn published(config: &TestWorld, key: ChunkKey) -> Occupancy {
-        match config.chunk_fill_hint(key) {
+        match config.generator().fill_hint(key) {
             FillHint::Uniform(WorldVoxel::Solid(_)) => Occupancy::Opaque,
             FillHint::Uniform(_) => Occupancy::Open,
             FillHint::Unknown => MIXED,
@@ -4111,6 +5210,45 @@ mod tests {
             second_hints * 20 < first_hints,
             "the second plan asked for {second_hints} fill hints, the first {first_hints}"
         );
+    }
+
+    #[test]
+    fn forgetting_hints_reaches_a_chunk_beyond_the_spawned_camera_chunk() {
+        let mut config = TestWorld {
+            min_despawn_distance: 0,
+            spawning_rays: 0,
+            hint_elsewhere: FillHint::Uniform(WorldVoxel::Air),
+            ..default()
+        };
+        let mut memory = FloodMemory::default();
+        let (first, _) = plan_counting_hints(&config, &Occupied::new(), &mut memory);
+        assert_eq!(first.spawn, vec![existing(C)]);
+        let occupied = [(existing(C), Occupancy::Open)].into_iter().collect();
+
+        let changed = existing(C + IVec3::X * 2);
+        config.hinted.insert(changed, FillHint::Unknown);
+        memory.forget();
+        let (second, _) = plan_counting_hints(&config, &occupied, &mut memory);
+
+        assert_eq!(second.spawn, vec![changed]);
+    }
+
+    #[test]
+    fn zooming_out_an_orthographic_camera_reaches_past_previously_crossed_air() {
+        let far = existing(C + IVec3::X * 4);
+        let config = TestWorld {
+            min_despawn_distance: 0,
+            spawning_rays: 0,
+            hint_elsewhere: FillHint::Uniform(WorldVoxel::Air),
+            hinted: [(far, FillHint::Unknown)].into_iter().collect(),
+            ..default()
+        };
+        let narrow = orthographic_camera(C, Vec3::NEG_Z, 6.0, 10_000.0);
+        let wide = orthographic_camera(C, Vec3::NEG_Z, 10.0, 10_000.0);
+
+        let streamed = stream(&config, &[vec![narrow], vec![wide]], 1, true);
+
+        assert!(streamed.contains(&far));
     }
 
     #[test]

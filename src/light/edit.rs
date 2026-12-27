@@ -93,6 +93,19 @@
 //! be wrong about those chunks only for a moment: such a chunk regenerates,
 //! and its chunk task works out its inputs and solves its light again.
 //!
+//! An unread voxel may also close a column that the chunks below show sky
+//! in, as when a cleared dig through generated solid had opened it. Each of
+//! those chunks waits in the [sky probes](super::probe) for the position of
+//! the unread voxel, and keeps its direct sky until then. A column that
+//! nothing waited on would count as proved clear, and the chunk task of the
+//! position above would never close it.
+//!
+//! A lookup can also find that the generator doesn't have the voxels of a
+//! position yet. Light then reads nothing there: the position is left out of
+//! the sky record, and each column the commit changed there is unknown. The
+//! chunks below that column go provisional and wait for a sky probe of the
+//! position, which waits in turn for the generator to have its voxels.
+//!
 //! A chunk whose edits were replaced relights whole, together with the chunks
 //! within reach of the box around its changed voxels. Checking each voxel
 //! against the light it held would not pay, since a forget or clear can
@@ -129,6 +142,7 @@ use crate::chunk::{chunk_containing, ChunkKey, CHUNK_SIZE_I, CHUNK_SIZE_U};
 use crate::chunk_lifecycle::ChunkRequests;
 use crate::chunk_map::ChunkMap;
 use crate::configuration::VoxelWorldConfig;
+use crate::generator::{SharedGenerator, WorldGenerator};
 use crate::grid::GridId;
 use crate::level_0_reader::{edit_step, ChunkLookups, Hinted};
 use crate::translucency::LightFilter;
@@ -173,7 +187,7 @@ pub(crate) fn relight_edits<C: VoxelWorldConfig>(
     settings: Res<LightSettings<C>>,
     edits: Res<VoxelEdits<C, C::MaterialIndex>>,
     mut probes: Option<ResMut<SkyProbes<C>>>,
-    configuration: Res<C>,
+    generator: Res<WorldGenerator<C>>,
     chunk_map: Res<ChunkMap<C, C::MaterialIndex>>,
 ) {
     // The world's light holds only the world's voxels. A sub-grid's edits
@@ -221,6 +235,10 @@ pub(crate) fn relight_edits<C: VoxelWorldConfig>(
     let reader = edits.reader();
     // The world's voxel lookups this commit makes, made at the first.
     let mut lookups: Option<ChunkLookups<C::MaterialIndex>> = None;
+    // The chunk positions whose voxels the generator didn't have when this
+    // commit looked them up. Light reads nothing there: their record entries
+    // are forgotten, and the chunks below wait for sky probes of them.
+    let mut missing: HashSet<IVec3> = HashSet::new();
     // A removed edit leaves the voxel the world generates there, which only
     // the world's voxel lookup knows. A chunk's removed voxels are looked up
     // while they fit in what is left of `LOOKED_UP_REMOVALS`.
@@ -240,11 +258,29 @@ pub(crate) fn relight_edits<C: VoxelWorldConfig>(
             continue;
         }
         lookups_left -= removed.len();
-        let lookups = made(&mut lookups, configuration.as_ref());
+        let lookups = made(&mut lookups, &generator.generator);
         for p in removed {
-            generated.insert(p, lookups.lookup(p));
+            match lookups.lookup(p) {
+                Some(voxel) => {
+                    generated.insert(p, voxel);
+                }
+                None => {
+                    missing.insert(chunk_containing(p));
+                }
+            }
         }
     }
+    // The chunks with removed voxels left unread, which may have closed
+    // columns that the chunks below them show sky in.
+    let unread: HashSet<IVec3> = by_chunk
+        .iter()
+        .filter(|(_, voxels)| {
+            voxels
+                .iter()
+                .any(|p| changed[p].is_none() && !generated.contains_key(p))
+        })
+        .map(|(position, _)| *position)
+        .collect();
     // The voxel at a changed position, from the change sets rather than the
     // world's edits, so no lock is taken per voxel.
     let voxel = |p: IVec3| match changed.get(&p) {
@@ -542,23 +578,27 @@ pub(crate) fn relight_edits<C: VoxelWorldConfig>(
             // nothing tells: at an unloaded position the record doesn't hold,
             // its voxels are left for a sky probe to look up.
             let blocked = if current.contains(position) {
-                Some(column_blocked_in(
-                    view.inputs(in_world(*position)).unwrap(),
-                    *x,
-                    *z,
-                ))
+                let blocked =
+                    column_blocked_in(view.inputs(in_world(*position)).unwrap(), *x, *z);
+                // Removed voxels the generator didn't have read as open in
+                // the inputs, so only a solid tells.
+                (blocked || !missing.contains(position)).then_some(blocked)
             } else if placed {
                 Some(true)
             } else if mask.is_some()
                 && (filters.is_empty() || kept_filters.contains_key(position))
             {
-                Some(column_looked_up(
-                    made(&mut lookups, configuration.as_ref()),
+                let blocked = column_looked_up(
+                    made(&mut lookups, &generator.generator),
                     &reader,
                     *position,
                     *x,
                     *z,
-                ))
+                );
+                if blocked.is_none() {
+                    missing.insert(*position);
+                }
+                blocked
             } else {
                 None
             };
@@ -571,12 +611,14 @@ pub(crate) fn relight_edits<C: VoxelWorldConfig>(
                 }
             }
             if was.is_none() || was != blocked {
-                flips.push((*position, *x, *z, blocked == Some(true)));
+                flips.push((*position, *x, *z, blocked));
             }
         }
         for (position, mask) in &masks {
             let count = edits.edit_stamp(*position);
-            if current.contains(position) {
+            if missing.contains(position) {
+                record.forget(*position);
+            } else if current.contains(position) {
                 let inputs = view.inputs(in_world(*position)).unwrap();
                 let open = record.keeps_cells().then(|| open_cells(inputs.solid()));
                 let opaque = inputs.opaque().columns_along_y();
@@ -611,6 +653,9 @@ pub(crate) fn relight_edits<C: VoxelWorldConfig>(
         drop(record);
 
         let status = |view: &View, above: IVec3, x: usize, z: usize| -> Option<bool> {
+            if missing.contains(&above) {
+                return None;
+            }
             let count = edits.edit_stamp(above);
             if let Some(chunk) = view.get(&above).filter(|chunk| chunk.edits == count) {
                 return Some(column_blocked_in(&chunk.light.inputs, x, z));
@@ -625,7 +670,7 @@ pub(crate) fn relight_edits<C: VoxelWorldConfig>(
             if let Some(recorded) = settings.record.lock().unwrap().get(above, count) {
                 return Some(recorded.opaque[x] >> z & 1 == 1);
             }
-            let hint = configuration.chunk_fill_hint(ChunkKey::new(above, 0));
+            let hint = generator.generator.fill_hint(ChunkKey::new(above, 0));
             match Hinted::of(hint, edits.stamp_has_edits(count)) {
                 Hinted::Air => Some(false),
                 Hinted::Opaque => Some(true),
@@ -639,7 +684,7 @@ pub(crate) fn relight_edits<C: VoxelWorldConfig>(
                 &mut view,
                 probes,
                 &mut settings.record.lock().unwrap(),
-                (edits.as_ref(), configuration.as_ref()),
+                (edits.as_ref(), &generator.generator),
                 &chunk_map,
             );
             for (below, x, z) in below {
@@ -674,7 +719,12 @@ pub(crate) fn relight_edits<C: VoxelWorldConfig>(
                 };
                 let answer = &inputs.columns;
                 let has_sky = answer.sky[x] >> z & 1 == 1;
-                let new = if blocked {
+                // A column of a chunk with removed voxels left unread may have
+                // closed, so a chunk below showing sky in it waits for the
+                // position to be read, keeping its direct sky until then.
+                let unsure = blocked.is_none()
+                    && (unread.contains(&position) || missing.contains(&position));
+                let new = if blocked == Some(true) {
                     if !has_sky {
                         continue;
                     }
@@ -685,7 +735,7 @@ pub(crate) fn relight_edits<C: VoxelWorldConfig>(
                         answer
                     })
                 } else {
-                    if has_sky {
+                    if has_sky && !unsure {
                         continue;
                     }
                     let window = rule.window(below.y);
@@ -698,14 +748,18 @@ pub(crate) fn relight_edits<C: VoxelWorldConfig>(
                     }
                     let known = found.iter().map(Option::is_some).collect();
                     let answer = answer.clone();
-                    probes.column_opened(
+                    let new = probes.column_opened(
                         below,
                         entity,
                         (x, z),
                         &answer,
                         known,
                         reachable == window,
-                    )
+                    );
+                    if has_sky {
+                        continue;
+                    }
+                    new
                 };
                 match view.chunks.get_mut(&in_world(below)) {
                     Some(chunk) => {
@@ -944,7 +998,10 @@ fn answer_below_again<C: VoxelWorldConfig>(
     view: &mut View,
     probes: &mut SkyProbes<C>,
     record: &mut super::record::SkyRecord,
-    (edits, world): (&VoxelEdits<C, C::MaterialIndex>, &C),
+    (edits, generator): (
+        &VoxelEdits<C, C::MaterialIndex>,
+        &SharedGenerator<C::MaterialIndex>,
+    ),
     chunk_map: &ChunkMap<C, C::MaterialIndex>,
 ) -> Vec<(IVec3, usize, usize)> {
     let mut columns: HashMap<IVec3, Vec<(usize, usize)>> = HashMap::new();
@@ -972,7 +1029,7 @@ fn answer_below_again<C: VoxelWorldConfig>(
             Some(data) if entity != ENTRY => padding_row(data, &probes.filters),
             _ => [!0; CHUNK],
         };
-        let new = probes.answer_again(below, entity, padding, record, edits, world);
+        let new = probes.answer_again(below, entity, padding, record, edits, generator);
         if new == inputs.columns {
             continue;
         }
@@ -1001,30 +1058,39 @@ fn answer_below_again<C: VoxelWorldConfig>(
     changed
 }
 
-/// The voxel lookups in `lookups`, made from `world`'s delegate if there are
-/// none yet.
-fn made<'a, C: VoxelWorldConfig>(
-    lookups: &'a mut Option<ChunkLookups<C::MaterialIndex>>,
-    world: &C,
-) -> &'a mut ChunkLookups<C::MaterialIndex> {
-    lookups.get_or_insert_with(|| ChunkLookups::new(world.voxel_lookup_delegate()))
+/// Returns the voxel lookups in `lookups`, made from `generator`, the
+/// generator of the world, if there are none yet.
+fn made<'a, I: Copy + PartialEq + 'static>(
+    lookups: &'a mut Option<ChunkLookups<I>>,
+    generator: &SharedGenerator<I>,
+) -> &'a mut ChunkLookups<I> {
+    lookups.get_or_insert_with(|| ChunkLookups::new(generator.clone()))
 }
 
-/// Whether the column at `x`, `z` of the chunk position `position` holds an
-/// opaque voxel, looked up through `lookups` and voxel edits `edits`: at most
-/// 32 lookups.
-fn column_looked_up<I: Copy + PartialEq>(
+/// Returns whether the column at `x`, `z` of the chunk position `position`
+/// holds an opaque voxel, looked up through `lookups` and voxel edits
+/// `edits`: at most 32 lookups.
+///
+/// Returns `None` when the generator doesn't have the voxels of the position
+/// and no voxel edit in the column is opaque.
+fn column_looked_up<I: Copy + PartialEq + 'static>(
     lookups: &mut ChunkLookups<I>,
     edits: &crate::voxel_edits::VoxelEditReader<I>,
     position: IVec3,
     x: usize,
     z: usize,
-) -> bool {
+) -> Option<bool> {
     let min = position * CHUNK_SIZE_I;
-    (0..CHUNK_SIZE_I).any(|y| {
+    let mut known = true;
+    for y in 0..CHUNK_SIZE_I {
         let at = min + IVec3::new(x as i32, y, z as i32);
-        is_opaque(&edit_step(edits, at).unwrap_or_else(|| lookups.lookup(at)))
-    })
+        match edit_step(edits, at).or_else(|| lookups.lookup(at)) {
+            Some(voxel) if is_opaque(&voxel) => return Some(true),
+            Some(_) => {}
+            None => known = false,
+        }
+    }
+    known.then_some(false)
 }
 
 /// Returns how far, in voxels, a change can move light under `settings`: the

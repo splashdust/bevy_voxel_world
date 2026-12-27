@@ -70,12 +70,20 @@ pub(super) fn reference(
     chunks: &[IVec3],
     voxel_at: impl Fn(IVec3) -> WorldVoxel,
 ) -> (Reference, Reference) {
+    reference_under(&Sky::default(), chunks, voxel_at)
+}
+
+/// [`reference`] with sky light entering under `sky`.
+pub(super) fn reference_under(
+    sky: &Sky,
+    chunks: &[IVec3],
+    voxel_at: impl Fn(IVec3) -> WorldVoxel,
+) -> (Reference, Reference) {
     let margin = IVec3::splat(31);
     let min = chunks.iter().fold(IVec3::MAX, |min, chunk| min.min(*chunk)) * 32 - margin;
     let max =
         chunks.iter().fold(IVec3::MIN, |max, chunk| max.max(*chunk)) * 32 + 32 + margin;
-    let sky =
-        Reference::sky_light(min, max, 30, LightShape::Round, &Sky::default(), &voxel_at);
+    let sky = Reference::sky_light(min, max, 30, LightShape::Round, sky, &voxel_at);
     let voxel =
         Reference::voxel_light(min, max, 14, LightShape::Round, &voxel_at, |material| {
             match material {
@@ -253,9 +261,8 @@ fn a_radius_8_bomb_and_its_undo_match_the_reference() {
     edit_and_undo(&[IVec3::ZERO], &bomb);
 }
 
-/// [`cavern`] with its floor lamp turned to stone and its shaft filled, so
-/// regenerating changes a chunk's emissive voxels and occupancy but none of
-/// its voxel edits.
+/// Returns the voxels of [`cavern`] with its floor lamp turned to stone and
+/// its shaft filled.
 fn dark_cavern(p: IVec3) -> WorldVoxel {
     let shaft = p.x == 8 && p.z == 8 && (16..40).contains(&p.y);
     if p == FLOOR_LAMP || shaft {
@@ -265,35 +272,70 @@ fn dark_cavern(p: IVec3) -> WorldVoxel {
     }
 }
 
+/// Hands the world of `app` `generator` through `set_generator`.
+fn set_generator(app: &mut App, generator: impl VoxelWorldGenerator<u8>) {
+    let mut generator = Some(generator);
+    app.world_mut()
+        .run_system_once(move |mut voxel_world: VoxelWorld<LampWorld>| {
+            voxel_world.set_generator(generator.take().unwrap())
+        })
+        .unwrap();
+}
+
+fn edited_chunks(app: &mut App) -> Vec<(IVec3, u64)> {
+    app.world_mut()
+        .run_system_once(|voxel_world: VoxelWorld<LampWorld>| voxel_world.edited_chunks())
+        .unwrap()
+}
+
+fn get_voxel(app: &mut App, position: IVec3) -> WorldVoxel {
+    app.world_mut()
+        .run_system_once(move |voxel_world: VoxelWorld<LampWorld>| {
+            voxel_world.get_voxel(position)
+        })
+        .unwrap()
+}
+
 #[test]
-fn a_regenerated_chunk_is_solved_again_and_matches_the_reference() {
+fn switching_generators_and_back_with_edits_settles_on_the_reference_of_each() {
     let mut app = app(world());
     settle(&mut app, "the world to stream in");
     let edit = place(IVec3::new(2, 10, 3));
     set_voxels(&mut app, &[edit]);
     settle(&mut app, "light to settle after the edit");
-    assert_matches(
-        &mut app,
-        &[IVec3::ZERO],
-        &reference(&[IVec3::ZERO], edited(&[edit])),
-        "before regenerating",
-    );
+    let sequences = edited_chunks(&mut app);
 
-    app.world_mut().resource_mut::<LampWorld>().scene = Arc::new(dark_cavern);
-    app.world_mut()
-        .run_system_once(|mut voxel_world: VoxelWorld<LampWorld>| {
-            voxel_world.regenerate_chunks()
-        })
-        .unwrap();
-    settle(&mut app, "light to settle after regenerating");
-    let after = reference(&[IVec3::ZERO], |p| {
+    // A generator of another type, over voxels that change the emissive
+    // voxels and the occupancy of the chunk but none of its voxel edits.
+    set_generator(&mut app, generator_fn(|_key| dark_cavern));
+    assert!(
+        !light_is_settled(&mut app),
+        "light settled before the new generator was installed"
+    );
+    settle(&mut app, "light to settle on the new generator");
+    assert_eq!(get_voxel(&mut app, FLOOR_LAMP), WorldVoxel::Solid(STONE));
+    assert_eq!(get_voxel(&mut app, edit.0), edit.1);
+    assert_eq!(edited_chunks(&mut app), sequences);
+    let dark = reference(&[IVec3::ZERO], |p| {
         if p == edit.0 {
             edit.1
         } else {
             dark_cavern(p)
         }
     });
-    assert_matches(&mut app, &[IVec3::ZERO], &after, "after regenerating");
+    assert_matches(&mut app, &[IVec3::ZERO], &dark, "on the new generator");
+
+    set_generator(&mut app, world().generator());
+    settle(&mut app, "light to settle on the first generator again");
+    assert_eq!(get_voxel(&mut app, FLOOR_LAMP), WorldVoxel::Solid(LAMP));
+    assert_eq!(get_voxel(&mut app, edit.0), edit.1);
+    assert_eq!(edited_chunks(&mut app), sequences);
+    assert_matches(
+        &mut app,
+        &[IVec3::ZERO],
+        &reference(&[IVec3::ZERO], edited(&[edit])),
+        "back on the first generator",
+    );
 }
 
 /// Edits across the origin chunk and the chunk above it: a placed stone and
@@ -443,6 +485,61 @@ fn clearing_a_block_of_thousands_of_edits_matches_the_reference() {
         voxel_world.clear_voxels_in(min, max);
         voxel_world.clear_voxels_in(FLOOR_LAMP, FLOOR_LAMP + 1);
     });
+}
+
+/// Returns stone below y = 72 and air above, with a cave from y = 4 up to a
+/// roof at y = 64. The roof lies wholly in the chunks two above the origin, so an edit
+/// of the roof leaves the voxels and padding of the origin chunk as they are.
+fn roofed_cave(p: IVec3) -> WorldVoxel {
+    let cave =
+        (-12..44).contains(&p.x) && (4..64).contains(&p.y) && (-12..44).contains(&p.z);
+    if p.y >= 72 || cave {
+        WorldVoxel::Air
+    } else {
+        WorldVoxel::Solid(STONE)
+    }
+}
+
+#[test]
+fn clearing_a_hole_of_hundreds_of_edits_dug_through_a_roof_matches_the_reference() {
+    // A hole of 6 x 6 columns dug through the roof of [`roofed_cave`], more
+    // removed edits in the chunk of the roof than one commit looks up the
+    // generated voxels of. Each column it opens already has sky below.
+    let edits: Vec<_> = (4..10)
+        .flat_map(|z| {
+            (64..72).flat_map(move |y| (4..10).map(move |x| dig(IVec3::new(x, y, z))))
+        })
+        .collect();
+    assert!(edits.len() > 256);
+    let chunks = [IVec3::ZERO];
+    let mut app = app(LampWorld {
+        scene: Arc::new(roofed_cave),
+        ..world()
+    });
+    settle(&mut app, "the world to stream in");
+    let set: HashMap<IVec3, WorldVoxel> = edits.iter().copied().collect();
+    let edited = |p| set.get(&p).copied().unwrap_or_else(|| roofed_cave(p));
+    set_voxels(&mut app, &edits);
+    settle(&mut app, "light to settle after the edits");
+    assert_matches(
+        &mut app,
+        &chunks,
+        &reference(&chunks, edited),
+        "after the edits",
+    );
+
+    app.world_mut()
+        .run_system_once(|mut voxel_world: VoxelWorld<LampWorld>| {
+            voxel_world.clear_voxels_in(IVec3::new(0, 64, 0), IVec3::new(32, 96, 32));
+        })
+        .unwrap();
+    settle(&mut app, "light to settle after clearing the edits");
+    assert_matches(
+        &mut app,
+        &chunks,
+        &reference(&chunks, roofed_cave),
+        "after clearing the edits",
+    );
 }
 
 /// The edit deltas the sender world of
