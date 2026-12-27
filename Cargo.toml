@@ -14,6 +14,9 @@ exclude = ["/.github/", "/assets/", "/examples/", "/website/"]
 keywords = ["bevy", "gamedev", "voxelengine", "voxels"]
 categories = ["game-development", "graphics"]
 
+[workspace]
+members = ["crates/*"]
+
 [package.metadata.docs.rs]
 all-features = true
 

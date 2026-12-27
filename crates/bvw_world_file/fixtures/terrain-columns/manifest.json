@@ -1,0 +1,120 @@
+{
+  "format_version": 1,
+  "hash_algorithm": "blake3",
+  "region_edge": 128,
+  "sections": [
+    {
+      "compression": "none",
+      "encoding": "application/json",
+      "id": 1,
+      "kind": "bvw:materials",
+      "part": {
+        "hash": "e349fbec2ef114b43739c27f531732ec3196ac07c9c44dfda64737550f33f80d",
+        "size": 653
+      },
+      "required": true
+    },
+    {
+      "attributes": {
+        "algorithm_version": 0
+      },
+      "compression": "none",
+      "encoding": "application/json",
+      "id": 2,
+      "kind": "bvw:terrain",
+      "part": {
+        "hash": "9cc682959ae44d03cd7470fccb2ffa5dc7b078e7bc1565ae42c52f2e5d1aaa37",
+        "size": 26892
+      },
+      "required": true
+    },
+    {
+      "attributes": {
+        "painted_map": "8d1b8bb6-d59f-4b28-a770-4cb334e519d8"
+      },
+      "compression": "none",
+      "encoding": "bvw:cue-cells",
+      "id": 3,
+      "index": {
+        "hash": "c4a3d763c2a065245ce38c2e08baed4af35a16c0a8450d9b0749ac77d818baf9",
+        "layout": "flat",
+        "size": 359
+      },
+      "keys": "columns",
+      "kind": "bvw:terrain-cue-map",
+      "required": false
+    },
+    {
+      "attributes": {
+        "painted_map": "931461b5-dbf6-43dd-8a09-a303beb3a15a"
+      },
+      "compression": "none",
+      "encoding": "bvw:value-cells",
+      "id": 4,
+      "index": {
+        "hash": "a0998e6f7e824280690c17dd8f74d3ae98ad17b1c15e59b6c8e317d3de29f5b8",
+        "layout": "flat",
+        "size": 359
+      },
+      "keys": "columns",
+      "kind": "bvw:terrain-value-map",
+      "required": false
+    },
+    {
+      "attributes": {
+        "cue_readings": [
+          {
+            "cue": "fbce29fa-fda9-4c92-b328-b15c2f8e467f",
+            "reading": "weight"
+          }
+        ],
+        "fields": [
+          "2b3f8618-0b81-4611-a234-82419c6242fd"
+        ],
+        "made_by": "0.1.0",
+        "planes": [
+          "surface",
+          "slope",
+          "distance_to_water",
+          "water_kind",
+          "water_level",
+          "flow",
+          "cave_shield_from",
+          "cave_shield_to",
+          "river_offset_x",
+          "river_offset_z"
+        ],
+        "top_level": 1,
+        "value_maps": [
+          "931461b5-dbf6-43dd-8a09-a303beb3a15a"
+        ]
+      },
+      "compression": "deflate",
+      "encoding": "bvw:column-planes",
+      "id": 5,
+      "index": {
+        "hash": "7dcd667254c29826bb97bf3da0a48d5155dd99e3a6d99ec1d23aa5e7775f1e81",
+        "layout": "flat",
+        "size": 357
+      },
+      "keys": "columns",
+      "kind": "bvw:terrain-columns",
+      "required": false,
+      "sources": [
+        {
+          "hash": "de0dd76280820676799718c1f9821ea9d4cce5d4bb1254b8089d6ec53f201c9f",
+          "section": 2
+        },
+        {
+          "hash": "2e32341a577684b07402b229cf2694d31323bdc0d5f4b1a58db53f918cd456eb",
+          "section": 3
+        },
+        {
+          "hash": "452dc2a112e6ee95c38792d1cb04531a3883e7c13d7c3baab2d038327f08b6f7",
+          "section": 4
+        }
+      ]
+    }
+  ],
+  "writer": "bvw_world_file 0.1.0"
+}

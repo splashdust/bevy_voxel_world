@@ -1,0 +1,100 @@
+{
+  "format_version": 1,
+  "hash_algorithm": "blake3",
+  "region_edge": 128,
+  "sections": [
+    {
+      "compression": "none",
+      "encoding": "application/json",
+      "id": 1,
+      "kind": "bvw:materials",
+      "part": {
+        "hash": "e349fbec2ef114b43739c27f531732ec3196ac07c9c44dfda64737550f33f80d",
+        "size": 653
+      },
+      "required": true
+    },
+    {
+      "attributes": {
+        "algorithm_version": 0
+      },
+      "compression": "none",
+      "encoding": "application/json",
+      "id": 2,
+      "kind": "bvw:terrain",
+      "part": {
+        "hash": "9cc682959ae44d03cd7470fccb2ffa5dc7b078e7bc1565ae42c52f2e5d1aaa37",
+        "size": 26892
+      },
+      "required": true
+    },
+    {
+      "attributes": {
+        "painted_map": "8d1b8bb6-d59f-4b28-a770-4cb334e519d8"
+      },
+      "compression": "none",
+      "encoding": "bvw:cue-cells",
+      "id": 3,
+      "index": {
+        "hash": "c4a3d763c2a065245ce38c2e08baed4af35a16c0a8450d9b0749ac77d818baf9",
+        "layout": "flat",
+        "size": 359
+      },
+      "keys": "columns",
+      "kind": "bvw:terrain-cue-map",
+      "required": false
+    },
+    {
+      "attributes": {
+        "painted_map": "931461b5-dbf6-43dd-8a09-a303beb3a15a"
+      },
+      "compression": "none",
+      "encoding": "bvw:value-cells",
+      "id": 4,
+      "index": {
+        "hash": "a0998e6f7e824280690c17dd8f74d3ae98ad17b1c15e59b6c8e317d3de29f5b8",
+        "layout": "flat",
+        "size": 359
+      },
+      "keys": "columns",
+      "kind": "bvw:terrain-value-map",
+      "required": false
+    },
+    {
+      "attributes": {
+        "made_by": "0.1.0",
+        "planes": [
+          "highest_surface",
+          "lowest_surface",
+          "highest_water_top",
+          "lowest_water_top",
+          "base_top"
+        ]
+      },
+      "compression": "deflate",
+      "encoding": "bvw:hint-bounds",
+      "id": 5,
+      "kind": "bvw:terrain-hint-bounds",
+      "part": {
+        "hash": "1ab65801c521cf306e0b0c125cf366712ef9e7c897343b152d7dc6ccb110d4ed",
+        "size": 398
+      },
+      "required": false,
+      "sources": [
+        {
+          "hash": "de0dd76280820676799718c1f9821ea9d4cce5d4bb1254b8089d6ec53f201c9f",
+          "section": 2
+        },
+        {
+          "hash": "2e32341a577684b07402b229cf2694d31323bdc0d5f4b1a58db53f918cd456eb",
+          "section": 3
+        },
+        {
+          "hash": "452dc2a112e6ee95c38792d1cb04531a3883e7c13d7c3baab2d038327f08b6f7",
+          "section": 4
+        }
+      ]
+    }
+  ],
+  "writer": "bvw_world_file 0.1.0"
+}

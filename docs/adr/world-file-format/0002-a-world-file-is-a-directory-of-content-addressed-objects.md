@@ -1,0 +1,7 @@
+# A world file is a directory of content-addressed objects
+
+A world file is a directory holding a `manifest.json` and an `objects/` folder. Each object's file name is the hash of its bytes, so the manifest is the only file that ever changes. A directory reads through Bevy's own asset readers on every platform, the browser included. A single indexed file or a zip would each need a custom browser reader that sends `Range` requests, because Bevy's web reader fetches whole files. SQLite can only be downloaded whole in the browser, and none of the three diffs.
+
+Naming objects by their hash makes a save atomic: the objects are written first, then the manifest is renamed into place. It also keeps a CDN from mixing regions of two deploys, lets a host cache objects forever, and lets a reader check every fetch. The costs are opaque file names and a separate step to delete objects no manifest names. Paths derived from a part's key were rejected: files overwritten in place give neither atomic saves nor consistent deploys.
+
+A packed single file isn't ruled out. The manifest holds no byte locations, and a world file's identity is its manifest's hash, so a packed form can later hold the same manifest and objects under the same identity. itch.io's cap of 1,000 files per upload is the likeliest reason to add one. It is still called a world file, although it's a directory, because "world bundle" reads as Bevy's ECS `Bundle`.

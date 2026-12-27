@@ -1,0 +1,11 @@
+{
+  "format_version": 1,
+  "writer": "bvw 0.19.3",
+  "hash_algorithm": "blake3",
+  "region_edge": 128,
+  "sections": [
+    { "id": 1, "kind": "bvw:materials", "encoding": "application/json", "compression": "none", "required": true, "part": { "hash": "595a5448919c4e9e7f0d2a9aa3c8bace90bf3b6df0e41f2796606c01f75a05e0", "size": 65 } },
+    { "id": 2, "kind": "bvw:voxels", "encoding": "bvw:paletted", "compression": "deflate", "required": true, "keys": "region", "index": { "layout": "flat", "hash": "e59106ba3ea06af26a01e320c30327b1651fee82edad09b0c6fa941197a420ac", "size": 124 } },
+    { "id": 3, "kind": "bvw:fill-hints", "encoding": "bvw:hint-table", "compression": "deflate", "required": false, "sources": [{ "section": 2, "hash": "e94567de072494ad6aeed35707a03b1b97ee73c93fa339c941743ba4a6fd97ac" }], "part": { "hash": "615c8a6395e801f8935e80918bbd79f2016d933f959d31ecc39d803cf857b4eb", "size": 27 } }
+  ]
+}
