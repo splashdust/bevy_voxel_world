@@ -1,14 +1,27 @@
 # Changelog
 
-## Unreleased
+## 0.21.0
 
-### Cheaper flood fill past fill hints
+### Highlights
 
-With `ChunkSpawnStrategy::Close`, the flood fill that finds chunks to spawn crosses the missing chunks a `chunk_fill_hint` stands for, so as to reach the chunks past them. It used to cross every one of them within the spawning distance each frame, so its cost grew with the hinted air and rock in range. It now remembers the hinted chunks it has crossed:
+- The optional `world_file` feature supports loading and streaming authored worlds from [world files](https://github.com/splashdust/bevy_voxel_world/blob/main/README.md#world-files).
+- [Voxel generators](https://github.com/splashdust/bevy_voxel_world/blob/main/website/guide/03-generation.md) now support asynchronous loading, fallback generators and updates to individual regions.
+- [Material looks](https://github.com/splashdust/bevy_voxel_world/blob/main/examples/material_looks.rs) let games change textures, colours, translucency and light emission at runtime.
+- Orthographic cameras stream chunks across the full view. When cameras share a chunk, the finest requested level of detail wins.
+- `ChunkSpawnStrategy::Close` reuses previous searches through uniform chunks to reduce work per frame.
+- The default material supports configurable texture filtering and texture size limits.
 
-- While the cameras stay still, it crosses each hinted chunk once.
-- While a camera moves, it crosses a bounded number of them again each frame. Chunks the spawning rays reach still spawn as before, but other chunks past hinted ones, such as those out of view, may spawn some frames later.
-- A voxel edit floods again around the edited chunk, and a change of the world configuration or materials starts afresh.
+### Fixes
+
+- Chunks at the edge of the camera view stay visible. Blended faces sort correctly for each camera.
+- Excess texture layers fall back to untextured faces on devices with lower limits.
+- Lighting updates correctly after clearing many edits or editing air covered by a fill hint.
+
+### Migrating from 0.20.0
+
+The generator API replaces the voxel lookup delegate and separate fill hint hook. Chunk meshes now pack ambient occlusion and the material slot into one vertex attribute.
+
+See the [0.21 migration guide](https://github.com/splashdust/bevy_voxel_world/blob/main/docs/migrations/0.21.0.md) for breaking changes and before-and-after examples.
 
 ## 0.20.0
 
