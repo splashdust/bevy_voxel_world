@@ -1,0 +1,645 @@
+# Golden fixture value_maps of bvw_terrain_core, for algorithm version 0.
+#
+# Each entry is the blake3 hash of its values' bits, then the values, one a
+# line. The tests check the hashes. Run natively with BVW_TERRAIN_BLESS=1, they
+# rewrite this file: see the crate's docs.
+
+entry every column, at [0, 0]
+blake3 1bbff6433768babcb3e9e593905d9541c2e2e2521c581ae98572b2e3d9edaa1d
+0.38702931811775726
+
+entry every column, gradient at [0, 0]
+blake3 cfc427190bd6a48688e571c0444c02efd6892b09e487aba215c5e32399001465
+0.38702931811775726
+-0.03312469402482134
+0.002834621608046591
+
+entry every column, second derivatives at [0, 0]
+blake3 63778d391810c06e9342894cf9b885731a6d06e8be1b3ee35b88692fef443b79
+0.0010100359858599731
+-0.006853565842679484
+0.0039206944126548154
+
+entry every column, kept at [0, 0]
+blake3 d2297965102af473151eebda4bfebe2ec3793a9570b27f98e30d2d6e1f390408
+0x000000000000318a
+
+entry every column, at [-1, -1]
+blake3 2faf5cb36f02691766e917f827187255361e2ad7f5f543d5388d07aefc1625d8
+0.41227637651742494
+
+entry every column, gradient at [-1, -1]
+blake3 57c3bf0c3f0db24316b76c9b170fb568d08a7fc7f6cfba4b7b1e33b4f6ad2e6d
+0.41227637651742494
+-0.025861280390885276
+0.006171380273899443
+
+entry every column, second derivatives at [-1, -1]
+blake3 751f4fdac8b6b007071582e8c74be4a819ac4b0be97ce98bea1985c7af5682db
+-0.0008579226113272806
+-0.007582184138246738
+0.004166110348160016
+
+entry every column, kept at [-1, -1]
+blake3 ae569e669a79e0b156d3fbde6e00e0893aeec108ee97cd759a4c20165b5db76c
+0x00000000000034c5
+
+entry every column, at [32, 32]
+blake3 1e4b1b077ae0daacebe3912f3099bfafbfd9a1a984d404089c5a4e417afce9c1
+0.5452836906487627
+
+entry every column, gradient at [32, 32]
+blake3 6477fc673fb79587b9cfaa5397f25707f7e27620549a6038485d8b969d85ec3d
+0.5452836906487627
+0.01510452429999237
+0.0430170901045243
+
+entry every column, second derivatives at [32, 32]
+blake3 957602ad4332bb5785490f6da49a8f99736bbc610cde39d438597c3dba2c5afb
+0.0
+0.0
+-0.001953154802777142
+
+entry every column, kept at [32, 32]
+blake3 585b09c74771b6ecad85b2fb6a5a1eeb7bc07c57f83045a4bdcde36da9de2ea4
+0x00000000000045cc
+
+entry every column, at cell (0, 0)'s centre
+blake3 33963b9e2b032f0d1a7d1ada176c9371e40b2eb2832f4d89a8d0a1a3ee0d3be2
+0.2732551417737977
+
+entry every column, gradient at cell (0, 0)'s centre
+blake3 4b953b4f770b58b654031f9e05e0bea85d33cf3f42afe66a9ce175952f1a9f68
+0.2732551417737977
+-0.021309253881513696
+0.017534016889829862
+
+entry every column, second derivatives at cell (0, 0)'s centre
+blake3 4cbabae58ff0b398cee4c8cf206f66b147e8634f486d99116bb919db30d8f5d4
+0.009710340848401618
+0.0008180862325474937
+0.009782821202410925
+
+entry every column, kept at cell (0, 0)'s centre
+blake3 e7bc1d2f7727f8a8ac765f27caec20aae5085ccc686c178dcdb39b549fc50e61
+0x00000000000022fa
+
+entry every column, at the column before cell (1, 1)'s corner
+blake3 593f5a24333ca8afb5f12e1e019a052df8b26a1b09c03580f3ced8e6006adabe
+0.34555787123133946
+
+entry every column, gradient at the column before cell (1, 1)'s corner
+blake3 eef297da0cee3e0cda9346f117e4a77c3eff312e6cb76e156c13aa9a7301a55a
+0.34555787123133946
+0.0048779099431601435
+0.04083722557602808
+
+entry every column, second derivatives at the column before cell (1, 1)'s corner
+blake3 5f56069f5e15400acda0638f96eb4c1f96d4776c71355042c3fdeb2ea2609615
+0.004545161936369879
+0.0014532430189974823
+0.0016345035095750363
+
+entry every column, kept at the column before cell (1, 1)'s corner
+blake3 a9151880b50b56756940c738b321e2af4b55503bf3cdfb19d0a2ed00d0663b2d
+0x0000000000002c3b
+
+entry every column, at cell (1, 1)'s corner
+blake3 0a5c25339bb2346ce321b46c8f30f3f72e04d61ecd5e9ad76c8b6ddfde43d749
+0.39479566189451354
+
+entry every column, gradient at cell (1, 1)'s corner
+blake3 5dc0028303a7481fa62bc7c4bf4b46eee08b2dde9120d8192ec58f99f9dde1ad
+0.39479566189451354
+0.009849748305612777
+0.041882408970397494
+
+entry every column, second derivatives at cell (1, 1)'s corner
+blake3 75b7b70f0423194de92af3e6f5f192126f35142330879242f8cfb81ff06f963b
+0.0030027291396454822
+0.000972583829251545
+-0.002021303819841815
+
+entry every column, kept at cell (1, 1)'s corner
+blake3 33c727f0c8ce62d235f4634827697de6ef08d070abf470da95d9682d84f579e0
+0x0000000000003289
+
+entry every column, at a negative column
+blake3 27e3069ae59ba1cb46520062133ee3ddbbc82b21f58d3de5a7b01d0b7038799e
+0.4692286011424133
+
+entry every column, gradient at a negative column
+blake3 9f6c3cfedab4acca81b9bca445f4e7ee3a9d7d46ac5d2fdead7526c657e68077
+0.4692286011424133
+0.0011235547639937946
+0.005679962281605249
+
+entry every column, second derivatives at a negative column
+blake3 6b0c6214be2ca8487febd25a10b85e7f2ba5ade5ab717e748dae8a9e6b89da20
+0.0028650800462856995
+0.004845037479972534
+-0.011135072543933268
+
+entry every column, kept at a negative column
+blake3 cfd2816322518f54f480dd5bdd235cf445794786cfa7e14ad52a3607b1f21a1d
+0x0000000000003c10
+
+entry every column, at the small rectangle's least corner
+blake3 b4e0c299d0c185aebbd215052b7f7106b51f016c53af47fbd49ecc50dc60c65f
+0.48639549914485897
+
+entry every column, gradient at the small rectangle's least corner
+blake3 94c290712e0800797611a05bb666cd2266a07159912948ec708d1dc69b648f13
+0.48639549914485897
+0.005515480754558633
+-0.03902703469520104
+
+entry every column, second derivatives at the small rectangle's least corner
+blake3 293262d9f4fff0acd1bb4458da073ce6a0005d7e5a94fb12e2a1b4cdbbbdcfce
+0.0018775749599450676
+-0.003835617418173495
+0.0019500553139543755
+
+entry every column, kept at the small rectangle's least corner
+blake3 f0ab25b6932548f2646cbedfb4ba415faea94da94a1469b9df78a211ffcebe44
+0x0000000000003e42
+
+entry every column, at the small rectangle's most corner
+blake3 06c21c2023bbcf58316434aaf49360f16751c76d835126d3f0c97afaaa50285d
+0.49493148473991844
+
+entry every column, gradient at the small rectangle's most corner
+blake3 811d76142d381ebe050a4a760a13b366f5ce9cf6c35fa7999a40a9144ef7e84c
+0.49493148473991844
+-0.0011837464395615574
+0.0003889262417029068
+
+entry every column, second derivatives at the small rectangle's most corner
+blake3 b43a171e2716d8f948a2dd271bee6c7bf951644aec89d807c4f3eb825927f316
+-0.0019506911065334046
+-0.005673852712291142
+0.010170694412654816
+
+entry every column, kept at the small rectangle's most corner
+blake3 2c66c60f041f7727e36ac472dc4b9928e0c76c82b283c8d7d567a4f48b621fb7
+0x0000000000003f5a
+
+entry every column, at past the small rectangle
+blake3 a1565660a044c7b36167cbdb33a305feb683118b065ff3d3a59afd31dc77eb0f
+0.4929024388208591
+
+entry every column, gradient at past the small rectangle
+blake3 7d0554cbadab5fcdcdff5cbf016994faf0fea015c9ef32854d72a12d3d14fb4e
+0.4929024388208591
+-0.002744299324788281
+-0.005579377908751049
+
+entry every column, second derivatives at past the small rectangle
+blake3 4a2b103e7388e02f97774dcc00ba24cf4d80261411c2cba0e7e21155be5eae3f
+-0.0011704146639200427
+-0.006217455367360952
+0.009081740672922866
+
+entry every column, kept at past the small rectangle
+blake3 1ffad3adf37cefef7e41410f5933722eab9db72f44e48015e2f20bf1929e0db5
+0x0000000000003f17
+
+entry every column, at far out
+blake3 71e0a99173564931c0b8acc52d2685a8e39c64dc52e3d02390fdac2a12b155cb
+0.0
+
+entry every column, gradient at far out
+blake3 db27f030ad8e467c098bebb9e7c39e0acaf794b9bbd83cea95d93e08d60827a7
+0.0
+0.0
+0.0
+
+entry every column, second derivatives at far out
+blake3 db27f030ad8e467c098bebb9e7c39e0acaf794b9bbd83cea95d93e08d60827a7
+0.0
+0.0
+0.0
+
+entry every column, kept at far out
+blake3 71e0a99173564931c0b8acc52d2685a8e39c64dc52e3d02390fdac2a12b155cb
+0x0000000000000000
+
+entry every column, at [2147483647, -2147483648]
+blake3 ab4fdc3fb756b2e9cdc47bffef1a8fae7ce4df1985364d7c16416d8964988c86
+0.2543801508154125
+
+entry every column, gradient at [2147483647, -2147483648]
+blake3 97b98f55911dcba0ff069b0da6217aa4a30bf23418b1060d7030380b6de8566b
+0.2543801508154125
+-0.04241503338153964
+0.04015286726158629
+
+entry every column, second derivatives at [2147483647, -2147483648]
+blake3 eec23812c86d98a5de7f64336c6945a5532629ae78cc1f68b19798c98a3ebc4d
+-0.0014963514652467083
+-0.006682676412952458
+-0.0028637052088629537
+
+entry every column, kept at [2147483647, -2147483648]
+blake3 b8925743669a909d5d59919b7f80a7b8aaf039d3b189bec568ef995c67e1169a
+0x0000000000002090
+
+entry every column, at near the i32 corner
+blake3 6cea6104ad555d8abca05e8e85b0764980c341720c9e22c0b7b44a1908388634
+0.4131006696569159
+
+entry every column, gradient at near the i32 corner
+blake3 72849a2322681a5c892980291d4a511211885b2bed9c7d142125b22b00cf93eb
+0.4131006696569159
+0.015531449781053898
+0.031263776100899685
+
+entry every column, second derivatives at near the i32 corner
+blake3 f1b7ab484d7638df161673bfb37096ae33ed97dce584b008947834a4b82a472c
+-0.000569233974748703
+6.877037392352369e-5
+0.009755045014114595
+
+entry every column, kept at near the i32 corner
+blake3 6cd7ec8c3b42b7bad1372988269f8f8fbc43b60f4c2f5deb64887b390c736c51
+0x00000000000034e0
+
+entry every column, bound over a chunk at the origin
+blake3 0fe9b62356ebb233a84708a0a6a39a90416ea43723b7dedb82e431aec658ab07
+0.0
+0.9963378347447929
+-0.12454222934309911
+0.12454222934309911
+-0.12454222934309911
+0.12454222934309911
+0.18681334401464866
+0.12454222934309911
+0.12454222934309911
+
+entry every column, bound over a chunk below the origin
+blake3 ea4abaa21d91e4166c4f8652dad8b00e35d27640a6bc8572bcea33458330b1ed
+0.0
+0.9938811322194248
+-0.1242351415274281
+0.1242351415274281
+-0.1242351415274281
+0.1242351415274281
+0.18635271229114214
+0.1242351415274281
+0.1242351415274281
+
+entry every column, bound over 2,048 × 2,048 columns
+blake3 fdb89eeb15947d1b585a486bfc86852727b4db36fb1ba20f8752ab393383e441
+0.0
+0.9975585564965286
+-0.12469481956206607
+0.12469481956206607
+-0.12469481956206607
+0.12469481956206607
+0.1870422293430991
+0.12469481956206607
+0.12469481956206607
+
+entry every column, bound over a chunk at the i32 limits
+blake3 86f3616a0d1de419d54da39907da1781dc8d99c54fad6ec145b717b9da17d262
+0.0
+0.9544213015945678
+-0.11930266269932098
+0.11930266269932098
+-0.11930266269932098
+0.11930266269932098
+0.17895399404898146
+0.11930266269932098
+0.11930266269932098
+
+entry every column, bound over the plane
+blake3 fdb89eeb15947d1b585a486bfc86852727b4db36fb1ba20f8752ab393383e441
+0.0
+0.9975585564965286
+-0.12469481956206607
+0.12469481956206607
+-0.12469481956206607
+0.12469481956206607
+0.1870422293430991
+0.12469481956206607
+0.12469481956206607
+
+entry a small rectangle, at [0, 0]
+blake3 1bbff6433768babcb3e9e593905d9541c2e2e2521c581ae98572b2e3d9edaa1d
+0.38702931811775726
+
+entry a small rectangle, gradient at [0, 0]
+blake3 cfc427190bd6a48688e571c0444c02efd6892b09e487aba215c5e32399001465
+0.38702931811775726
+-0.03312469402482134
+0.002834621608046591
+
+entry a small rectangle, second derivatives at [0, 0]
+blake3 63778d391810c06e9342894cf9b885731a6d06e8be1b3ee35b88692fef443b79
+0.0010100359858599731
+-0.006853565842679484
+0.0039206944126548154
+
+entry a small rectangle, kept at [0, 0]
+blake3 d2297965102af473151eebda4bfebe2ec3793a9570b27f98e30d2d6e1f390408
+0x000000000000318a
+
+entry a small rectangle, at [-1, -1]
+blake3 2faf5cb36f02691766e917f827187255361e2ad7f5f543d5388d07aefc1625d8
+0.41227637651742494
+
+entry a small rectangle, gradient at [-1, -1]
+blake3 57c3bf0c3f0db24316b76c9b170fb568d08a7fc7f6cfba4b7b1e33b4f6ad2e6d
+0.41227637651742494
+-0.025861280390885276
+0.006171380273899443
+
+entry a small rectangle, second derivatives at [-1, -1]
+blake3 751f4fdac8b6b007071582e8c74be4a819ac4b0be97ce98bea1985c7af5682db
+-0.0008579226113272806
+-0.007582184138246738
+0.004166110348160016
+
+entry a small rectangle, kept at [-1, -1]
+blake3 ae569e669a79e0b156d3fbde6e00e0893aeec108ee97cd759a4c20165b5db76c
+0x00000000000034c5
+
+entry a small rectangle, at [32, 32]
+blake3 71e0a99173564931c0b8acc52d2685a8e39c64dc52e3d02390fdac2a12b155cb
+0.0
+
+entry a small rectangle, gradient at [32, 32]
+blake3 db27f030ad8e467c098bebb9e7c39e0acaf794b9bbd83cea95d93e08d60827a7
+0.0
+0.0
+0.0
+
+entry a small rectangle, second derivatives at [32, 32]
+blake3 db27f030ad8e467c098bebb9e7c39e0acaf794b9bbd83cea95d93e08d60827a7
+0.0
+0.0
+0.0
+
+entry a small rectangle, kept at [32, 32]
+blake3 71e0a99173564931c0b8acc52d2685a8e39c64dc52e3d02390fdac2a12b155cb
+0x0000000000000000
+
+entry a small rectangle, at cell (0, 0)'s centre
+blake3 33963b9e2b032f0d1a7d1ada176c9371e40b2eb2832f4d89a8d0a1a3ee0d3be2
+0.2732551417737977
+
+entry a small rectangle, gradient at cell (0, 0)'s centre
+blake3 4b953b4f770b58b654031f9e05e0bea85d33cf3f42afe66a9ce175952f1a9f68
+0.2732551417737977
+-0.021309253881513696
+0.017534016889829862
+
+entry a small rectangle, second derivatives at cell (0, 0)'s centre
+blake3 4cbabae58ff0b398cee4c8cf206f66b147e8634f486d99116bb919db30d8f5d4
+0.009710340848401618
+0.0008180862325474937
+0.009782821202410925
+
+entry a small rectangle, kept at cell (0, 0)'s centre
+blake3 e7bc1d2f7727f8a8ac765f27caec20aae5085ccc686c178dcdb39b549fc50e61
+0x00000000000022fa
+
+entry a small rectangle, at the column before cell (1, 1)'s corner
+blake3 593f5a24333ca8afb5f12e1e019a052df8b26a1b09c03580f3ced8e6006adabe
+0.34555787123133946
+
+entry a small rectangle, gradient at the column before cell (1, 1)'s corner
+blake3 eef297da0cee3e0cda9346f117e4a77c3eff312e6cb76e156c13aa9a7301a55a
+0.34555787123133946
+0.0048779099431601435
+0.04083722557602808
+
+entry a small rectangle, second derivatives at the column before cell (1, 1)'s corner
+blake3 5f56069f5e15400acda0638f96eb4c1f96d4776c71355042c3fdeb2ea2609615
+0.004545161936369879
+0.0014532430189974823
+0.0016345035095750363
+
+entry a small rectangle, kept at the column before cell (1, 1)'s corner
+blake3 a9151880b50b56756940c738b321e2af4b55503bf3cdfb19d0a2ed00d0663b2d
+0x0000000000002c3b
+
+entry a small rectangle, at cell (1, 1)'s corner
+blake3 0a5c25339bb2346ce321b46c8f30f3f72e04d61ecd5e9ad76c8b6ddfde43d749
+0.39479566189451354
+
+entry a small rectangle, gradient at cell (1, 1)'s corner
+blake3 5dc0028303a7481fa62bc7c4bf4b46eee08b2dde9120d8192ec58f99f9dde1ad
+0.39479566189451354
+0.009849748305612777
+0.041882408970397494
+
+entry a small rectangle, second derivatives at cell (1, 1)'s corner
+blake3 75b7b70f0423194de92af3e6f5f192126f35142330879242f8cfb81ff06f963b
+0.0030027291396454822
+0.000972583829251545
+-0.002021303819841815
+
+entry a small rectangle, kept at cell (1, 1)'s corner
+blake3 33c727f0c8ce62d235f4634827697de6ef08d070abf470da95d9682d84f579e0
+0x0000000000003289
+
+entry a small rectangle, at a negative column
+blake3 71e0a99173564931c0b8acc52d2685a8e39c64dc52e3d02390fdac2a12b155cb
+0.0
+
+entry a small rectangle, gradient at a negative column
+blake3 db27f030ad8e467c098bebb9e7c39e0acaf794b9bbd83cea95d93e08d60827a7
+0.0
+0.0
+0.0
+
+entry a small rectangle, second derivatives at a negative column
+blake3 db27f030ad8e467c098bebb9e7c39e0acaf794b9bbd83cea95d93e08d60827a7
+0.0
+0.0
+0.0
+
+entry a small rectangle, kept at a negative column
+blake3 71e0a99173564931c0b8acc52d2685a8e39c64dc52e3d02390fdac2a12b155cb
+0x0000000000000000
+
+entry a small rectangle, at the small rectangle's least corner
+blake3 6f1070b72540d28419047740a96d6223739a93b07232956d62c0c2d43c4dbbd1
+0.251769261039597
+
+entry a small rectangle, gradient at the small rectangle's least corner
+blake3 f8b13b0a84e8e0884826282e67220730496984feafcec79fb01791c67bad3582
+0.251769261039597
+0.02612158248796883
+0.00815381375313751
+
+entry a small rectangle, second derivatives at the small rectangle's least corner
+blake3 c5038bab434ab499e6a4b4632c07d143630b48e1b6f1aff11b9f72abb5d19f67
+-0.0026582604025033626
+0.0010738495804674703
+-0.009768087170694679
+
+entry a small rectangle, kept at the small rectangle's least corner
+blake3 1822a3f359c5b0c11df8680f2deeba51cfb580e755c21d137b7b8b192f714d77
+0x000000000000203a
+
+entry a small rectangle, at the small rectangle's most corner
+blake3 13fe628478e6da71b30083de5a407f543ef701dd0989c8bf9ed518eb2af26fca
+0.23572657325093307
+
+entry a small rectangle, gradient at the small rectangle's most corner
+blake3 1343e50c62ca78051e280d7cb2c00142fcdc5582297977e624f543219c7a7acf
+0.23572657325093307
+-0.02352579416522556
+-0.03307148281668923
+
+entry a small rectangle, second derivatives at the small rectangle's most corner
+blake3 39ac36be9accde13fce3c9d11ce995e92ed28ff4be06aa72b4e9a04bee8f050b
+-0.004522823178420422
+0.003460553942623824
+0.0009198173768783324
+
+entry a small rectangle, kept at the small rectangle's most corner
+blake3 b4eba655555bf59633a94e2a8d31332c842f0db4b3892afdfc9306529be1ac10
+0x0000000000001e2c
+
+entry a small rectangle, at past the small rectangle
+blake3 71e0a99173564931c0b8acc52d2685a8e39c64dc52e3d02390fdac2a12b155cb
+0.0
+
+entry a small rectangle, gradient at past the small rectangle
+blake3 db27f030ad8e467c098bebb9e7c39e0acaf794b9bbd83cea95d93e08d60827a7
+0.0
+0.0
+0.0
+
+entry a small rectangle, second derivatives at past the small rectangle
+blake3 db27f030ad8e467c098bebb9e7c39e0acaf794b9bbd83cea95d93e08d60827a7
+0.0
+0.0
+0.0
+
+entry a small rectangle, kept at past the small rectangle
+blake3 71e0a99173564931c0b8acc52d2685a8e39c64dc52e3d02390fdac2a12b155cb
+0x0000000000000000
+
+entry a small rectangle, at far out
+blake3 71e0a99173564931c0b8acc52d2685a8e39c64dc52e3d02390fdac2a12b155cb
+0.0
+
+entry a small rectangle, gradient at far out
+blake3 db27f030ad8e467c098bebb9e7c39e0acaf794b9bbd83cea95d93e08d60827a7
+0.0
+0.0
+0.0
+
+entry a small rectangle, second derivatives at far out
+blake3 db27f030ad8e467c098bebb9e7c39e0acaf794b9bbd83cea95d93e08d60827a7
+0.0
+0.0
+0.0
+
+entry a small rectangle, kept at far out
+blake3 71e0a99173564931c0b8acc52d2685a8e39c64dc52e3d02390fdac2a12b155cb
+0x0000000000000000
+
+entry a small rectangle, at [2147483647, -2147483648]
+blake3 71e0a99173564931c0b8acc52d2685a8e39c64dc52e3d02390fdac2a12b155cb
+0.0
+
+entry a small rectangle, gradient at [2147483647, -2147483648]
+blake3 db27f030ad8e467c098bebb9e7c39e0acaf794b9bbd83cea95d93e08d60827a7
+0.0
+0.0
+0.0
+
+entry a small rectangle, second derivatives at [2147483647, -2147483648]
+blake3 db27f030ad8e467c098bebb9e7c39e0acaf794b9bbd83cea95d93e08d60827a7
+0.0
+0.0
+0.0
+
+entry a small rectangle, kept at [2147483647, -2147483648]
+blake3 71e0a99173564931c0b8acc52d2685a8e39c64dc52e3d02390fdac2a12b155cb
+0x0000000000000000
+
+entry a small rectangle, at near the i32 corner
+blake3 71e0a99173564931c0b8acc52d2685a8e39c64dc52e3d02390fdac2a12b155cb
+0.0
+
+entry a small rectangle, gradient at near the i32 corner
+blake3 db27f030ad8e467c098bebb9e7c39e0acaf794b9bbd83cea95d93e08d60827a7
+0.0
+0.0
+0.0
+
+entry a small rectangle, second derivatives at near the i32 corner
+blake3 db27f030ad8e467c098bebb9e7c39e0acaf794b9bbd83cea95d93e08d60827a7
+0.0
+0.0
+0.0
+
+entry a small rectangle, kept at near the i32 corner
+blake3 71e0a99173564931c0b8acc52d2685a8e39c64dc52e3d02390fdac2a12b155cb
+0x0000000000000000
+
+entry a small rectangle, bound over a chunk at the origin
+blake3 62212aaa57d0c22cc6f96dd812a7dbd4e22430b5cebdfbed800ae3aa014332bc
+0.0
+0.9902037079423209
+-0.12377546349279012
+0.12377546349279012
+-0.12377546349279012
+0.12377546349279012
+0.18566319523918517
+0.12377546349279012
+0.12377546349279012
+
+entry a small rectangle, bound over a chunk below the origin
+blake3 82834a36a7cf20031494e164682d9ed37cfa523ebe6988ad1dce024e2d9f7cca
+0.0
+0.9247730220492867
+-0.11559662775616084
+0.11559662775616084
+-0.11559662775616084
+0.11559662775616084
+0.17339494163424124
+0.11559662775616084
+0.11559662775616084
+
+entry a small rectangle, bound over 2,048 × 2,048 columns
+blake3 62212aaa57d0c22cc6f96dd812a7dbd4e22430b5cebdfbed800ae3aa014332bc
+0.0
+0.9902037079423209
+-0.12377546349279012
+0.12377546349279012
+-0.12377546349279012
+0.12377546349279012
+0.18566319523918517
+0.12377546349279012
+0.12377546349279012
+
+entry a small rectangle, bound over a chunk at the i32 limits
+blake3 6b5ebda810f46d5d5f2d8bd5e8354c4d376a98b95ca3cfb2d4444ad675737c8e
+0.0
+0.0
+0.0
+0.0
+0.0
+0.0
+0.0
+0.0
+0.0
+
+entry a small rectangle, bound over the plane
+blake3 62212aaa57d0c22cc6f96dd812a7dbd4e22430b5cebdfbed800ae3aa014332bc
+0.0
+0.9902037079423209
+-0.12377546349279012
+0.12377546349279012
+-0.12377546349279012
+0.12377546349279012
+0.18566319523918517
+0.12377546349279012
+0.12377546349279012
