@@ -298,9 +298,16 @@ impl<'a> Level0<'a> {
     /// Returns the level-0 voxel at `position`.
     fn voxel(&mut self, position: IVec3) -> WorldVoxel<u32> {
         let key = ChunkKey::containing(position, 0);
+        // Each lookup can hold a whole chunk's material choices. At level 5
+        // every cell visits a different chunk, so keep at most one 32 × 32
+        // layer of lookups as cells() walks up through the chunk.
+        let chunk = key.position.to_array();
+        if self.lookups.len() >= 32 * 32 && !self.lookups.contains_key(&chunk) {
+            self.lookups.clear();
+        }
         let lookup = self
             .lookups
-            .entry(key.position.to_array())
+            .entry(chunk)
             .or_insert_with(|| lookup(self.terrain, key));
         lookup(position)
     }
