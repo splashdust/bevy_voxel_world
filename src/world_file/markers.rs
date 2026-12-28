@@ -19,7 +19,7 @@
 //! every new part lands. So a newer copy replaces an older one, rather than
 //! being reported as a copy that differs.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use bevy::asset::uuid::Uuid;
@@ -268,10 +268,29 @@ impl MarkerStore {
         &mut self,
         gone: &[(u64, Option<RegionKey>)],
         new: &[(u64, Option<RegionKey>, &MarkersPart)],
+        replacing: impl Iterator<Item = (u64, RegionKey)>,
     ) -> MarkerChanges {
         let mut taken: HashMap<Uuid, WorldFileMarker> = HashMap::new();
         for &(section, key) in gone {
             taken.extend(self.let_go(section, key));
+        }
+        // The new revision may move a marker into an unkeyed part while
+        // its old region still awaits a replacement. Withdraw only those
+        // copies now. Other markers in the region stay until its part lands.
+        let mut replacing = replacing.peekable();
+        if !new.is_empty() && replacing.peek().is_some() {
+            let incoming: HashSet<_> = new
+                .iter()
+                .flat_map(|(_, _, part)| part.markers())
+                .map(MarkerRecord::id)
+                .collect();
+            let mut moved = Vec::new();
+            for (section, region) in replacing {
+                if let Some(ids) = self.by_part.get_mut(&(section, Some(region))) {
+                    moved.extend(ids.extract_if(.., |id| incoming.contains(id)));
+                }
+            }
+            taken.extend(self.release(moved));
         }
         let mut changes = MarkerChanges::default();
         let mut arrived = MarkerChanges::default();
@@ -310,8 +329,14 @@ impl MarkerStore {
         section: u64,
         key: Option<RegionKey>,
     ) -> Vec<(Uuid, WorldFileMarker)> {
+        let ids = self.by_part.remove(&(section, key)).unwrap_or_default();
+        self.release(ids)
+    }
+
+    /// Drops one copy for every ID and returns markers whose last copy left.
+    fn release(&mut self, ids: Vec<Uuid>) -> Vec<(Uuid, WorldFileMarker)> {
         let mut left = Vec::new();
-        for id in self.by_part.remove(&(section, key)).unwrap_or_default() {
+        for id in ids {
             let Some(held) = self.held.get_mut(&id) else {
                 continue;
             };

@@ -649,3 +649,73 @@ fn a_manifest_replacing_the_first_load_sends_only_the_markers_that_changed() {
     );
     assert_eq!(held(&mut app), sorted(vec![kept, edited]));
 }
+
+#[test]
+fn a_marker_moved_from_a_region_to_an_unkeyed_section_survives_reload() {
+    let chest = marker(2, "chest", in_region(0), "rope");
+    let edited = marker(2, "chest", in_region(0), "lamp oil");
+    let first = revision(Extras {
+        regions: Some(vec![(region(0), vec![chest.clone()])]),
+        ..Default::default()
+    });
+    let second = revision(Extras {
+        unkeyed: Some(vec![edited.clone()]),
+        ..Default::default()
+    });
+    let (mut app, source, heard, seen) = loaded_recording(first);
+    update_until(&mut app, "the markers to arrive", |app| {
+        held(app) == std::slice::from_ref(&chest)
+    });
+    let before = last_frame(&seen);
+    reload(&mut app, &source, &heard, second);
+    assert_eq!(
+        frames_after(&seen, before),
+        [vec![
+            Heard::Left(vec![chest.id()]),
+            Heard::Arrived(vec![edited.clone()]),
+            Heard::Reloaded,
+        ]]
+    );
+    assert_eq!(held(&mut app), [edited]);
+}
+
+#[test]
+fn moving_one_marker_out_of_a_region_that_still_holds_others_keeps_both() {
+    let chest = marker(2, "chest", in_region(0), "rope");
+    let torch = marker(3, "torch", in_region(0), "lit");
+    let changed = marker(3, "torch", in_region(0), "out");
+    let first = revision(Extras {
+        unkeyed: Some(vec![]),
+        regions: Some(vec![(region(0), vec![chest.clone(), torch.clone()])]),
+        ..Default::default()
+    });
+    let second = revision(Extras {
+        unkeyed: Some(vec![chest.clone()]),
+        regions: Some(vec![(region(0), vec![changed.clone()])]),
+        ..Default::default()
+    });
+    let (mut app, source, heard, seen) = loaded_recording(first);
+    update_until(&mut app, "both markers to arrive", |app| {
+        held(app).len() == 2
+    });
+    let before = last_frame(&seen);
+    let part = object_with(&second, &id_text(&torch));
+    source.hold(&part);
+    reload(&mut app, &source, &heard, second);
+    assert_eq!(held(&mut app), [chest.clone(), torch.clone()]);
+    assert_eq!(heard_after(&seen, before), [Heard::Reloaded]);
+
+    let swapped = last_frame(&seen);
+    source.release(&part);
+    update_until(&mut app, "the replacement to land", |app| {
+        held(app).contains(&changed)
+    });
+    assert_eq!(
+        frames_after(&seen, swapped),
+        [vec![
+            Heard::Left(vec![torch.id()]),
+            Heard::Arrived(vec![changed.clone()])
+        ]]
+    );
+    assert_eq!(held(&mut app), [chest, changed]);
+}

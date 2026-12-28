@@ -163,9 +163,11 @@ impl<I: Copy + PartialEq + Send + Sync + 'static> LoadedFile<I> {
         let changes = {
             let mut revision = self.revision.write().unwrap();
             match replacing {
-                true => revision
-                    .markers
-                    .replace(&[(section, Some(key))], &[(section, Some(key), &part)]),
+                true => revision.markers.replace(
+                    &[(section, Some(key))],
+                    &[(section, Some(key), &part)],
+                    std::iter::empty(),
+                ),
                 false => revision.markers.arrive(section, Some(key), &part),
             }
         };
@@ -185,9 +187,10 @@ impl<I: Copy + PartialEq + Send + Sync + 'static> LoadedFile<I> {
         let problems = {
             let mut loading = self.loading.lock().unwrap();
             let mut revision = self.revision.write().unwrap();
-            change_unkeyed(
+            change_deliveries(
                 &mut loading,
                 &mut revision.markers,
+                &[],
                 &[],
                 vec![(section, object, payload)],
             )
@@ -605,7 +608,7 @@ pub(super) fn leave_parts(
     }
 }
 
-/// Lets go of the unkeyed parts that the sections `gone` delivered, and
+/// Withdraws the keyed parts in `withdrawn` and the unkeyed parts of `gone`, and
 /// hands the owners the unkeyed parts `landed`, each as its section, its
 /// object and its content, in place of the part its section delivered before.
 /// Returns the content problems never reported before.
@@ -614,13 +617,23 @@ pub(super) fn leave_parts(
 /// by ID, so only those that changed leave and arrive. The bytes of a part
 /// of a kind of the game that replaces another leave and arrive again. A part
 /// that lands alike to the part delivered sends nothing.
-pub(super) fn change_unkeyed(
+pub(super) fn change_deliveries(
     loading: &mut Loading,
     markers: &mut MarkerStore,
+    withdrawn: &[(DeliveredKey, PayloadKind)],
     gone: &[u64],
     landed: Vec<(u64, PartObject, Payload)>,
 ) -> Vec<(u64, ContentProblem)> {
+    // A marker can move between a region and an unkeyed part in one
+    // revision. Let MarkerStore compare all of the departing copies with
+    // the incoming ones together, even across a change of section ID.
     let mut taken = Vec::new();
+    for &((section, key), payload) in withdrawn {
+        match payload {
+            PayloadKind::Markers => taken.push((section, Some(key.markers_region()))),
+            PayloadKind::Bytes => loading.parts_left.push((section, key.part_key())),
+        }
+    }
     let mut leave =
         |loading: &mut Loading, section: u64, payload: PayloadKind| match payload {
             PayloadKind::Markers => taken.push((section, None)),
@@ -654,7 +667,7 @@ pub(super) fn change_unkeyed(
         .iter()
         .map(|(section, part)| (*section, None, &**part))
         .collect();
-    let changes = markers.replace(&taken, &new);
+    let changes = markers.replace(&taken, &new, loading.delivery.replacing_markers());
     loading.hear(changes)
 }
 

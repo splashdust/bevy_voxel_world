@@ -130,7 +130,7 @@ impl<I: Copy + PartialEq + Send + Sync + 'static> LoadedFile<I> {
                 })
                 .map(|(&id, _)| id)
                 .collect();
-            change_unkeyed(&mut loading, &mut revision.markers, &gone, Vec::new())
+            change_deliveries(&mut loading, &mut revision.markers, &[], &gone, Vec::new())
         };
         self.report(problems);
     }
@@ -345,7 +345,6 @@ impl<I: Copy + PartialEq + Send + Sync + 'static> LoadedFile<I> {
                     })
                 })
                 .collect();
-            let problems = change_unkeyed(&mut loading, &mut markers, &gone, landed);
 
             let mut delivery = Delivery::default();
             for entry in new_manifest.sections() {
@@ -368,7 +367,8 @@ impl<I: Copy + PartialEq + Send + Sync + 'static> LoadedFile<I> {
                 }
             }
             let left = loading.delivery.revise(delivery);
-            leave_parts(&mut loading, &mut markers, &left);
+            let problems =
+                change_deliveries(&mut loading, &mut markers, &left, &gone, landed);
 
             new.state = old.state.clone();
             new.markers = markers;

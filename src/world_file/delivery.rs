@@ -472,6 +472,20 @@ impl Delivery {
         left
     }
 
+    /// Region parts whose old markers are still held until a replacement lands.
+    pub fn replacing_markers(&self) -> impl Iterator<Item = (u64, RegionKey)> + '_ {
+        self.sections
+            .iter()
+            .filter(|section| section.payload.is_markers())
+            .flat_map(|section| {
+                section
+                    .parts
+                    .iter()
+                    .filter(|part| part.state == PartState::Replacing)
+                    .map(|part| (section.id, part.key.markers_region()))
+            })
+    }
+
     /// Lets go of every part, and returns those delivered, or replacing, which
     /// leave.
     pub fn clear(&mut self) -> Vec<(DeliveredKey, PayloadKind)> {
