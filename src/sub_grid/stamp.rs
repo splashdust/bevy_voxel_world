@@ -2,7 +2,6 @@
 //! that lines up with that grid, and despawning the sub-grid.
 
 use std::marker::PhantomData;
-use std::sync::Arc;
 
 use bevy::{math::I64Vec3, prelude::*};
 
@@ -11,6 +10,7 @@ use super::{solid_at, world, Grid, SubGrid, SubGrids};
 use crate::chunk_lifecycle::ChunkRequests;
 use crate::chunk_map::ChunkMap;
 use crate::configuration::VoxelWorldConfig;
+use crate::generator::SharedGenerator;
 use crate::grid::GridId;
 use crate::level_0_reader::Level0Reader;
 use crate::sub_grid::snap::{snap, GridRotation, Snap};
@@ -23,7 +23,7 @@ pub(crate) struct StampParts<'a, C: VoxelWorldConfig> {
     pub sub_grids: &'a SubGrids<C>,
     pub edits: &'a VoxelEdits<C, C::MaterialIndex>,
     pub chunk_map: &'a ChunkMap<C, C::MaterialIndex>,
-    pub configuration: &'a Arc<C>,
+    pub generator: &'a SharedGenerator<C::MaterialIndex>,
     pub handovers: &'a Handovers<C>,
     pub requests: &'a ChunkRequests<C>,
 }
@@ -81,12 +81,12 @@ fn work_out<C: VoxelWorldConfig>(
     let snap = snap(pose.reparented_to(&target_pose), min, max);
 
     let incoming = parts.edits.reader_in(grid);
-    let configuration = parts.configuration.clone();
+    let generator = parts.generator.clone();
     let chunk_map = parts.chunk_map.get_map();
     let mut existing = match target {
-        Grid::World => Level0Reader::new(configuration, parts.edits.reader(), chunk_map),
-        Grid::SubGrid(_) => Level0Reader::for_sub_grid(
-            configuration,
+        Grid::World => Level0Reader::<C>::new(generator, parts.edits.reader(), chunk_map),
+        Grid::SubGrid(_) => Level0Reader::<C>::for_sub_grid(
+            generator,
             parts.edits.reader_in(target_grid),
             chunk_map,
         ),
@@ -103,7 +103,9 @@ fn work_out<C: VoxelWorldConfig>(
                 voxels.push(StampVoxel {
                     position,
                     incoming,
-                    existing: existing.read(position),
+                    existing: existing
+                        .read(position)
+                        .map_err(|_| StampError::NotLoaded)?,
                     rotation: snap.rotation,
                 });
             }
@@ -249,6 +251,10 @@ pub enum StampError {
     /// The sub-grid, or the target sub-grid, was stamped already, and that
     /// stamp hasn't landed yet.
     AlreadyStamped,
+    /// A voxel of the sub-grid lands where the generator of the world has no
+    /// data yet, and no chunk is published. The stamp rule never saw a voxel,
+    /// and nothing was changed.
+    NotLoaded,
 }
 
 impl std::fmt::Display for StampError {
@@ -261,6 +267,9 @@ impl std::fmt::Display for StampError {
             }
             Self::AlreadyStamped => {
                 write!(f, "the sub-grid or the stamp's target was stamped already")
+            }
+            Self::NotLoaded => {
+                write!(f, "the stamp lands on voxels not loaded yet")
             }
         }
     }

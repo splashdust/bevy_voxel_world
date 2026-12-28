@@ -50,21 +50,19 @@ impl VoxelWorldConfig for MainWorld {
         ChunkDespawnStrategy::FarAway
     }
 
-    fn voxel_lookup_delegate(&self) -> VoxelLookupDelegate<Self::MaterialIndex> {
-        Box::new(|_chunk_pos, _lod, _previous| get_voxel_fn())
-    }
-
-    // The hills lie between y = -64 and y = 96, with rock below and air above.
-    // Giving these as fill hints lets spawning rays pass through the air and
-    // stop at the rock, without spawning chunks for either.
-    fn chunk_fill_hint(&self, key: ChunkKey) -> FillHint {
-        if key.position.y + key.extent() <= -2 {
-            FillHint::Uniform(WorldVoxel::Solid(STONE))
-        } else if key.position.y >= 3 {
-            FillHint::Uniform(WorldVoxel::Air)
-        } else {
-            FillHint::Unknown
-        }
+    fn generator(&self) -> impl VoxelWorldGenerator<Self::MaterialIndex> {
+        // The hills lie between y = -64 and y = 96, with rock below and air above.
+        // Giving these as fill hints lets spawning rays pass through the air and
+        // stop at the rock, without spawning chunks for either.
+        generator_fn(|_key| get_voxel_fn()).with_fill_hint(|key| {
+            if key.position.y + key.extent() <= -2 {
+                FillHint::Uniform(WorldVoxel::Solid(STONE))
+            } else if key.position.y >= 3 {
+                FillHint::Uniform(WorldVoxel::Air)
+            } else {
+                FillHint::Unknown
+            }
+        })
     }
 
     fn texture_index_mapper(
@@ -128,15 +126,14 @@ fn setup(mut commands: Commands) {
     commands.insert_resource(ClearColor(Color::srgb(0.6, 0.75, 0.95)));
 }
 
-fn get_voxel_fn() -> Box<dyn FnMut(IVec3, Option<WorldVoxel>) -> WorldVoxel + Send + Sync>
-{
+fn get_voxel_fn() -> impl FnMut(IVec3) -> WorldVoxel + Send {
     let noise = Fbm::<Perlin>::new(1234);
 
     // We use this to cache the height of each column so we only need to
     // calculate it once per x/z coordinate
     let mut heights = HashMap::<(i32, i32), f32>::new();
 
-    Box::new(move |pos: IVec3, _previous| {
+    move |pos: IVec3| {
         let p = pos.as_vec3();
 
         // The tunnel along the flight path
@@ -163,7 +160,7 @@ fn get_voxel_fn() -> Box<dyn FnMut(IVec3, Option<WorldVoxel>) -> WorldVoxel + Se
         } else {
             WorldVoxel::Solid(GRASS)
         }
-    })
+    }
 }
 
 fn fly(

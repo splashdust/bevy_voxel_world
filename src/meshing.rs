@@ -38,23 +38,27 @@
 //! for faces at many distances. Multiplied faces give the same picture in any
 //! order, so they merge as opaque faces do.
 
-use std::{hash::Hash, sync::Arc};
+use std::{
+    hash::Hash,
+    sync::{Arc, Mutex},
+};
 
 use bevy::{
     asset::RenderAssetUsages,
     mesh::{Indices, VertexAttributeValues},
+    platform::collections::HashMap,
     prelude::*,
     render::render_resource::PrimitiveTopology,
 };
 use ndshape::{RuntimeShape, Shape};
 
 use crate::{
-    chunk::{VoxelArray, CHUNK_SIZE_F},
+    chunk::{VoxelArray, CHUNK_SIZE_F, PADDED_CHUNK_SIZE},
     configuration::LodLevel,
     material_table::{Drawn, MaterialTable, Seen},
     prelude::TextureIndexMapperFn,
     voxel::WorldVoxel,
-    voxel_material::ATTRIBUTE_TEX_INDEX,
+    voxel_material::{ATTRIBUTE_MATERIAL_SLOT_AND_AO, ATTRIBUTE_TEX_INDEX},
 };
 
 /// Everything a mesher gets to mesh one chunk.
@@ -71,6 +75,10 @@ use crate::{
 pub struct MeshingInput<I> {
     /// The padded voxels of the chunk, laid out in `data_shape`.
     pub voxels: VoxelArray<I>,
+    /// Top faces below the top of a coarse cell, as (index into `voxels`,
+    /// drop in level-0 voxels). Only present for the default padded grid.
+    /// See [`MeshLookup`](crate::prelude::MeshLookup).
+    pub lowered_tops: Option<Arc<[(u16, u16)]>>,
     /// The padded shape of `voxels`, from
     /// [`chunk_data_shape`](crate::prelude::VoxelWorldConfig::chunk_data_shape).
     pub data_shape: UVec3,
@@ -80,11 +88,153 @@ pub struct MeshingInput<I> {
     pub mesh_shape: UVec3,
     /// The LOD level of the chunk.
     pub lod_level: LodLevel,
-    /// The texture indices of each material, from
+    /// The texture indices of each material, from the material set if the
+    /// world has one, otherwise from
     /// [`texture_index_mapper`](crate::prelude::VoxelWorldConfig::texture_index_mapper).
+    /// A face with no image has
+    /// [`UNTEXTURED_LAYER`](crate::materials::UNTEXTURED_LAYER).
     pub texture_index_mapper: TextureIndexMapperFn<I>,
     /// The face rules of the world.
     pub materials: MeshingMaterials<I>,
+    /// The material slot of each material, which a mesher writes into
+    /// [`ATTRIBUTE_MATERIAL_SLOT_AND_AO`](crate::rendering::ATTRIBUTE_MATERIAL_SLOT_AND_AO)
+    /// so the shader finds the colour of the material. A mesher asks it for the
+    /// slot of each face it writes, so the world knows which materials a
+    /// mesh drew in slot 0 for want of a slot.
+    pub material_slots: MaterialSlots<I>,
+}
+
+/// The material slot of each material of a world: the place of its colour in
+/// the colour table the default material reads.
+///
+/// A mesh carries the material slot of each face rather than its colour, so a
+/// change of colour shows on the next frame with no remesh. Slots are only
+/// ever appended for the life of a world, never reused or moved, so giving a
+/// material a slot changes no mesh already made. A material with no slot is
+/// in slot 0, which is kept for every such material, so its colour is theirs:
+/// the colour of the fallback material in the material set of the world.
+/// Until a world takes a material set, every face is in slot 0,
+/// whose colour is white.
+///
+/// The map is shared, so cloning it costs one reference count.
+pub struct MaterialSlots<I> {
+    slots: Arc<HashMap<I, u32>>,
+    /// Whether the slots of a chunk task note each material they found no
+    /// slot for, which a world with a material set needs.
+    notes_missing: bool,
+    /// The materials found with no slot, in the copy a chunk task meshes
+    /// with while `notes_missing` is set.
+    missing: Option<Arc<Mutex<Vec<I>>>>,
+}
+
+impl<I> Default for MaterialSlots<I> {
+    fn default() -> Self {
+        Self {
+            slots: Arc::new(HashMap::default()),
+            notes_missing: false,
+            missing: None,
+        }
+    }
+}
+
+impl<I> Clone for MaterialSlots<I> {
+    fn clone(&self) -> Self {
+        Self {
+            slots: Arc::clone(&self.slots),
+            notes_missing: self.notes_missing,
+            missing: self.missing.clone(),
+        }
+    }
+}
+
+impl<I: Copy + Eq + Hash> MaterialSlots<I> {
+    /// Returns the material slot of `material`, or 0 if it has none.
+    #[inline]
+    pub fn slot(&self, material: I) -> u32 {
+        if !self.slots.is_empty() {
+            if let Some(&slot) = self.slots.get(&material) {
+                return slot;
+            }
+        }
+        if let Some(missing) = &self.missing {
+            let mut missing = missing.lock().unwrap();
+            if !missing.contains(&material) {
+                missing.push(material);
+            }
+        }
+        0
+    }
+
+    /// Gives `material` the next slot, after the last one handed out, and
+    /// returns it. A material that has a slot keeps it.
+    ///
+    /// A chunk meshed before a material in it got its slot keeps slot 0 for
+    /// it until the chunk remeshes.
+    pub(crate) fn append(&mut self, material: I) -> u32 {
+        let next = self.slots.len() as u32 + 1;
+        *Arc::make_mut(&mut self.slots)
+            .entry(material)
+            .or_insert(next)
+    }
+
+    /// Returns how many slots have been handed out. Slots are only appended,
+    /// so the slots handed out after a count are those above it.
+    pub(crate) fn count(&self) -> u32 {
+        self.slots.len() as u32
+    }
+
+    /// Returns each material with its slot, in no order.
+    pub(crate) fn iter(&self) -> impl Iterator<Item = (I, u32)> + '_ {
+        self.slots.iter().map(|(material, slot)| (*material, *slot))
+    }
+
+    /// Returns each material given a slot after the first `count` were handed
+    /// out.
+    pub(crate) fn given_after(&self, count: u32) -> impl Iterator<Item = I> + '_ {
+        self.slots
+            .iter()
+            .filter(move |(_, slot)| **slot > count)
+            .map(|(material, _)| *material)
+    }
+
+    /// Sets whether chunk tasks note the materials they find with no slot.
+    pub(crate) fn set_notes_missing(&mut self, notes: bool) {
+        self.notes_missing = notes;
+    }
+
+    /// Returns a copy for one chunk task, which notes the materials it finds
+    /// with no slot if the world asks it to.
+    pub(crate) fn for_task(&self) -> Self {
+        Self {
+            slots: Arc::clone(&self.slots),
+            notes_missing: self.notes_missing,
+            missing: self.notes_missing.then(Arc::default),
+        }
+    }
+
+    /// Returns the hash of each material this copy found with no slot, in no
+    /// order. See [`hash_material`].
+    pub(crate) fn missing_hashes(&self) -> Box<[u64]> {
+        self.missing
+            .as_ref()
+            .map(|missing| {
+                missing
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .map(|material| hash_material(*material))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+}
+
+/// The hash by which the meshes of a chunk note each material they drew in
+/// slot 0, so the notes need no type of material. Two materials with one
+/// hash only remesh a chunk more than they need.
+pub(crate) fn hash_material<I: Hash>(material: I) -> u64 {
+    use std::hash::BuildHasher;
+    bevy::platform::hash::FixedHasher.hash_one(material)
 }
 
 /// The face rules of a world, which say which faces of a voxel show, which
@@ -92,12 +242,12 @@ pub struct MeshingInput<I> {
 ///
 /// A custom mesher asks these instead of reading the config, so that it shows
 /// the same faces as the built-in mesher and puts them in the same meshes.
-/// The answers come from the materials the world declares in
+/// The world takes translucent materials from its material set or from
 /// [`translucent_materials`](crate::prelude::VoxelWorldConfig::translucent_materials).
 /// Every other material is opaque.
 ///
-/// Each answer about a material looks the material up in a hash map. In a
-/// world without translucent materials, no answer looks anything up.
+/// Each query looks up the material in a hash map. A world without
+/// translucent materials skips the lookup.
 pub struct MeshingMaterials<I> {
     /// The table of the world, or `None` when every material is opaque.
     table: Option<Arc<MaterialTable<I>>>,
@@ -320,9 +470,9 @@ impl ChunkMeshes {
         }
     }
 
-    /// Returns the mesh of `group`, if it has one.
-    #[cfg(test)]
-    pub(crate) fn get(&self, group: FaceGroup) -> Option<&Mesh> {
+    /// Returns the mesh of `group`, if it has one, such as for a meshing
+    /// delegate that wraps another and looks at what it made.
+    pub fn get(&self, group: FaceGroup) -> Option<&Mesh> {
         self.meshes
             .iter()
             .find_map(|(held, mesh)| (*held == group).then_some(mesh))
@@ -386,7 +536,14 @@ pub fn generate_chunk_mesh<I: Copy + Eq + Hash>(input: &MeshingInput<I>) -> Chun
         &shape,
         &input.texture_index_mapper,
         &input.materials,
+        &input.material_slots,
         texture_scale,
+        if mesh_shape == input.data_shape && mesh_shape == UVec3::splat(PADDED_CHUNK_SIZE)
+        {
+            input.lowered_tops.as_deref().unwrap_or_default()
+        } else {
+            &[]
+        },
     )
 }
 
@@ -524,6 +681,9 @@ struct FaceLook<I> {
     casters_around: u16,
     voxel: WorldVoxel<I>,
     group: FaceGroup,
+    /// Trim from the top and bottom in level-0 voxels. A horizontal
+    /// face uses only the top trim, including its reverse side.
+    trim: [u16; 2],
     /// Whether the face stays a quad of its own, as blended faces do.
     alone: bool,
 }
@@ -534,6 +694,7 @@ impl<I: PartialEq> PartialEq for FaceLook<I> {
     fn eq(&self, other: &Self) -> bool {
         self.casters_around == other.casters_around
             && self.voxel == other.voxel
+            && self.trim == other.trim
             && !self.alone
     }
 }
@@ -575,7 +736,9 @@ pub(crate) fn binary_chunk_mesh<I: Copy + Eq + Hash>(
     shape: &RuntimeShape<u32, 3>,
     texture_index_mapper: &TextureIndexMapperFn<I>,
     materials: &MeshingMaterials<I>,
+    material_slots: &MaterialSlots<I>,
     texture_scale: f32,
+    lowered_tops: &[(u16, u16)],
 ) -> ChunkMeshes {
     let extents = shape.as_array().map(|extent| extent as usize);
     let [size_x, size_y, size_z] = extents;
@@ -801,11 +964,33 @@ pub(crate) fn binary_chunk_mesh<I: Copy + Eq + Hash>(
         }
     }
 
+    // Only chunks with a partial liquid surface need the extra grid. Keep
+    // the padding too, so both sides of a chunk boundary agree about steps.
+    // A solid voxel placed on top still hides the liquid's top as before.
+    let mut drops = Vec::new();
+    if let Some(columns) = translucent.as_ref().filter(|_| !lowered_tops.is_empty()) {
+        drops.resize(voxels.len(), 0u16);
+        for &(index, drop) in lowered_tops {
+            let at = usize::from(index);
+            let y = at / size_x % size_y;
+            if at < voxels.len()
+                && y > 0
+                && y + 1 < size_y
+                && f32::from(drop) < texture_scale
+                && columns.translucent[at % layer_size] & (1 << (at / layer_size)) != 0
+                && !voxels[at + size_x].is_solid()
+            {
+                drops[at] = drop;
+            }
+        }
+    }
+
     let strides = [1, size_x, layer_size];
     let row_length = MAX_BINARY_MESH_EXTENT as usize;
     // How the face at u and v of a layer looks, stored at u + v * row_length.
     let unset = FaceLook {
         casters_around: 0,
+        trim: [0; 2],
         voxel: WorldVoxel::Unset,
         group: FaceGroup::OPAQUE,
         alone: false,
@@ -844,7 +1029,15 @@ pub(crate) fn binary_chunk_mesh<I: Copy + Eq + Hash>(
                             (Some(lookup), WorldVoxel::Solid(material)) => {
                                 let properties = lookup.get(material);
                                 let group = FaceGroup::of(properties.drawn);
+                                let drop = if normal_axis == 1
+                                    && direction.positive == back
+                                {
+                                    0 // The bottom of the voxel.
+                                } else {
+                                    drops.get(voxel_index).copied().unwrap_or_default()
+                                };
                                 FaceLook {
+                                    trim: [drop, 0],
                                     casters_around: if properties.takes_ao() {
                                         around()
                                     } else {
@@ -852,10 +1045,12 @@ pub(crate) fn binary_chunk_mesh<I: Copy + Eq + Hash>(
                                     },
                                     voxel,
                                     group,
-                                    alone: group.is_blended(),
+                                    alone: group.is_blended()
+                                        || (normal_axis != 1 && drop != 0),
                                 }
                             }
                             _ => FaceLook {
+                                trim: [0; 2],
                                 casters_around: around(),
                                 voxel,
                                 group: FaceGroup::OPAQUE,
@@ -885,6 +1080,64 @@ pub(crate) fn binary_chunk_mesh<I: Copy + Eq + Hash>(
         }
     }
 
+    // Two adjoining liquid voxels can now end at different heights
+    // within the same layer. The ordinary face masks hide their shared
+    // wall. Add just the exposed strip, owned by the taller voxel.
+    if let Some(table) = materials.table().filter(|_| !drops.is_empty()) {
+        for &(index, _) in lowered_tops {
+            let low = usize::from(index);
+            let Some(&lower) = drops.get(low) else {
+                continue;
+            };
+            if lower == 0 {
+                continue;
+            }
+            let WorldVoxel::Solid(material) = voxels[low] else {
+                continue;
+            };
+            let properties = table.get(material);
+            if !properties.hides_inner_faces() {
+                continue;
+            }
+            let p = [low % size_x, low / size_x % size_y, low / layer_size];
+            for face in [0, 2, 3, 5] {
+                let direction = &FACE_DIRECTIONS[face];
+                let axis = direction.axes[0];
+                let mut high = p;
+                high[axis] = if direction.positive {
+                    high[axis].wrapping_sub(1)
+                } else {
+                    high[axis] + 1
+                };
+                if !(1..size_x - 1).contains(&high[0])
+                    || !(1..size_z - 1).contains(&high[2])
+                {
+                    continue;
+                }
+                let at = high[0] + high[1] * size_x + high[2] * layer_size;
+                if voxels[at] != voxels[low] || drops[at] >= lower {
+                    continue;
+                }
+                let look = FaceLook {
+                    casters_around: 0,
+                    voxel: voxels[at],
+                    group: FaceGroup::of(properties.drawn),
+                    trim: [drops[at], texture_scale as u16 - lower],
+                    alone: true,
+                };
+                let quad = |cell: [usize; 3]| Quad {
+                    minimum: cell.map(|c| c as u32),
+                    width: 1,
+                    height: 1,
+                };
+                quads.push((face, quad(high), look, false));
+                if properties.shows_back_faces() {
+                    quads.push(((face + 3) % 6, quad(p), look, true));
+                }
+            }
+        }
+    }
+
     let faces = FaceNumbers::of_chunk(voxel_size_from_shape(shape));
     // A world whose blended materials draw apart has a group for each of
     // them, so the list of groups grows with the blended materials it
@@ -908,9 +1161,9 @@ pub(crate) fn binary_chunk_mesh<I: Copy + Eq + Hash>(
         })
         .collect();
     for (face, quad, look, back) in quads {
-        let mut material_type = match look.voxel {
-            WorldVoxel::Solid(mt) => texture_index_mapper(mt),
-            _ => [0, 0, 0],
+        let (mut material_type, slot) = match look.voxel {
+            WorldVoxel::Solid(mt) => (texture_index_mapper(mt), material_slots.slot(mt)),
+            _ => ([0, 0, 0], 0),
         };
         // A shader picks the texture layer by the normal. The back face of the
         // top faces down, so the layers of the top and the bottom swap for it
@@ -932,7 +1185,7 @@ pub(crate) fn binary_chunk_mesh<I: Copy + Eq + Hash>(
             casts(6),
         ]);
         if let Some(buffers) = &mut buffers[look.group.index()] {
-            buffers.push_quad(&faces[face], &quad, ao, material_type);
+            buffers.push_quad(&faces[face], &quad, ao, material_type, slot, look.trim);
         }
     }
     let mut meshes = ChunkMeshes::default();
@@ -1002,7 +1255,9 @@ struct MeshBuffers {
     normals: Vec<[f32; 3]>,
     tex_coords: Vec<[f32; 2]>,
     material_types: Vec<[u32; 3]>,
-    colors: Vec<[f32; 4]>,
+    /// The material slot and ambient occlusion level of each vertex, packed
+    /// as [`ATTRIBUTE_MATERIAL_SLOT_AND_AO`] holds them.
+    slots_and_ao: Vec<u32>,
 }
 
 impl MeshBuffers {
@@ -1018,18 +1273,21 @@ impl MeshBuffers {
             normals: Vec::with_capacity(vertex_count),
             tex_coords: Vec::with_capacity(vertex_count),
             material_types: Vec::with_capacity(vertex_count),
-            colors: Vec::with_capacity(vertex_count),
+            slots_and_ao: Vec::with_capacity(vertex_count),
         }
     }
 
     /// Adds `quad`, facing the direction of `face`, with the ambient occlusion
-    /// `ao` at its corners and the texture indices `material_type`.
+    /// levels `ao` at its corners, the texture indices `material_type` and the
+    /// material slot `slot`.
     fn push_quad(
         &mut self,
         face: &FaceNumbers,
         quad: &Quad,
         ao: [u32; 4],
         material_type: [u32; 3],
+        slot: u32,
+        trim: [u16; 2],
     ) {
         let direction = face.direction;
         let [normal_axis, u_axis, v_axis] = direction.axes;
@@ -1044,6 +1302,7 @@ impl MeshBuffers {
         // A face of the positive direction lies on the far side of its voxel.
         let mut first = quad.minimum;
         first[normal_axis] += direction.positive as u32;
+        let [top, bottom] = trim.map(|n| f32::from(n) / self.texture_scale);
         let corner_offsets = [(0, 0), (1, 0), (0, 1), (1, 1)];
         self.positions
             .extend(corner_offsets.map(|(along_u, along_v)| {
@@ -1051,9 +1310,15 @@ impl MeshBuffers {
                 corner[u_axis] += along_u * quad.width;
                 corner[v_axis] += along_v * quad.height;
                 // The first voxel inside the padding starts at 1.
-                std::array::from_fn(|axis| {
+                let mut position = std::array::from_fn(|axis| {
                     self.voxel_size[axis] * (corner[axis] as f32 - 1.0) + 1.0
-                })
+                });
+                position[1] += if normal_axis == 1 || along_v == 1 {
+                    -top
+                } else {
+                    bottom
+                };
+                position
             }));
 
         self.normals.extend([face.normal; 4]);
@@ -1075,16 +1340,22 @@ impl MeshBuffers {
                 v * v_scale * self.texture_scale,
             ]
         };
+        let (low, high) = if normal_axis == 1 {
+            (height, 0.0)
+        } else {
+            (height - bottom, top)
+        };
         self.tex_coords.extend([
-            scale(u_low, height),
-            scale(u_high, height),
-            scale(u_low, 0.0),
-            scale(u_high, 0.0),
+            scale(u_low, low),
+            scale(u_high, low),
+            scale(u_low, high),
+            scale(u_high, high),
         ]);
 
         self.material_types
             .extend(std::iter::repeat_n(material_type, 4));
-        self.colors.extend(ao.map(ao_color));
+        self.slots_and_ao
+            .extend(ao.map(|ao| pack_slot_and_ao(slot, ao)));
     }
 
     fn into_mesh(self) -> Mesh {
@@ -1109,8 +1380,10 @@ impl MeshBuffers {
             ATTRIBUTE_TEX_INDEX,
             VertexAttributeValues::Uint32x3(self.material_types),
         );
-        // Ambient occlusion
-        render_mesh.insert_attribute(Mesh::ATTRIBUTE_COLOR, self.colors);
+        render_mesh.insert_attribute(
+            ATTRIBUTE_MATERIAL_SLOT_AND_AO,
+            VertexAttributeValues::Uint32(self.slots_and_ao),
+        );
         render_mesh.insert_indices(Indices::U32(self.indices));
 
         render_mesh
@@ -1133,14 +1406,10 @@ pub fn scale_texture_coordinates(mesh: &mut Mesh, factor: f32) {
     }
 }
 
-/// The vertex color of a corner with the ambient occlusion `ao`.
-fn ao_color(ao: u32) -> [f32; 4] {
-    match ao {
-        0 => [0.1, 0.1, 0.1, 1.0],
-        1 => [0.3, 0.3, 0.3, 1.0],
-        2 => [0.5, 0.5, 0.5, 1.0],
-        _ => [1.0, 1.0, 1.0, 1.0],
-    }
+/// The value of [`ATTRIBUTE_MATERIAL_SLOT_AND_AO`] for a corner in the
+/// material slot `slot` with the ambient occlusion level `ao`, from 0 to 3.
+fn pack_slot_and_ao(slot: u32, ao: u32) -> u32 {
+    slot << 2 | ao
 }
 
 #[inline]

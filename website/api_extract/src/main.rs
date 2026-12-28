@@ -24,7 +24,7 @@ const CRATE: &str = "bevy_voxel_world";
 
 /// The features that add public API. `trace` and `trace_tracy` add none, and
 /// building `trace_tracy` compiles Tracy's C++ client.
-const API_FEATURES: &[&str] = &["light_propagation", "sub_grids", "dislodged_fragments", "serde"];
+const API_FEATURES: &[&str] = &["light_propagation", "sub_grids", "dislodged_fragments", "serde", "world_file"];
 
 /// Trait impls left off the site: the plumbing that `#[derive(Reflect)]`,
 /// `#[derive(Asset)]` and `#[derive(PartialEq)]` add beside the trait a reader

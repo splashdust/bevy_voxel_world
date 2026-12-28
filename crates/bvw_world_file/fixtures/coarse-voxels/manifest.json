@@ -1,0 +1,12 @@
+{
+  "format_version": 1,
+  "writer": "bvw 0.19.3",
+  "hash_algorithm": "blake3",
+  "region_edge": 128,
+  "sections": [
+    { "id": 1, "kind": "bvw:materials", "encoding": "application/json", "compression": "none", "required": true, "part": { "hash": "595a5448919c4e9e7f0d2a9aa3c8bace90bf3b6df0e41f2796606c01f75a05e0", "size": 65 } },
+    { "id": 2, "kind": "bvw:voxels", "encoding": "bvw:paletted", "compression": "deflate", "required": true, "keys": "region", "index": { "layout": "flat", "hash": "77ac1df4a7b61e8d4a83a80560445c8bb931131905bfb8c005344168feda164a", "size": 237 } },
+    { "id": 3, "kind": "bvw:fill-hints", "encoding": "bvw:hint-table", "compression": "deflate", "required": false, "sources": [{ "section": 2, "hash": "566db039c72476484f075668c33d2cf0b36262446181af6562af09f658fd0972" }], "part": { "hash": "7743d1b9943378e11934c9152cbff2758e31361deeaa75b2a15706f3a13228fe", "size": 33 } },
+    { "id": 4, "kind": "bvw:coarse-voxels", "encoding": "bvw:paletted", "compression": "deflate", "required": false, "attributes": { "levels": [1, 2] }, "sources": [{ "section": 2, "hash": "566db039c72476484f075668c33d2cf0b36262446181af6562af09f658fd0972" }], "keys": "region", "index": { "layout": "flat", "hash": "f2105aa38250a97b0d4e026c7e3115d3ef0ae3b0fb5ca87b5dfc5a05c68e71fc", "size": 239 } }
+  ]
+}

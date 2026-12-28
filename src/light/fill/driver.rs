@@ -1,5 +1,7 @@
-//! Keeping a world's sky fill field current on the main thread, relighting
-//! the chunks whose fill changed, and running fill probes.
+//! The sky fill driver
+//!
+//! This module keeps the sky fill field of a world current on the main
+//! thread, relights the chunks whose fill changed, and runs fill probes.
 //!
 //! The field learns a position's cells whenever the sky record takes in its
 //! voxels or forgets it, a chunk lands or retires there, or whether its
@@ -25,6 +27,11 @@
 //! again until a chunk lands or retires, a voxel edit changes a column, or
 //! sky probes start or stop waiting: a record too small for what the field
 //! asks for would otherwise forget one position for each it reads, for ever.
+//!
+//! A fill probe of a position whose voxels the generator doesn't have yet
+//! doesn't start, and takes no thread. The position joins the wanted data,
+//! after the positions sky probes wait for, and stays among the positions
+//! fill probes have yet to read, so light doesn't settle until it is read.
 
 use std::marker::PhantomData;
 use std::sync::atomic::Ordering;
@@ -42,16 +49,18 @@ use super::{
 };
 use crate::chunk::{ChunkKey, CHUNK_SIZE_F};
 use crate::configuration::VoxelWorldConfig;
+use crate::generator::{SharedGenerator, WorldGenerator};
 use crate::level_0_reader::Hinted;
 use crate::light::config::LightPropagation;
 use crate::light::inputs::LightInputs;
+use crate::light::lookups::level_0_lookup;
 use crate::light::probe::{probe_position, ProbeRead, SkyProbes};
 use crate::light::record::SkyRecord;
 use crate::light::relight::LightWork;
 use crate::light::sky::{walkable, SkyRule};
 use crate::light::view::{in_world, LightView};
 use crate::light::LightSettings;
-use crate::pool_budget::{first_in_start_order, JobKind, PoolBudget};
+use crate::pool_budget::{take_first_in_start_order, JobKind, PoolBudget};
 use crate::voxel_edits::VoxelEdits;
 use crate::voxel_world::VoxelWorldCamera;
 
@@ -91,6 +100,9 @@ pub(crate) struct SkyFillWork<C> {
     probing: HashSet<IVec3>,
     /// How many positions fill probes have yet to read.
     wanted: usize,
+    /// The positions whose fill probes the generator answered `NotYet`, in
+    /// the order they were asked.
+    not_yet: Vec<IVec3>,
     /// Positions the record forgot to stay within its cap since anything
     /// else changed, which fill probes don't read.
     evicted: HashSet<IVec3>,
@@ -115,6 +127,7 @@ impl<C: VoxelWorldConfig> SkyFillWork<C> {
             running: Vec::new(),
             probing: HashSet::new(),
             wanted: 0,
+            not_yet: Vec::new(),
             evicted: HashSet::new(),
             recheck: true,
             _world: PhantomData,
@@ -129,6 +142,12 @@ impl<C: VoxelWorldConfig> SkyFillWork<C> {
             && self.changed.is_empty()
             && self.running.is_empty()
             && self.wanted == 0
+    }
+
+    /// Returns the positions fill probes wait to read until the generator has
+    /// their voxels, most wanted first.
+    pub fn wanted(&self) -> impl Iterator<Item = IVec3> + '_ {
+        self.not_yet.iter().copied()
     }
 
     /// Whether every running fill probe's task has finished, for its read to
@@ -154,7 +173,7 @@ impl<C: VoxelWorldConfig> SkyFillWork<C> {
         probes: Option<&SkyProbes<C>>,
         rule: SkyRule,
         edits: &VoxelEdits<C, C::MaterialIndex>,
-        world: &C,
+        generator: &SharedGenerator<C::MaterialIndex>,
     ) {
         for (position, chunk) in view.read().world_chunks() {
             let inputs = &chunk.light.inputs;
@@ -178,7 +197,8 @@ impl<C: VoxelWorldConfig> SkyFillWork<C> {
         }
         record.take_noted();
         record.take_forgotten();
-        self.work_out_dirty(view, record, probes, rule, edits, world);
+        record.take_changed();
+        self.work_out_dirty(view, record, probes, rule, edits, generator);
         let changed = self.field.update(Duration::MAX);
         self.publish(changed);
         // The settings relight that follows covers every chunk taking fill.
@@ -193,7 +213,7 @@ impl<C: VoxelWorldConfig> SkyFillWork<C> {
         probes: Option<&SkyProbes<C>>,
         rule: SkyRule,
         edits: &VoxelEdits<C, C::MaterialIndex>,
-        world: &C,
+        generator: &SharedGenerator<C::MaterialIndex>,
     ) {
         if self.dirty.is_empty() {
             return;
@@ -216,7 +236,7 @@ impl<C: VoxelWorldConfig> SkyFillWork<C> {
             let top = match inputs {
                 Some(_) if probes.is_some_and(|probes| probes.is_waiting(position)) => 0,
                 Some(inputs) => sky_top_cells(&inputs.columns.clear_for_fill()),
-                None => top_from_record(position, rule, &view, record, edits, world),
+                None => top_from_record(position, rule, &view, record, edits, generator),
             };
             let direct = direct_cells(open, top);
             record.set_direct(position, direct);
@@ -273,7 +293,7 @@ impl<C: VoxelWorldConfig> SkyFillWork<C> {
         mut probes: Option<ResMut<SkyProbes<C>>>,
         settings: Res<LightSettings<C>>,
         edits: Res<VoxelEdits<C, C::MaterialIndex>>,
-        world: Res<C>,
+        generator: Res<WorldGenerator<C>>,
         mut budget: ResMut<PoolBudget<C>>,
     ) {
         let Some(rule) = settings.sky_rule else {
@@ -338,6 +358,12 @@ impl<C: VoxelWorldConfig> SkyFillWork<C> {
             }
             fill.note_with_below(position, rule);
         }
+        // Positions whose voxels changed are worth reading again, unlike
+        // those forgotten to stay within the cap.
+        for position in record.take_changed() {
+            fill.evicted.remove(&position);
+            fill.note_with_below(position, rule);
+        }
         for position in record.take_noted() {
             fill.note_with_below(position, rule);
         }
@@ -349,7 +375,7 @@ impl<C: VoxelWorldConfig> SkyFillWork<C> {
             probes.as_deref(),
             rule,
             &edits,
-            &world,
+            &generator.generator,
         );
         let updating = Instant::now();
         let changed = fill.field.update(UPDATE_BUDGET);
@@ -394,7 +420,7 @@ impl<C: VoxelWorldConfig> SkyFillWork<C> {
         settings: Res<LightSettings<C>>,
         edits: Res<VoxelEdits<C, C::MaterialIndex>>,
         cameras: Query<&GlobalTransform, With<VoxelWorldCamera<C>>>,
-        world: Res<C>,
+        generator: Res<WorldGenerator<C>>,
     ) {
         let fill = fill.as_mut();
         // Looking costs a scan of the chunks around every position the field
@@ -405,9 +431,10 @@ impl<C: VoxelWorldConfig> SkyFillWork<C> {
         fill.recheck = false;
         if fill.field.wanted_probes().next().is_none() {
             fill.wanted = 0;
+            fill.not_yet.clear();
             return;
         }
-        let candidates: Vec<IVec3> = {
+        let candidates: HashSet<IVec3> = {
             let view = settings.view.read();
             let mut candidates = HashSet::new();
             for (position, raises) in fill.field.wanted_probes() {
@@ -425,31 +452,28 @@ impl<C: VoxelWorldConfig> SkyFillWork<C> {
                     candidates.insert(position);
                 }
             }
-            candidates.into_iter().collect()
+            candidates
         };
         fill.wanted = candidates.len();
+        // Positions the field no longer asks for are no longer wanted.
+        fill.not_yet
+            .retain(|position| candidates.contains(position));
         let count = budget.idle();
         if candidates.is_empty() || count == 0 {
             return;
         }
-        let cameras: Vec<Vec3> =
-            cameras.iter().map(|camera| camera.translation()).collect();
-        let candidates = candidates
-            .into_iter()
-            .map(|position| (distance_to_nearest(position, &cameras), position))
-            .collect();
         let generation = settings.record.lock().unwrap().generation();
-        let delegate = world.voxel_lookup_delegate();
         let thread_pool = AsyncComputeTaskPool::get();
-        for position in first_in_start_order(candidates, count) {
-            let mut lookup = delegate(position, 0, None);
+        let mut start = |fill: &mut Self, position: IVec3| -> bool {
+            let Some(mut lookup) = level_0_lookup(&generator.generator, position) else {
+                return false;
+            };
             let bucket = edits.buckets(std::iter::once(position)).pop().flatten();
             let filters = settings.task.filters.clone();
             let task = thread_pool.spawn(async move {
                 #[cfg(feature = "trace")]
                 let _span = bevy::log::info_span!("fill_probe").entered();
-                let lookup = |at| lookup(at, None);
-                probe_position(position, lookup, bucket.as_deref(), true, &filters)
+                probe_position(position, &mut lookup, bucket.as_deref(), true, &filters)
             });
             fill.probing.insert(position);
             fill.running.push(FillProbe {
@@ -464,7 +488,45 @@ impl<C: VoxelWorldConfig> SkyFillWork<C> {
                 .counters()
                 .fill_probes
                 .fetch_add(1, Ordering::Relaxed);
+            true
+        };
+
+        // The positions answered `NotYet` before are asked again first. A
+        // probe the generator answers `NotYet` takes no thread, so the next
+        // candidate is asked instead.
+        let mut started = 0;
+        let mut not_yet = Vec::new();
+        for position in std::mem::take(&mut fill.not_yet) {
+            if started < count && start(fill, position) {
+                started += 1;
+            } else {
+                not_yet.push(position);
+            }
         }
+        let cameras: Vec<Vec3> =
+            cameras.iter().map(|camera| camera.translation()).collect();
+        let mut candidates: Vec<(u32, IVec3)> = candidates
+            .into_iter()
+            .filter(|position| {
+                !not_yet.contains(position) && !fill.probing.contains(position)
+            })
+            .map(|position| (distance_to_nearest(position, &cameras), position))
+            .collect();
+        let mut round = count - started;
+        while started < count && !candidates.is_empty() {
+            for position in take_first_in_start_order(&mut candidates, round) {
+                if started == count {
+                    break;
+                }
+                if start(fill, position) {
+                    started += 1;
+                } else {
+                    not_yet.push(position);
+                }
+            }
+            round = round.saturating_mul(2);
+        }
+        fill.not_yet = not_yet;
     }
 }
 
@@ -487,7 +549,7 @@ fn top_from_record<C: VoxelWorldConfig>(
     view: &crate::light::view::ViewMaps,
     record: &mut SkyRecord,
     edits: &VoxelEdits<C, C::MaterialIndex>,
-    world: &C,
+    generator: &SharedGenerator<C::MaterialIndex>,
 ) -> u16 {
     let window = rule.window(position.y);
     if window > walkable(window) {
@@ -508,7 +570,7 @@ fn top_from_record<C: VoxelWorldConfig>(
         let solid = match solid {
             Some(solid) => solid,
             None => match Hinted::of(
-                world.chunk_fill_hint(ChunkKey::new(above, 0)),
+                generator.fill_hint(ChunkKey::new(above, 0)),
                 edits.stamp_has_edits(count),
             ) {
                 Hinted::Air => continue,

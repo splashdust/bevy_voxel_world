@@ -2,9 +2,9 @@
 title: Generating with noise
 api:
   - VoxelWorldConfig
+  - generator_fn
   - WorldVoxel
   - CHUNK_SIZE_I
-  - VoxelLookupDelegate
 ---
 
 ## Beyond sine hills
@@ -81,7 +81,7 @@ impl ChunkHeightmap {
     fn height_at(&self, x: i32, z: i32) -> f32 {
         let gx = (x - self.min.x) as usize;
         let gz = (z - self.min.y) as usize;
-        
+
         // The noise is built as a flat array, so we can index
         // a postion into it like this
         self.heights[gz * PADDED_SIZE + gx] * TERRAIN_HEIGHT
@@ -94,17 +94,17 @@ impl ChunkHeightmap {
 Now we can sample our noise in the voxel lookup closure:
 
 ```rust
-fn voxel_lookup_delegate(&self) -> VoxelLookupDelegate<Self::MaterialIndex> {
-    Box::new(move |chunk_pos, _lod, _previous| {
+fn generator(&self) -> impl VoxelWorldGenerator<Self::MaterialIndex> {
+    generator_fn(|key: ChunkKey| {
 
         // Finally we have a use for the Chunk closure! We can build the
         // noise here. This is a lot faster than building noise for every
         // voxel. We do it once here, and then sample it 32768 times in
         // the Voxel closure.
-        let heightmap = ChunkHeightmap::new(chunk_pos);
+        let heightmap = ChunkHeightmap::new(key.position);
 
-        Box::new(move |pos: IVec3, _previous| {
-            
+        move |pos: IVec3| {
+
             // Similar to before, we make everything below the threshold
             // solid. Except now, the threshold is from the noise instead
             // of a sine function!
@@ -123,7 +123,7 @@ fn voxel_lookup_delegate(&self) -> VoxelLookupDelegate<Self::MaterialIndex> {
 
             // Everything else is left unset
             WorldVoxel::Unset
-        })
+        }
     })
 }
 ```
@@ -173,11 +173,11 @@ impl ChunkCaveNoise {
 }
 ```
 
-Now we can use it in the lookup delegate:
+Create the cave noise alongside the heightmap in the generator.
 
 ```rust
 // Create the cave noise in the same place as the heightmap
-let caves = ChunkCaveNoise::new(chunk_pos);
+let caves = ChunkCaveNoise::new(key.position);
 
 // then, in the voxel closure:
 if caves.is_cave(pos) {
@@ -227,8 +227,9 @@ Allright, now we've got a more configurable heightmap noise. Let's use it to cre
 We'll set up three layers of noise now, the bedrock, the topsoil and the caves. Then we update the voxel closure to sample each to figure out what kind of voxel should be returned.
 
 ```rust
-fn voxel_lookup_delegate(&self) -> VoxelLookupDelegate<Self::MaterialIndex> {
-    Box::new(move |chunk_pos, _lod, _previous| {
+fn generator(&self) -> impl VoxelWorldGenerator<Self::MaterialIndex> {
+    generator_fn(move |key| {
+        let chunk_pos = key.position;
         // First layer: the bedrock. 48 voxels high
         let bedrock = ChunkHeightmap::new(chunk_pos, 1.0 / 128.0, 48.0);
 
@@ -240,17 +241,17 @@ fn voxel_lookup_delegate(&self) -> VoxelLookupDelegate<Self::MaterialIndex> {
         // Third layer: 3D noise for caves.
         let caves = ChunkCaveNoise::new(chunk_pos);
 
-        Box::new(move |pos: IVec3, _previous| {
+        move |pos: IVec3| {
             // Now we can collect samples from both height maps
             let bedrock_h = bedrock.height_at(pos.x, pos.z);
             let topsoil_h = topsoil.height_at(pos.x, pos.z) + 4.0; // Raise topsoil a bit
-    
+
             // We also need slightly more complex logic to work out the terrain layers,
             // so we'll store the return value in a mutable variable along the way
             let mut return_voxel = WorldVoxel::Unset;
 
             // Then we'll handle each layer separately.
-            
+
             // First, the bedrock. Everything below `bedrock_h` gets set to bedrock
             if (pos.y as f32) < bedrock_h {
                 // Then we use the same logic as before to add the snow to the peaks.
@@ -286,7 +287,7 @@ fn voxel_lookup_delegate(&self) -> VoxelLookupDelegate<Self::MaterialIndex> {
 
             // And finally return the voxel we worked out
             return_voxel
-        })
+        }
     })
 }
 ```

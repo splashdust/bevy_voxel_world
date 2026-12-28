@@ -5,6 +5,14 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   CARGO_TERM_COLOR: always
@@ -13,31 +21,80 @@ env:
   CARGO_PROFILE_DEV_DEBUG: 0
 
 jobs:
-  # Run the library tests and doc tests for each feature set in its own job,
-  # so the sets run side by side. No code depends on serde and light
-  # propagation together, so serde is tested on its own; Clippy checks the
-  # pair. Sub-grids and dislodged fragments are tested on their own and
-  # together with light propagation. Only the examples with tests are built
-  # here: Clippy checks the rest, and the benchmarks, without linking them.
-  # An example can need more features than its row's library tests, so
-  # example_flags gives the features its tests build with.
+  changes:
+    name: Select affected suites
+    runs-on: ubuntu-latest
+    outputs:
+      features: ${{ steps.select.outputs.features }}
+      world_file: ${{ steps.select.outputs.world_file }}
+      core: ${{ steps.select.outputs.core }}
+      core_wasm: ${{ steps.select.outputs.core_wasm }}
+      terrain: ${{ steps.select.outputs.terrain }}
+      wasm: ${{ steps.select.outputs.wasm }}
+      clippy: ${{ steps.select.outputs.clippy }}
+      format: ${{ steps.select.outputs.format }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+      # HEAD is the tested merge commit for a PR. For a push, compare
+      # with the previous main tip even when several commits landed.
+      - name: Select tests for changed files
+        id: select
+        shell: bash
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          if [[ -z "$BASE" || "$BASE" =~ ^0+$ ]]; then
+            git ls-files -z
+          else
+            if ! git cat-file -e "$BASE^{commit}" 2>/dev/null; then
+              git fetch --no-tags --depth=1 origin "$BASE"
+            fi
+            git diff --name-only --no-renames -z "$BASE" HEAD
+          fi | python3 -B .github/ci/plan.py >> "$GITHUB_OUTPUT"
+      - name: Test suite selection
+        if: steps.select.outputs.selector == 'true'
+        run: python3 -B -m unittest discover -s .github/ci
+      - name: Check that automatic line endings preserve fixture bytes
+        if: steps.select.outputs.fixtures == 'true'
+        run: |
+          checkout=$(mktemp -d)
+          paths=(
+            crates/bvw_world_file/fixtures
+            crates/bvw_terrain_core/tests/fixtures
+            crates/bvw_terrain_core/benches/reference
+            assets/world_files
+          )
+          git ls-files -z -- "${paths[@]}" | git -c core.autocrlf=true checkout-index -z --stdin --prefix="$checkout/"
+          for path in "${paths[@]}"; do
+            diff -qr "$path" "$checkout/$path"
+          done
+
+  # The manual run includes every feature combination and target.
   test:
+    needs: changes
+    if: needs.changes.outputs.features != '[]'
     name: Test Suite (${{ matrix.features.name }})
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    # A cold Bevy build can take nearly 30 minutes before tests start.
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
-        features:
-          - { name: default, flags: "", examples: "", example_flags: "" }
-          - { name: light_propagation, flags: "--features light_propagation", examples: "--example light_tuning", example_flags: "--features light_propagation,sub_grids" }
-          - { name: serde, flags: "--features serde", examples: "--example save_load --example multiplayer_loopback", example_flags: "--features serde,sub_grids" }
-          - { name: sub_grids, flags: "--features sub_grids", examples: "", example_flags: "" }
-          - { name: dislodged_fragments, flags: "--features dislodged_fragments", examples: "", example_flags: "" }
-          - { name: light_propagation-sub_grids-dislodged_fragments, flags: "--features light_propagation,sub_grids,dislodged_fragments", examples: "", example_flags: "" }
+        features: ${{ fromJSON(needs.changes.outputs.features) }}
     env:
       RUSTFLAGS: "-C debuginfo=0"
     steps:
+      # Compiling the combined world file and lighting tests can use over
+      # 19 GiB. Keep the extra swap outside the checkout and Cargo cache.
+      - name: Add swap for lighting test builds
+        if: contains(matrix.features.flags, 'light_propagation')
+        run: |
+          swap=$(sudo mktemp /mnt/bvw-swap.XXXXXXXX)
+          sudo fallocate -l 8G "$swap"
+          sudo mkswap "$swap"
+          sudo swapon "$swap"
       - name: Checkout sources
         uses: actions/checkout@v4
       - name: Install stable toolchain
@@ -52,32 +109,196 @@ jobs:
       - name: Install Dependencies
         run: sudo apt-get update; sudo apt-get install --no-install-recommends libasound2-dev libudev-dev libwayland-dev libxkbcommon-dev
       - name: Run library tests
+        if: matrix.features.library
         run: cargo test --lib ${{ matrix.features.flags }}
       # These run even when the library tests failed, so one run reports
       # every kind of test.
       - name: Run doc tests
-        if: success() || failure()
+        if: (success() || failure()) && matrix.features.docs
         run: cargo test --doc ${{ matrix.features.flags }}
-      - name: Run example tests
-        if: (success() || failure()) && matrix.features.examples != ''
-        run: cargo test ${{ matrix.features.example_flags }} ${{ matrix.features.examples }}
+      - name: Run lighting example tests
+        if: (success() || failure()) && matrix.features.light_tuning
+        run: cargo test --features light_propagation,sub_grids --example light_tuning
+      - name: Run serialization example tests
+        if: (success() || failure()) && matrix.features.serde_examples != ''
+        run: cargo test --features serde,sub_grids ${{ matrix.features.serde_examples }}
+      - name: Run integration tests
+        if: (success() || failure()) && matrix.features.world_file
+        run: cargo test --features world_file,sub_grids --test world_file
 
-  # Run cargo clippy on every target, so the examples, benchmarks and tests
-  # are checked too, with the default features, with light propagation, with
-  # serde and light propagation together, and with every feature, which
-  # builds every example
+  # Test the world file format's crate, bvw_world_file, with every feature,
+  # so its test-only writer and fixtures are tested too. It doesn't depend on
+  # Bevy, so it needs no system libraries.
+  world_file_crate:
+    needs: changes
+    if: needs.changes.outputs.world_file == 'true'
+    name: Test Suite (bvw_world_file)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      RUSTFLAGS: "-C debuginfo=0"
+    steps:
+      - name: Checkout sources
+        uses: actions/checkout@v4
+      - name: Install stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+      - name: Cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: bvw_world_file
+          cache-on-failure: true
+      - name: Run the crate's tests
+        run: cargo test -p bvw_world_file --all-features
+
+  # Check the same terrain fixtures across build profiles and architectures.
+  # Windows exercises CPU-specific floating-point paths, and ARM64 provides
+  # an independent target for comparing the generated bits.
+  terrain_core:
+    needs: changes
+    if: needs.changes.outputs.core != '[]'
+    name: Test Suite (bvw_terrain_core, ${{ matrix.name }}, ${{ matrix.profile }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.changes.outputs.core) }}
+    env:
+      RUSTFLAGS: "-C debuginfo=0"
+    steps:
+      - name: Checkout sources
+        uses: actions/checkout@v4
+      - name: Install stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+      - name: Cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: bvw_terrain_core-${{ matrix.runner }}-${{ matrix.profile }}
+          cache-on-failure: true
+      - name: Run the crate's tests
+        run: cargo test -p bvw_terrain_core --features precompute ${{ matrix.flags }}
+
+  # Run the same tests on wasm32-unknown-unknown in Node, through
+  # wasm-bindgen-test, in debug and in release: as rustc makes the module,
+  # and in release again after wasm-opt -O, since web builds go through
+  # Binaryen. The runner, wasm-bindgen-cli, must be the wasm-bindgen version
+  # in Cargo.lock, which is installed as the website's build installs it.
+  terrain_core_wasm:
+    needs: changes
+    if: needs.changes.outputs.core_wasm != '[]'
+    name: Test Suite (bvw_terrain_core, wasm32 in Node, ${{ matrix.run.name }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        run: ${{ fromJSON(needs.changes.outputs.core_wasm) }}
+    env:
+      RUSTFLAGS: "-C debuginfo=0"
+    steps:
+      - name: Checkout sources
+        uses: actions/checkout@v4
+      - name: Install stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      # Caches ~/.cargo/bin as well, so wasm-bindgen-cli is built once for
+      # each wasm-bindgen version.
+      - name: Cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: bvw_terrain_core-wasm32-${{ matrix.run.name }}
+          cache-on-failure: true
+      - name: Install Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Install wasm-bindgen-cli at the locked version
+        run: |
+          version=$(awk '$0 == "name = \"wasm-bindgen\"" { getline; gsub(/version = |"/, ""); print; exit }' Cargo.lock)
+          if [ "$(wasm-bindgen-test-runner --version 2>/dev/null | awk '{ print $2 }')" != "$version" ]; then
+            cargo install wasm-bindgen-cli --version "$version" --locked --force
+          fi
+      # Binaryen from npm, at the version the website's lockfile holds.
+      - name: Install Binaryen
+        if: matrix.run.wasm_opt
+        run: |
+          version=$(node -p "require('./website/package-lock.json').packages['node_modules/binaryen'].version")
+          npm install --global "binaryen@$version"
+      - name: Run the crate's tests
+        run: cargo test -p bvw_terrain_core --features precompute --target wasm32-unknown-unknown ${{ matrix.run.flags }}
+        env:
+          CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER: ${{ matrix.run.wasm_opt && format('{0}/crates/bvw_terrain_core/wasm-opt-runner.sh', github.workspace) || 'wasm-bindgen-test-runner' }}
+
+  # Test the terrain's generator, bvw_terrain, with every feature. Its tests
+  # need BVW, and its dev-dependencies Bevy's window, for the live_terrain
+  # example, which builds against two system libraries: udev, for gamepads,
+  # and Wayland's client.
+  terrain:
+    needs: changes
+    if: needs.changes.outputs.terrain == 'true'
+    name: Test Suite (bvw_terrain)
+    runs-on: ubuntu-latest
+    # Allow for a cold Bevy build and the exhaustive terrain checks.
+    timeout-minutes: 60
+    env:
+      RUSTFLAGS: "-C debuginfo=0"
+    steps:
+      - name: Checkout sources
+        uses: actions/checkout@v4
+      - name: Install stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+      - name: Cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: bvw_terrain
+          cache-on-failure: true
+      - name: Install Dependencies
+        run: sudo apt-get update; sudo apt-get install --no-install-recommends libudev-dev libwayland-dev
+      - name: Run the crate's tests
+        run: cargo test -p bvw_terrain --all-features
+
+  # Build the library for the browser with world files, which read through
+  # Bevy's web asset reader there, and the world_file example, which renders
+  # through WebGL2. Nothing runs: there is no wasm test run.
+  wasm:
+    needs: changes
+    if: needs.changes.outputs.wasm == 'true'
+    name: Build (wasm32, world_file)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout sources
+        uses: actions/checkout@v4
+      - name: Install stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - name: Cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: wasm32-world_file
+          cache-on-failure: true
+      - name: Build the library
+        run: cargo build --lib --target wasm32-unknown-unknown --features world_file
+        env:
+          RUSTFLAGS: "-C debuginfo=0"
+      - name: Build the world_file example
+        run: cargo build --example world_file --target wasm32-unknown-unknown --features world_file,serde
+        env:
+          RUSTFLAGS: "-C debuginfo=0"
+
+  # Include examples, benchmarks and tests of the changed packages.
   clippy_check:
+    needs: changes
+    if: needs.changes.outputs.clippy != '[]'
     name: Clippy (${{ matrix.features.name }})
     runs-on: ubuntu-latest
     timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
-        features:
-          - { name: default, flags: "" }
-          - { name: light_propagation, flags: "--features light_propagation" }
-          - { name: serde-light_propagation, flags: "--features serde,light_propagation" }
-          - { name: all-features, flags: "--all-features" }
+        features: ${{ fromJSON(needs.changes.outputs.clippy) }}
     steps:
       - name: Checkout sources
         uses: actions/checkout@v4
@@ -99,6 +320,8 @@ jobs:
 
   # Run cargo fmt --all -- --check
   format:
+    needs: changes
+    if: needs.changes.outputs.format == 'true'
     name: Format
     runs-on: ubuntu-latest
     timeout-minutes: 30

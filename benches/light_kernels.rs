@@ -1,9 +1,7 @@
-//! Light propagation's micro-benchmarks: the kernel, filling a slot and the
-//! emissive scan.
+//! Light propagation benchmarks
 //!
-//! These guard hot paths against innocent changes that make them much slower;
-//! the kernel once went from 27 to 49 µs on one. They time the crate's code
-//! through its hidden `light_bench` module.
+//! This module times the propagation kernel, slot updates and emissive
+//! scans through the `light_bench` module.
 //!
 //! Record a run, compare runs, and alternate two builds as `chunk_lifecycle`
 //! does, building both sides with one codegen unit:
@@ -28,8 +26,6 @@
 //! Sky fill's field is built under both models over the floating island, the
 //! mesa and the ground around them, and worked out again after an edit there,
 //! and under paths once more with a whole-face loss of 1.
-//! Sky openness is held against the 46–59 µs of CPU per shaded position its
-//! probe took.
 
 use std::collections::BTreeMap;
 use std::hint::black_box;
@@ -482,7 +478,7 @@ fn field_metrics(metrics: &mut Metrics) {
 }
 
 /// Seeding sky fill with the default model, on chunks it lights, at the
-/// default sky reach of 30 and at 16. The gate is 100 µs per chunk at 30.
+/// default sky reach of 30 and at 16.
 fn seed_metrics(metrics: &mut Metrics) {
     let mut scene = Scene::new();
     let field = fill_field(&mut scene);

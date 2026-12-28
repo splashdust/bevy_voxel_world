@@ -1,0 +1,32 @@
+{
+  "format_version": 1,
+  "hash_algorithm": "blake3",
+  "region_edge": 128,
+  "sections": [
+    {
+      "compression": "none",
+      "encoding": "application/json",
+      "id": 1,
+      "kind": "bvw:materials",
+      "part": {
+        "hash": "c1cc9fcc16221434ed0f3a7404289a7d6de82c42366e01292193689b3488d0c6",
+        "size": 1199
+      },
+      "required": true
+    },
+    {
+      "compression": "none",
+      "encoding": "image/png",
+      "id": 2,
+      "index": {
+        "hash": "4ca5c917778da5d16fa11b5c5a9b3b3b261b5dc32a6ed7102622a073c56a9fe2",
+        "layout": "flat",
+        "size": 326
+      },
+      "keys": "name",
+      "kind": "bvw:images",
+      "required": false
+    }
+  ],
+  "writer": "bvw_world_file 0.1.0"
+}

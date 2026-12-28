@@ -17,6 +17,11 @@
 //! [`direct_sky_through`]. Rows can step past a roof or a pane
 //! thinner than the step, so the answer is plausible rather than exact.
 //!
+//! A walk that reaches a row whose voxels the generator doesn't have yet has
+//! no answer. It isn't cached, so the next reading walks again. Its chunk
+//! positions don't join the wanted data, since a game reading light shouldn't
+//! decide what loads.
+//!
 //! `light_at` walks on the caller's thread, and its answers go in a
 //! [`WalkCache`], so a game reading the same voxel every frame walks it
 //! once. With `sub_grids`, the tag map walks the same way in tasks of its
@@ -35,7 +40,8 @@ use super::filter::{rounds_in_cells, FilterTable};
 use super::levels::{LevelScale, LightLevels};
 use super::sky::SkyRule;
 use crate::chunk::{chunk_containing, CHUNK_SIZE_I};
-use crate::configuration::{FillHint, VoxelWorldConfig};
+use crate::configuration::FillHint;
+use crate::generator::SharedGenerator;
 use crate::level_0_reader::ChunkLookups;
 use crate::voxel::WorldVoxel;
 use crate::voxel_edits::VoxelEditReader;
@@ -45,6 +51,19 @@ use crate::voxel_edits::VoxelEditReader;
 /// red, green and blue sky light by. A component a filter blocks drops by
 /// infinity.
 pub(crate) type ColumnDrops = Option<[f32; 3]>;
+
+/// What [`column_drops`] found above a voxel.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum ColumnWalk {
+    /// The walk read the column up to the limit of the sky rule, or up to an
+    /// opaque voxel.
+    Settled(ColumnDrops),
+    /// The walk reached a row whose voxels the generator doesn't have yet,
+    /// before any opaque row. The drops are those of the light filters on
+    /// the rows below that row, as the provisional column of a chunk holds
+    /// only the filters of the positions known so far.
+    Unsettled([f32; 3]),
+}
 
 /// How many walked voxels the cache keeps answers for.
 ///
@@ -115,30 +134,34 @@ pub(crate) struct RequestCounters {
 /// The voxel itself isn't read. A row in a chunk position whose fill hint is
 /// a translucent material adds the filter of that material, as any row of
 /// the material does, and costs no lookup.
+///
+/// Once the walk reaches a row whose voxels the generator doesn't have yet,
+/// before any opaque row, it stops there and returns
+/// [`ColumnWalk::Unsettled`] with the drops of the rows below.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn column_drops<C: VoxelWorldConfig>(
+pub(crate) fn column_drops<I: Copy + PartialEq + 'static>(
     position: IVec3,
     width: u32,
     top: i32,
     rule: SkyRule,
-    world: &C,
-    edits: &VoxelEditReader<C::MaterialIndex>,
-    filters: &FilterTable<C::MaterialIndex>,
+    generator: &SharedGenerator<I>,
+    edits: &VoxelEditReader<I>,
+    filters: &FilterTable<I>,
     counters: &RequestCounters,
-) -> ColumnDrops {
+) -> ColumnWalk {
     let limit = match rule {
         SkyRule::Clearance(chunks) => top as i64 + chunks as i64 * CHUNK_SIZE_I as i64,
         SkyRule::Ceiling(chunk) => (chunk as i64 + 1) * CHUNK_SIZE_I as i64,
     }
     .min(i32::MAX as i64);
-    let mut lookups = ChunkLookups::new(world.voxel_lookup_delegate());
+    let mut lookups = ChunkLookups::new(generator.clone());
     let mut made = 0;
     let (mut y, mut step, mut rows) = (position.y as i64, width as i64, 0);
     let mut drops = [0.0; 3];
-    let open = loop {
+    let walk = loop {
         y += step;
         if y >= limit {
-            break true;
+            break ColumnWalk::Settled(Some(drops));
         }
         rows += 1;
         if rows % 8 == 0 {
@@ -151,12 +174,15 @@ pub(crate) fn column_drops<C: VoxelWorldConfig>(
             Some(voxel) => voxel,
             // The edit at the voxel was read first, so the hint speaks for
             // the voxel whatever else is edited there.
-            None => match lookups.hint(world, chunk_containing(at)) {
+            None => match lookups.hint(chunk_containing(at)) {
                 FillHint::Uniform(WorldVoxel::Air) => continue,
                 FillHint::Uniform(voxel) => voxel,
                 FillHint::Unknown => {
                     made += 1;
-                    lookups.lookup(at)
+                    match lookups.lookup(at) {
+                        Some(voxel) => voxel,
+                        None => break ColumnWalk::Unsettled(drops),
+                    }
                 }
             },
         };
@@ -166,13 +192,13 @@ pub(crate) fn column_drops<C: VoxelWorldConfig>(
                     *drop += by * stands_for;
                 }
             }
-            None if voxel.is_solid() => break false,
+            None if voxel.is_solid() => break ColumnWalk::Settled(None),
             None => {}
         }
     };
     counters.walks.fetch_add(1, Ordering::Relaxed);
     counters.lookups.fetch_add(made, Ordering::Relaxed);
-    open.then_some(drops)
+    walk
 }
 
 /// Returns the direct sky that `drops`, the levels red, green and blue sky

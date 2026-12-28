@@ -15,20 +15,35 @@ use crate::{
 /// Every chunk holding the same voxels shares one `GroupMeshes`. Its chunks
 /// draw the same handles in every face group but one: a blended mesh that
 /// resorts, which each chunk copies at its first sort.
+///
+/// The meshes note the materials they drew in material slot 0 for want of a
+/// slot, by their hashes, so a world that gives one of them a slot remeshes
+/// only the chunks that show it. Chunks share meshes only under one version
+/// of the material table, under which every material keeps its slot.
 #[derive(Debug)]
 pub(crate) struct GroupMeshes(
     Vec<(FaceGroup, Handle<Mesh>)>,
     Option<Arc<BlendedTriangles>>,
+    Box<[u64]>,
 );
 
 impl GroupMeshes {
     /// Returns the meshes of each group in `meshes`, where `blended` holds the
-    /// triangles of the blended mesh when that mesh resorts.
+    /// triangles of the blended mesh when that mesh resorts, and
+    /// `missing_slots` the hashes of the materials drawn in slot 0 for want of
+    /// a slot.
     pub fn new(
         meshes: Vec<(FaceGroup, Handle<Mesh>)>,
         blended: Option<Arc<BlendedTriangles>>,
+        missing_slots: Box<[u64]>,
     ) -> Self {
-        Self(meshes, blended)
+        Self(meshes, blended, missing_slots)
+    }
+
+    /// Returns whether the meshes drew any material of `materials`, by their
+    /// hashes, in slot 0 for want of a slot.
+    pub fn lack_slots_of(&self, materials: &[u64]) -> bool {
+        self.2.iter().any(|material| materials.contains(material))
     }
 
     /// Returns the triangles of the blended mesh when that mesh resorts.
@@ -60,9 +75,8 @@ pub(crate) struct MeshRef(pub Arc<GroupMeshes>);
 
 pub(crate) type WeakMeshMap = WeakValueHashMap<u64, Weak<GroupMeshes>>;
 
-// TODO: Refactor this out of MeshCache. This is a bit of an afterthough, since user bundles are added via
-// the meshing delegate function, which only runs if there's no chached mesh for the chunk. Hence the need
-// to cache the user bundle here as well.
+// The meshing delegate supplies the user bundle only on a cache miss.
+// A cached mesh therefore needs its matching bundle.
 type UserBundleMap<UB> = HashMap<u64, UB>;
 
 /// MeshCache uses a weak map to keep track of mesh handles generated for a certain configuration of voxels.

@@ -69,7 +69,7 @@ struct DrawWorld {
     leaves: Option<Translucency>,
     glass: Option<Translucency>,
     tint: Option<Translucency>,
-    look: TranslucentLook,
+    rendering: MaterialRenderSettings,
     camera: Vec3,
     /// While set, meshing the chunk at this position waits.
     hold: Option<(IVec3, Arc<AtomicBool>)>,
@@ -85,7 +85,7 @@ impl Default for DrawWorld {
             leaves: Some(Translucency::cutout()),
             glass: Some(Translucency::blended()),
             tint: Some(Translucency::multiplied()),
-            look: TranslucentLook::default(),
+            rendering: MaterialRenderSettings::default(),
             camera: Vec3::splat(10.0),
             hold: None,
             threads: usize::MAX,
@@ -111,9 +111,9 @@ impl VoxelWorldConfig for DrawWorld {
         self.threads
     }
 
-    fn voxel_lookup_delegate(&self) -> VoxelLookupDelegate<Self::MaterialIndex> {
+    fn generator(&self) -> impl VoxelWorldGenerator<Self::MaterialIndex> {
         let voxels = self.voxels;
-        Box::new(move |_, _, _| Box::new(move |position, _| voxels(position)))
+        generator_fn(move |_key| voxels)
     }
 
     fn chunk_meshing_delegate(
@@ -150,8 +150,8 @@ impl VoxelWorldConfig for DrawWorld {
         .collect()
     }
 
-    fn translucent_look(&self) -> TranslucentLook {
-        self.look.clone()
+    fn material_render_settings(&self) -> MaterialRenderSettings {
+        self.rendering.clone()
     }
 
     #[cfg(feature = "light_propagation")]
@@ -341,7 +341,7 @@ fn a_change_of_faces_ambient_occlusion_or_blended_order_remeshes() {
             world.glass = Some(Translucency::blended().with_takes_ao(false));
         }),
         ("blended order", |world| {
-            world.look.blended_order = BlendedOrder::Fixed;
+            world.rendering.blended_order = BlendedOrder::Fixed;
         }),
     ];
     for (what, make) in changes {
@@ -396,9 +396,9 @@ fn a_change_of_blended_order_that_draws_nothing_differently_remeshes_nothing() {
     // Without a device that runs order-independent transparency, blended
     // faces sort under it as under the sorted order.
     let no_oit: Change = |world| {
-        world.look.blended_order = BlendedOrder::OrderIndependent;
+        world.rendering.blended_order = BlendedOrder::OrderIndependent;
     };
-    let fixed: Change = |world| world.look.blended_order = BlendedOrder::Fixed;
+    let fixed: Change = |world| world.rendering.blended_order = BlendedOrder::Fixed;
     for (what, world, make) in [
         (
             "asking for OIT the device can't run",
@@ -799,7 +799,7 @@ mod lit {
         let start = frame(&app);
 
         change(&mut app, |world| {
-            world.light.as_mut().unwrap().look.tinted_reflections = false;
+            world.light.as_mut().unwrap().rendering.tinted_reflections = false;
         });
         for _ in 0..5 {
             app.update();

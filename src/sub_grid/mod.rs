@@ -45,7 +45,7 @@
 //! [`max_active_chunk_threads`](crate::prelude::VoxelWorldConfig::max_active_chunk_threads)
 //! of the world together with its own chunks. The cost of a commit grows with
 //! the chunks its edits reach, not with the size of the sub-grid. Moving the
-//! camera never retires these chunks, and [`VoxelWorld::regenerate_chunks`]
+//! camera never retires these chunks, and [`VoxelWorld::set_generator`]
 //! leaves them alone.
 //!
 //! # Light
@@ -208,6 +208,7 @@ use crate::{
     chunk_map::{ChunkMap, ChunkMapRemoveBuffer},
     configuration::VoxelWorldConfig,
     edits::{EditDelta, EditGap},
+    generator::SharedGenerator,
     grid::{GridId, GridIds, GridKey},
     voxel::WorldVoxel,
     voxel_edits::{chunks_including_box, EditedBox, VoxelEditReader, VoxelEdits},
@@ -663,7 +664,7 @@ pub struct GridVoxels<'a, C: VoxelWorldConfig> {
     chunk_map: &'a ChunkMap<C, C::MaterialIndex>,
     chunk_index: &'a ChunkIndex<C>,
     chunk_states: &'a Query<'a, 'a, &'static ChunkStateOf<C>>,
-    configuration: &'a Arc<C>,
+    generator: &'a SharedGenerator<C::MaterialIndex>,
     /// The world's light, in a world with light propagation.
     #[cfg(feature = "light_propagation")]
     light: Option<crate::light::LightReads<'a, C>>,
@@ -681,7 +682,7 @@ impl<'a, C: VoxelWorldConfig> GridVoxels<'a, C> {
         chunk_map: &'a ChunkMap<C, C::MaterialIndex>,
         chunk_index: &'a ChunkIndex<C>,
         chunk_states: &'a Query<'a, 'a, &'static ChunkStateOf<C>>,
-        configuration: &'a Arc<C>,
+        generator: &'a SharedGenerator<C::MaterialIndex>,
     ) -> Option<Self> {
         let target = match grid {
             Grid::World => Target::World,
@@ -695,7 +696,7 @@ impl<'a, C: VoxelWorldConfig> GridVoxels<'a, C> {
             chunk_map,
             chunk_index,
             chunk_states,
-            configuration,
+            generator,
             #[cfg(feature = "light_propagation")]
             light: None,
             target,
@@ -762,7 +763,7 @@ impl<'a, C: VoxelWorldConfig> GridVoxels<'a, C> {
             Target::World => voxel_at(
                 &self.edits.reader(),
                 &self.chunk_map.get_map(),
-                self.configuration.as_ref(),
+                self.generator.as_ref(),
                 position,
             ),
             Target::SubGrid { grid, .. } => {
@@ -783,9 +784,9 @@ impl<'a, C: VoxelWorldConfig> GridVoxels<'a, C> {
             Target::World => {
                 let edits = self.edits.reader();
                 let chunk_map = self.chunk_map.get_map();
-                let configuration = self.configuration.clone();
+                let generator = self.generator.clone();
                 Arc::new(move |position| {
-                    voxel_at(&edits, &chunk_map, configuration.as_ref(), position)
+                    voxel_at(&edits, &chunk_map, generator.as_ref(), position)
                 })
             }
             Target::SubGrid { grid, .. } => {
@@ -908,7 +909,7 @@ impl<'a, C: VoxelWorldConfig> GridVoxels<'a, C> {
                 &self.chunk_map.get_read_lock(),
                 light.work,
                 light.route,
-                self.configuration.as_ref(),
+                self.generator,
                 self.edits,
                 position,
             )

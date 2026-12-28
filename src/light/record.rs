@@ -55,6 +55,7 @@ use bevy::platform::collections::HashMap;
 use bevy::prelude::*;
 
 use super::fill::PositionCells;
+use super::invalidation::Touched;
 use super::sky::{Columns, Filtered, PerColumn};
 use crate::translucency::LightFilter;
 
@@ -378,8 +379,8 @@ pub(crate) struct SkyRecord {
     clock: u64,
     bytes: usize,
     cap: usize,
-    /// Changes whenever the record is emptied, so work that read the record
-    /// before can tell.
+    /// Changes whenever the record forgets positions whose voxels changed,
+    /// or is emptied, so work that read the record before can tell.
     generation: u64,
     /// Entries forgotten to stay within the cap.
     pub evictions: u64,
@@ -388,10 +389,12 @@ pub(crate) struct SkyRecord {
     /// The bytes of the world's sky fill field, counted against the cap.
     field_bytes: usize,
     /// With sky fill on, the positions whose cells were recorded since
-    /// [`take_noted`](Self::take_noted), and those forgotten since
-    /// [`take_forgotten`](Self::take_forgotten).
+    /// [`take_noted`](Self::take_noted), those forgotten since
+    /// [`take_forgotten`](Self::take_forgotten), and those forgotten because
+    /// their voxels changed since [`take_changed`](Self::take_changed).
     noted: Vec<IVec3>,
     forgotten: Vec<IVec3>,
+    changed: Vec<IVec3>,
 }
 
 impl SkyRecord {
@@ -409,6 +412,7 @@ impl SkyRecord {
             field_bytes: 0,
             noted: Vec::new(),
             forgotten: Vec::new(),
+            changed: Vec::new(),
         }
     }
 
@@ -429,6 +433,7 @@ impl SkyRecord {
             }
             self.noted.clear();
             self.forgotten.clear();
+            self.changed.clear();
             self.field_bytes = 0;
         }
     }
@@ -479,6 +484,13 @@ impl SkyRecord {
     /// The positions whose entries were forgotten since this was last called.
     pub fn take_forgotten(&mut self) -> Vec<IVec3> {
         std::mem::take(&mut self.forgotten)
+    }
+
+    /// The positions whose entries [`forget_changed`](Self::forget_changed)
+    /// forgot since this was last called. Unlike a position forgotten to
+    /// stay within the cap, each is worth reading again.
+    pub fn take_changed(&mut self) -> Vec<IVec3> {
+        std::mem::take(&mut self.changed)
     }
 
     pub fn generation(&self) -> u64 {
@@ -547,6 +559,13 @@ impl SkyRecord {
         self.evict_past_cap();
     }
 
+    /// Forgets the mask of `position`, as when the voxels there can't be
+    /// read. Work that read the position before stays current only while its
+    /// edit stamp does.
+    pub fn forget(&mut self, position: IVec3) {
+        self.remove(position);
+    }
+
     /// Holds at most `cap` bytes from now on, forgetting the least recently
     /// used positions past it.
     pub fn set_cap(&mut self, cap: usize) {
@@ -603,6 +622,34 @@ impl SkyRecord {
         self.generation += 1;
     }
 
+    /// Forgets every position of `touched`, whose voxels the generator
+    /// changed, and makes the masks of work that read the record before
+    /// stale, as after an invalidation.
+    ///
+    /// Its cost grows with the positions of `touched` or with those of the
+    /// record, whichever are fewer.
+    pub fn forget_changed(&mut self, touched: &Touched) {
+        let positions: Vec<IVec3> = if touched.count() <= self.entries.len() as u64 {
+            touched
+                .positions()
+                .filter(|position| self.entries.contains_key(position))
+                .collect()
+        } else {
+            self.entries
+                .keys()
+                .copied()
+                .filter(|position| touched.contains(*position))
+                .collect()
+        };
+        for position in positions {
+            if self.take_entry(position) {
+                self.changed.push(position);
+            }
+        }
+        self.compact();
+        self.generation += 1;
+    }
+
     /// Forgets every position, and makes the masks of work that read the
     /// record before stale, as after the world's lookups change.
     pub fn clear(&mut self) {
@@ -636,13 +683,21 @@ impl SkyRecord {
     }
 
     fn remove(&mut self, position: IVec3) {
-        if let Some(entry) = self.entries.remove(&position) {
-            self.bytes -= entry.mask.bytes() + entry.filters.bytes();
-            if entry.cells.is_some() {
-                self.bytes -= CELL_BYTES;
-                self.forgotten.push(position);
-            }
+        if self.take_entry(position) {
+            self.forgotten.push(position);
         }
+    }
+
+    /// Drops the entry of `position`, and returns whether it held cells.
+    fn take_entry(&mut self, position: IVec3) -> bool {
+        let Some(entry) = self.entries.remove(&position) else {
+            return false;
+        };
+        self.bytes -= entry.mask.bytes() + entry.filters.bytes();
+        if entry.cells.is_some() {
+            self.bytes -= CELL_BYTES;
+        }
+        entry.cells.is_some()
     }
 
     /// Drops the eviction order's skipped places once they outnumber the

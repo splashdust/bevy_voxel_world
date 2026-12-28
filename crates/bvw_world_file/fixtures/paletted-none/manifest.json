@@ -1,0 +1,10 @@
+{
+  "format_version": 1,
+  "writer": "bvw 0.19.3",
+  "hash_algorithm": "blake3",
+  "region_edge": 128,
+  "sections": [
+    { "id": 1, "kind": "bvw:materials", "encoding": "application/json", "compression": "none", "required": true, "part": { "hash": "595a5448919c4e9e7f0d2a9aa3c8bace90bf3b6df0e41f2796606c01f75a05e0", "size": 65 } },
+    { "id": 2, "kind": "bvw:voxels", "encoding": "bvw:paletted", "compression": "none", "required": true, "keys": "region", "index": { "layout": "flat", "hash": "751d4d0dbec6c055ca77d2d30a38f60006d3d59a8ec558bbde1401387aba21be", "size": 126 } }
+  ]
+}

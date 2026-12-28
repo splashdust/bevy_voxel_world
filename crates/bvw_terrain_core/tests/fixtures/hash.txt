@@ -1,0 +1,117 @@
+# Golden fixture hash of bvw_terrain_core, for algorithm version 0.
+#
+# Each entry is the blake3 hash of its values' bits, then the values, one a
+# line. The tests check the hashes. Run natively with BVW_TERRAIN_BLESS=1, they
+# rewrite this file: see the crate's docs.
+
+entry hash(0, 0)
+blake3 03d805cd416c6d2d184779ec4eaa6501c7328b601e310e48985407dc157a1c41
+0xe220a8397b1dcdaf
+
+entry hash(0, 1)
+blake3 5d5cc5a7cf96d133c243c1a460578cf7e99aa7b32913ce1798a0f23181ba91f5
+0x2095214bec527c99
+
+entry hash(0, -1)
+blake3 07595bdfacaddb30357004e7bc8d5c1bbc685e4ba07d7ff6a17204efa0195b61
+0x8532bbb248c8ee3b
+
+entry hash(1, 0)
+blake3 ac1b59f4770c7b6959e27ba02b30ade790f7d67a9969ed24be1ca892c74d355a
+0x910a2dec89025cc1
+
+entry hash(u64::MAX, i32::MIN)
+blake3 6db5d981bd8660df2c3ed25fc7f52b49469060755cf1c965d81bcff06bfc65da
+0xbde8880ac2e9179b
+
+entry hash(0, i64::MIN)
+blake3 0ce9af5ff088df654437badc39e93fc1b78056799800c0917df631cbbb0394af
+0x481ec0a212a9f3db
+
+entry hash(0, u64::MAX)
+blake3 07595bdfacaddb30357004e7bc8d5c1bbc685e4ba07d7ff6a17204efa0195b61
+0x8532bbb248c8ee3b
+
+entry hash(hash(hash(42, -7), 2147483647), -2147483648)
+blake3 23cf9cf7643dc15f5e6b1a86639499a7f065e1b5dbc73775ce0a1c72783b757f
+0x49f7156558a2c919
+
+entry noise field "Continents": effective seed, then derived 0 to 3
+blake3 2106ab334885e7f784ee1d583fbf03fcfd3c7cc346aeda7f66975b89cf4bd34e
+0x37f433a50e08f02b
+0xa0a989a63452ebd0
+0xe918500086e6f231
+0x69c30870c91ac7a0
+0x76130828fab9f977
+
+entry noise field "Mountains": effective seed, then derived 0 to 3
+blake3 412070eb31eff1694d7c5e31edc7f26d3c7f6b3194730aa0d2f773a8756fa299
+0xba3e99ad2b4bee90
+0x4d4872fd4bff345d
+0x235d4ae2ac9ad6b7
+0x58d4018d7de195b0
+0x1ee7654ef5eccc11
+
+entry noise field "Hills": effective seed, then derived 0 to 3
+blake3 4714213f9cd1dd42febb07f73e5725f2bc6b6e908c5b7dd00c40b74d7dd5a2df
+0x2c4eead048cbd9b8
+0xd07fda31f5324673
+0x230a48c24dd3ccf2
+0xc79d966f5fb0b666
+0x21603ceda81430f0
+
+entry noise field "Snowline": effective seed, then derived 0 to 3
+blake3 1f5b01e879c17c5b6bc18ffa70c8b5db9ff67d4f18e5059c3cf7a759ddc4dae1
+0xc78d20276278531a
+0xedba17d787257b73
+0x13df3386b8e4fd6c
+0xb36f5c048f9ea685
+0xe351b7fc47845a0d
+
+entry cue map "Sketch": effective seed, then derived 0 to 3
+blake3 78fb19bbe5a54732df36e91b8e32cdaf2160660b6d44f41dce8df7709384e2c2
+0x3cdf77c7f4404231
+0x570f033b2d73f651
+0x523faf5f33c79705
+0xd51def7a46a1ae77
+0x2488cb3a9c7ad844
+
+entry cue map "Snow": effective seed, then derived 0 to 3
+blake3 7a0c4b2ae10d3f50eeb631c5326c27a72eabf3117c5e14a04475dcf67c214000
+0xaba7c9825fcc0a57
+0x639522be46376e5f
+0x330c2728e2b9f6aa
+0xf0f35abdea225096
+0x1d2a74363ecd00ad
+
+entry erosion step "Erosion": effective seed, then derived 0 to 3
+blake3 83db06f14ef95e46adc0b1a3a4d4c163f64d79a20e61051c48bc3115d6418278
+0x87f8a7d0ce4f864c
+0xfda8bf8d6676c6bf
+0x1bf4be5078b0c1fd
+0x3cfc0b063243ce58
+0xb7f7b1f676138872
+
+entry cave carver "Caverns": effective seed, then derived 0 to 3
+blake3 12029509a49ddb72a8639015b4fc215b17ef83c9041c88007a922fdc7aca4f25
+0xc7055dd44b0725c3
+0xd3d18818b0100547
+0x53cfcc025bdeadcb
+0x76f1c5369873f9c2
+0x7b0b4e97190e667b
+
+entry cave carver "Tunnels": effective seed, then derived 0 to 3
+blake3 eccc9e86474df5eb67b8e5564449d6905a687ba8772d3355fffcdcda83c98d27
+0x8f6e6b589953a84b
+0xcbd6c48e13780515
+0x8c1aef8eda8823c7
+0xa9b98efa5b890f68
+0x8cfa7f5a3051187a
+
+entry cave carver "Fissures": effective seed, then derived 0 to 3
+blake3 a51f844d3d0c3e594e7671bb54231365ee150af4a71206859e11dceac6582219
+0x8de84371a1dab884
+0x188ddfdd5c132640
+0x76cba505a69f5099
+0x42d8088ae2401d97
+0xa6f7bc8fb7a35739

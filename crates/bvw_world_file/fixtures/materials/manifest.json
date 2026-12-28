@@ -1,0 +1,9 @@
+{
+  "format_version": 1,
+  "writer": "bvw 0.19.3",
+  "hash_algorithm": "blake3",
+  "region_edge": 128,
+  "sections": [
+    { "id": 1, "kind": "bvw:materials", "encoding": "application/json", "compression": "none", "required": true, "part": { "hash": "3520a0e7c773813e56b41211242fb1887cc26ab418989425f1777db512677be4", "size": 126 } }
+  ]
+}

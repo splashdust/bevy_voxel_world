@@ -144,7 +144,7 @@ pub(super) fn lamps_behind_glass(p: IVec3) -> WorldVoxel {
 }
 
 /// [`lamps_behind_glass`] with air in place of the clear glass.
-fn lamps_behind_an_opening(p: IVec3) -> WorldVoxel {
+pub(super) fn lamps_behind_an_opening(p: IVec3) -> WorldVoxel {
     match lamps_behind_glass(p) {
         WorldVoxel::Solid(GLASS) => WorldVoxel::Air,
         voxel => voxel,
@@ -152,7 +152,7 @@ fn lamps_behind_an_opening(p: IVec3) -> WorldVoxel {
 }
 
 /// [`hall`] with stone in place of its glass.
-fn walled_hall(p: IVec3) -> WorldVoxel {
+pub(super) fn walled_hall(p: IVec3) -> WorldVoxel {
     match hall(p) {
         WorldVoxel::Solid(GLASS | DIM_GLASS) => WorldVoxel::Solid(STONE),
         voxel => voxel,
@@ -686,18 +686,18 @@ fn canopy_at(p: IVec3, low: i32) -> WorldVoxel {
 }
 
 /// [`canopy_at`] with its leaves from y = 20, in the chunk of the ground.
-fn low_canopy(p: IVec3) -> WorldVoxel {
+pub(super) fn low_canopy(p: IVec3) -> WorldVoxel {
     canopy_at(p, 20)
 }
 
 /// [`canopy_at`] with its leaves from y = 62, across the top of the chunks
 /// above the ground.
-fn tall_canopy(p: IVec3) -> WorldVoxel {
+pub(super) fn tall_canopy(p: IVec3) -> WorldVoxel {
     canopy_at(p, 62)
 }
 
 /// [`low_canopy`] without its leaves.
-fn bare_trunk(p: IVec3) -> WorldVoxel {
+pub(super) fn bare_trunk(p: IVec3) -> WorldVoxel {
     match low_canopy(p) {
         WorldVoxel::Solid(LEAVES) => WorldVoxel::Air,
         voxel => voxel,

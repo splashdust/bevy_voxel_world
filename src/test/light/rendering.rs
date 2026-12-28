@@ -1,5 +1,6 @@
-//! Tests of a lit world's look: the level curves, and changing the look while
-//! the world runs.
+//! Tests of light rendering
+//!
+//! This module tests level curves and changes to render settings at runtime.
 
 use std::sync::Arc;
 
@@ -8,7 +9,7 @@ use bevy::prelude::*;
 
 use super::super::{chunk_materials, chunk_status, update_until, DefaultVoxelMaterial};
 use super::voxel_light::{app, LampWorld, LAMP, STONE};
-use crate::light::material::LookUniform;
+use crate::light::material::LightRenderUniform;
 use crate::light_bench::light_stats;
 use crate::prelude::*;
 use crate::rendering::VoxelWorldMaterial;
@@ -75,9 +76,12 @@ fn exponential_to_black_fades_from_1_at_level_15_to_black_at_level_1() {
 
 #[test]
 fn the_default_voxel_falloff_fades_to_black_and_the_sky_falloff_keeps_its_step() {
-    let look = LightLook::default();
-    assert_eq!(look.voxel_falloff, LevelCurve::exponential_to_black(0.7));
-    assert_eq!(look.sky_falloff, LevelCurve::exponential(0.7));
+    let rendering = LightRenderSettings::default();
+    assert_eq!(
+        rendering.voxel_falloff,
+        LevelCurve::exponential_to_black(0.7)
+    );
+    assert_eq!(rendering.sky_falloff, LevelCurve::exponential(0.7));
 }
 
 #[test]
@@ -95,7 +99,7 @@ fn a_level_curves_entry_0_reads_0_whatever_the_table_says() {
 
 /// A stone floor at y = 0 with a lamp on it in the chunk at the origin, so
 /// that chunk takes a slot.
-fn floor_with_lamp(look: LightLook) -> LampWorld {
+fn floor_with_lamp(rendering: LightRenderSettings) -> LampWorld {
     LampWorld {
         scene: Arc::new(|position| {
             if position == IVec3::new(16, 1, 16) {
@@ -108,7 +112,7 @@ fn floor_with_lamp(look: LightLook) -> LampWorld {
         }),
         light: Some(LightPropagation {
             sky_fill: None,
-            look,
+            rendering,
             ..default()
         }),
         ..default()
@@ -169,29 +173,29 @@ fn light_is_settled(app: &mut App) -> bool {
         .unwrap()
 }
 
-/// The look uniform of the material on the world's chunks.
-fn chunk_look(app: &mut App) -> LookUniform {
+/// Returns the light render uniform shared by the chunks.
+fn chunk_rendering(app: &mut App) -> LightRenderUniform {
     let handles = chunk_materials::<LampWorld, LitMaterial>(app);
     let materials = app.world().resource::<Assets<LitMaterial>>();
-    let looks: Vec<LookUniform> = handles
+    let uniforms: Vec<LightRenderUniform> = handles
         .iter()
-        .map(|handle| *materials.get(handle).unwrap().extension.look())
+        .map(|handle| *materials.get(handle).unwrap().extension.rendering())
         .collect();
-    assert!(looks.windows(2).all(|pair| pair[0] == pair[1]));
-    looks[0]
+    assert!(uniforms.windows(2).all(|pair| pair[0] == pair[1]));
+    uniforms[0]
 }
 
-/// Sets the look the world's config returns, through `ResMut` as a game's
+/// Sets the render settings the config returns, through `ResMut` as a game's
 /// system would.
-fn set_look(app: &mut App, look: LightLook) {
+fn set_rendering(app: &mut App, rendering: LightRenderSettings) {
     app.world_mut()
         .run_system_once(move |mut world: ResMut<LampWorld>| {
-            world.light.as_mut().unwrap().look = look.clone();
+            world.light.as_mut().unwrap().rendering = rendering.clone();
         })
         .unwrap();
 }
 
-/// What a look change mustn't touch: relights, solves and slot writes.
+/// Returns the work counts that must stay constant when rendering changes.
 fn work_done(app: &App) -> [u64; 6] {
     let stats = light_stats::<LampWorld>(app.world()).unwrap();
     [
@@ -205,43 +209,43 @@ fn work_done(app: &App) -> [u64; 6] {
 }
 
 #[test]
-fn changing_any_look_setting_starts_no_relight_and_light_is_settled_stays_true() {
-    let mut app = settled(floor_with_lamp(LightLook::default()));
-    assert_eq!(chunk_look(&mut app).voxel_brightness, 1000.0);
-    assert_eq!(chunk_look(&mut app).tinted_reflections, 1);
+fn changing_any_render_setting_starts_no_relight_and_light_is_settled_stays_true() {
+    let mut app = settled(floor_with_lamp(LightRenderSettings::default()));
+    assert_eq!(chunk_rendering(&mut app).voxel_brightness, 1000.0);
+    assert_eq!(chunk_rendering(&mut app).tinted_reflections, 1);
 
-    let changes: [fn(&mut LightLook); 12] = [
-        |look| look.smoothing = LightSmoothing::Stepped,
-        |look| look.sky_falloff = LevelCurve::linear(),
-        |look| look.voxel_falloff = LevelCurve::gamma(2.2),
-        |look| look.voxel_falloff = LevelCurve::exponential_to_black(0.8),
-        |look| look.sun = SunGate::ByLevel(LevelCurve::linear()),
-        |look| look.voxel_brightness = 250.0,
-        |look| look.emissive_glow = 2.0,
-        |look| look.ao = LightAo::BaseColor,
-        |look| look.ao = LightAo::Off,
-        |look| look.minimum_brightness = 0.05,
-        |look| look.tinted_glow = true,
-        |look| look.tinted_reflections = false,
+    let changes: [fn(&mut LightRenderSettings); 12] = [
+        |rendering| rendering.smoothing = LightSmoothing::Stepped,
+        |rendering| rendering.sky_falloff = LevelCurve::linear(),
+        |rendering| rendering.voxel_falloff = LevelCurve::gamma(2.2),
+        |rendering| rendering.voxel_falloff = LevelCurve::exponential_to_black(0.8),
+        |rendering| rendering.sun = SunGate::ByLevel(LevelCurve::linear()),
+        |rendering| rendering.voxel_brightness = 250.0,
+        |rendering| rendering.emissive_glow = 2.0,
+        |rendering| rendering.ao = LightAo::BaseColor,
+        |rendering| rendering.ao = LightAo::Off,
+        |rendering| rendering.minimum_brightness = 0.05,
+        |rendering| rendering.tinted_glow = true,
+        |rendering| rendering.tinted_reflections = false,
     ];
-    let mut look = LightLook::default();
+    let mut rendering = LightRenderSettings::default();
     for (index, change) in changes.iter().enumerate() {
         let before = work_done(&app);
-        change(&mut look);
-        set_look(&mut app, look.clone());
+        change(&mut rendering);
+        set_rendering(&mut app, rendering.clone());
         app.update();
 
-        let expected = LookUniform::new(&LightPropagation {
+        let expected = LightRenderUniform::new(&LightPropagation {
             sky_fill: None,
-            look: look.clone(),
+            rendering: rendering.clone(),
             ..default()
         });
-        assert_eq!(chunk_look(&mut app), expected, "change {index}");
+        assert_eq!(chunk_rendering(&mut app), expected, "change {index}");
         assert!(light_is_settled(&mut app), "change {index}");
         assert_eq!(work_done(&app), before, "change {index}");
     }
 
-    let uniform = chunk_look(&mut app);
+    let uniform = chunk_rendering(&mut app);
     assert_eq!(uniform.smoothed, 0);
     assert_eq!(uniform.sun_step, 0.0);
     assert_eq!(uniform.voxel_brightness, 250.0);
@@ -262,13 +266,13 @@ fn changing_any_look_setting_starts_no_relight_and_light_is_settled_stays_true()
 }
 
 #[test]
-fn out_of_range_look_values_clamp() {
+fn out_of_range_rendering_values_clamp() {
     let mut curve = [1.0; 16];
     curve[3] = -1.0;
     curve[4] = f32::NAN;
     let mut sun = [0.5; 16];
     sun[15] = 3.0;
-    let out_of_range = LightLook {
+    let out_of_range = LightRenderSettings {
         sky_falloff: LevelCurve::from_table(curve),
         voxel_falloff: LevelCurve::from_table(curve),
         sun: SunGate::ByLevel(LevelCurve::from_table(sun)),
@@ -277,7 +281,7 @@ fn out_of_range_look_values_clamp() {
         minimum_brightness: -1.0,
         ..default()
     };
-    let check = |uniform: LookUniform| {
+    let check = |uniform: LightRenderUniform| {
         for table in [uniform.sky_falloff, uniform.voxel_falloff] {
             assert_eq!(table[0].w, 0.0);
             assert_eq!(table[1].x, 0.0);
@@ -292,11 +296,11 @@ fn out_of_range_look_values_clamp() {
 
     // From the start.
     let mut app = settled(floor_with_lamp(out_of_range.clone()));
-    check(chunk_look(&mut app));
+    check(chunk_rendering(&mut app));
 
     // And changed to while running.
-    let mut app = settled(floor_with_lamp(LightLook::default()));
-    set_look(&mut app, out_of_range);
+    let mut app = settled(floor_with_lamp(LightRenderSettings::default()));
+    set_rendering(&mut app, out_of_range);
     app.update();
-    check(chunk_look(&mut app));
+    check(chunk_rendering(&mut app));
 }

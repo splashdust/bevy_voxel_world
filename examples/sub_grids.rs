@@ -98,8 +98,8 @@ impl VoxelWorldConfig for PillarsWorld {
     type MaterialIndex = u8;
     type ChunkUserBundle = ();
 
-    fn voxel_lookup_delegate(&self) -> VoxelLookupDelegate<u8> {
-        Box::new(|_, _, _| Box::new(|position, _| scene_voxel(position)))
+    fn generator(&self) -> impl VoxelWorldGenerator<u8> {
+        generator_fn(|_key| scene_voxel)
     }
 
     // The scene is small, so a few chunks around the camera hold all of it.
@@ -138,7 +138,7 @@ impl VoxelWorldConfig for PillarsWorld {
             // column that is open up to there.
             sky: Sky::Ceiling { y: 32 },
             // Brighter lamps than the default, so they show in the evening.
-            look: LightLook {
+            rendering: LightRenderSettings {
                 voxel_brightness: 5000.0,
                 ..default()
             },

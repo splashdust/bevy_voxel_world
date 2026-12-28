@@ -1,0 +1,331 @@
+{
+  "base_height": 3.0,
+  "base_material": 0,
+  "cave_carvers": [],
+  "fill": "none",
+  "fill_height": -60.0,
+  "fill_margin": 48.0,
+  "material_rules": [
+    {
+      "conditions": [
+        {
+          "condition": "range",
+          "from": {
+            "input": "00000000-0000-0000-0000-000000000066",
+            "points": [
+              {
+                "input": -1.0,
+                "value": -0.5
+              },
+              {
+                "input": 1.0,
+                "value": 0.5
+              }
+            ],
+            "repeat": false
+          },
+          "input": "00000000-0000-0000-0000-000000000067",
+          "to": null
+        }
+      ],
+      "enabled": true,
+      "key": "00000000-0000-0000-0000-00000000012d",
+      "material": 10,
+      "name": "Rule 301"
+    }
+  ],
+  "noise_fields": [
+    {
+      "feature_size": 500.0,
+      "key": "00000000-0000-0000-0000-000000000065",
+      "lacunarity": 2.0,
+      "name": "Field 101",
+      "octaves": 4,
+      "roughness": 0.5,
+      "seed": 1101,
+      "slope_smoothing": 0.0,
+      "steerings": [],
+      "style": "fbm",
+      "valley_smoothing": 0.0,
+      "warp_octaves": 2,
+      "warp_size": 300.0,
+      "warp_strength": 40.0
+    },
+    {
+      "feature_size": 220.0,
+      "key": "00000000-0000-0000-0000-000000000066",
+      "lacunarity": 2.0,
+      "name": "Field 102",
+      "octaves": 3,
+      "roughness": {
+        "input": "00000000-0000-0000-0000-000000000065",
+        "points": [
+          {
+            "input": -0.5,
+            "value": 0.35
+          },
+          {
+            "input": 0.5,
+            "value": 0.6
+          }
+        ],
+        "repeat": false
+      },
+      "seed": 1102,
+      "slope_smoothing": 0.7,
+      "steerings": [],
+      "style": "ridged",
+      "valley_smoothing": 0.5,
+      "warp_octaves": 2,
+      "warp_size": 50.0,
+      "warp_strength": 0.0
+    },
+    {
+      "feature_size": 90.0,
+      "key": "00000000-0000-0000-0000-000000000067",
+      "lacunarity": 2.0,
+      "name": "Field 103",
+      "octaves": 2,
+      "roughness": 0.5,
+      "seed": 1103,
+      "slope_smoothing": 0.0,
+      "steerings": [],
+      "style": "billow",
+      "valley_smoothing": 0.0,
+      "warp_octaves": 2,
+      "warp_size": 50.0,
+      "warp_strength": 0.0
+    }
+  ],
+  "painted_maps": [],
+  "rectangle": {
+    "from": {
+      "x": -2147483000,
+      "z": -100013
+    },
+    "to": {
+      "x": 2147483100,
+      "z": 2147483648
+    }
+  },
+  "sea_level": 0.0,
+  "seed": "0123456789abcdef",
+  "soil_layers": [],
+  "stack": [
+    {
+      "blend": "add",
+      "enabled": true,
+      "entry": "noise_layer",
+      "height": {
+        "input": "00000000-0000-0000-0000-000000000065",
+        "points": [
+          {
+            "input": -1.0,
+            "value": -20.0
+          },
+          {
+            "input": 0.0,
+            "value": 5.0
+          },
+          {
+            "input": 1.0,
+            "value": 40.0
+          }
+        ],
+        "repeat": false
+      },
+      "key": "00000000-0000-0000-0000-0000000000c9",
+      "name": "Layer 201",
+      "opacity": 1.0,
+      "smoothness": 0.0
+    },
+    {
+      "blend": "max",
+      "enabled": true,
+      "entry": "noise_layer",
+      "height": {
+        "input": "00000000-0000-0000-0000-000000000066",
+        "points": [
+          {
+            "input": -1.0,
+            "value": 0.0
+          },
+          {
+            "input": 0.3,
+            "value": 30.0
+          },
+          {
+            "input": 1.0,
+            "value": {
+              "input": "00000000-0000-0000-0000-000000000065",
+              "points": [
+                {
+                  "input": -1.0,
+                  "value": 60.0
+                },
+                {
+                  "input": 1.0,
+                  "value": 140.0
+                }
+              ],
+              "repeat": false
+            }
+          }
+        ],
+        "repeat": false
+      },
+      "key": "00000000-0000-0000-0000-0000000000ca",
+      "name": "Layer 202",
+      "opacity": {
+        "input": "00000000-0000-0000-0000-000000000065",
+        "points": [
+          {
+            "input": -0.5,
+            "value": 0.0
+          },
+          {
+            "input": 0.5,
+            "value": 1.0
+          }
+        ],
+        "repeat": false
+      },
+      "smoothness": {
+        "input": "00000000-0000-0000-0000-000000000067",
+        "points": [
+          {
+            "input": -1.0,
+            "value": 2.0
+          },
+          {
+            "input": 1.0,
+            "value": 10.0
+          }
+        ],
+        "repeat": false
+      }
+    },
+    {
+      "blend": "add",
+      "enabled": false,
+      "entry": "noise_layer",
+      "height": {
+        "input": "00000000-0000-0000-0000-000000000067",
+        "points": [
+          {
+            "input": -1.0,
+            "value": 0.0
+          },
+          {
+            "input": 1.0,
+            "value": 1000.0
+          }
+        ],
+        "repeat": false
+      },
+      "key": "00000000-0000-0000-0000-0000000000cd",
+      "name": "Layer 205",
+      "opacity": 1.0,
+      "smoothness": 0.0
+    },
+    {
+      "blend": "min",
+      "enabled": true,
+      "entry": "noise_layer",
+      "height": {
+        "input": "00000000-0000-0000-0000-000000000067",
+        "points": [
+          {
+            "input": -1.0,
+            "value": -10.0
+          },
+          {
+            "input": 1.0,
+            "value": 80.0
+          }
+        ],
+        "repeat": false
+      },
+      "key": "00000000-0000-0000-0000-0000000000cb",
+      "name": "Layer 203",
+      "opacity": 0.6,
+      "smoothness": 5.0
+    },
+    {
+      "blend": "replace",
+      "enabled": true,
+      "entry": "noise_layer",
+      "height": {
+        "input": "surface_below",
+        "terraces": {
+          "sharpness": {
+            "input": "00000000-0000-0000-0000-000000000067",
+            "points": [
+              {
+                "input": -1.0,
+                "value": 0.3
+              },
+              {
+                "input": 1.0,
+                "value": 0.9
+              }
+            ],
+            "repeat": false
+          },
+          "step_height": 8.0
+        }
+      },
+      "key": "00000000-0000-0000-0000-0000000000cc",
+      "name": "Layer 204",
+      "opacity": 0.7,
+      "smoothness": 0.0
+    },
+    {
+      "blend": "replace",
+      "enabled": true,
+      "entry": "noise_layer",
+      "height": {
+        "input": "surface_below",
+        "points": [
+          {
+            "input": 0.0,
+            "value": 0.0
+          },
+          {
+            "input": 4.0,
+            "value": 1.0
+          },
+          {
+            "input": 10.0,
+            "value": 10.0
+          }
+        ],
+        "repeat": true
+      },
+      "key": "00000000-0000-0000-0000-0000000000ce",
+      "name": "Layer 206",
+      "opacity": 0.3,
+      "smoothness": 0.0
+    }
+  ],
+  "water": {
+    "depth_exponent": 0.4,
+    "enabled": true,
+    "freeboard": 0.5,
+    "lake_min_area": 64.0,
+    "lake_min_depth": 2.0,
+    "material": 20,
+    "max_width": 48.0,
+    "meander": 1.5,
+    "meander_length": 14.0,
+    "meander_slope": 0.02,
+    "min_meander_length": 24.0,
+    "min_width": 1.0,
+    "river_depth": 4.0,
+    "river_start": 20000.0,
+    "river_width": 16.0,
+    "smoothing": 2,
+    "width_exponent": 0.5
+  },
+  "water_guides": []
+}

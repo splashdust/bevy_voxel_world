@@ -1,0 +1,36 @@
+{
+  "materials": [
+    {
+      "id": 1,
+      "name": "grass"
+    },
+    {
+      "id": 2,
+      "name": "dirt"
+    },
+    {
+      "id": 3,
+      "name": "stone"
+    },
+    {
+      "id": 4,
+      "name": "gravel"
+    },
+    {
+      "id": 5,
+      "name": "cobblestone"
+    },
+    {
+      "id": 6,
+      "name": "planks"
+    },
+    {
+      "id": 7,
+      "name": "timber"
+    },
+    {
+      "id": 8,
+      "name": "roof"
+    }
+  ]
+}

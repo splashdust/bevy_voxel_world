@@ -23,6 +23,17 @@ const LAMP_AT: IVec3 = IVec3::new(16, 1, 16);
 /// lamp's light doesn't reach.
 const FLOOR_ONLY: [IVec3; 4] = [IVec3::X, IVec3::NEG_X, IVec3::Z, IVec3::NEG_Z];
 
+/// The chunks of [`FLOOR_ONLY`] with no chunk spawned below them. These chunks
+/// see one sky light level, so they take no slot.
+///
+/// The camera of `spawn_camera` has no render target, so its projection stays
+/// the identity. No plane of that view frustum separates chunks (−1, −1, 0) and
+/// (0, −1, −1) from it, so the streaming policy counts them as in view and
+/// spawns them. They lie below the other two chunks of `FLOOR_ONLY`. The floor
+/// in those two chunks then sees no sky light from below, beside the sky light
+/// from above, so those two chunks take a slot.
+const FLOOR_ONLY_WITH_NOTHING_BELOW: [IVec3; 2] = [IVec3::X, IVec3::Z];
+
 const HAS_SLOT: u32 = 1 << 31;
 
 /// A material of a world's own, with a colour the tests can tell apart.
@@ -73,9 +84,9 @@ impl<const N: u8> VoxelWorldConfig for LampFloor<N> {
         ChunkSpawnStrategy::Close
     }
 
-    fn voxel_lookup_delegate(&self) -> VoxelLookupDelegate<Self::MaterialIndex> {
-        Box::new(|_, _, _| {
-            Box::new(|position, _| {
+    fn generator(&self) -> impl VoxelWorldGenerator<Self::MaterialIndex> {
+        generator_fn(|_| {
+            |position: IVec3| {
                 if position == LAMP_AT {
                     WorldVoxel::Solid(LAMP)
                 } else if position.y == 0 {
@@ -83,7 +94,7 @@ impl<const N: u8> VoxelWorldConfig for LampFloor<N> {
                 } else {
                     WorldVoxel::Air
                 }
-            })
+            }
         })
     }
 
@@ -165,11 +176,10 @@ fn run_until_floor_shown<C: VoxelWorldConfig>(app: &mut App) {
     });
 }
 
-fn light_at<C: VoxelWorldConfig>(app: &mut App, position: IVec3) -> LightLevels {
+fn light_at<C: VoxelWorldConfig>(app: &mut App, position: IVec3) -> Option<LightLevels> {
     app.world_mut()
         .run_system_once(move |voxel_world: VoxelWorld<C>| voxel_world.light_at(position))
         .unwrap()
-        .unwrap_or_else(|| panic!("no light at {position}"))
 }
 
 /// Asserts that every shown chunk of world `C` carries the crate's tag and
@@ -332,7 +342,8 @@ fn hand_added_materials_get_a_copy_per_lit_world() {
 }
 
 #[test]
-fn a_look_change_reaches_the_copy_of_a_hand_added_material_in_its_own_world_alone() {
+fn a_render_setting_change_reaches_the_copy_of_a_hand_added_material_in_its_own_world_alone(
+) {
     let tint = TintMaterial {
         tint: LinearRgba::RED,
     };
@@ -368,7 +379,7 @@ fn a_look_change_reaches_the_copy_of_a_hand_added_material_in_its_own_world_alon
             .get(copy)
             .unwrap()
             .extension
-            .look()
+            .rendering()
             .voxel_brightness
     };
     let first = chunk_materials::<LampFloor, VoxelWorldMaterial<TintMaterial>>(&mut app)
@@ -384,7 +395,7 @@ fn a_look_change_reaches_the_copy_of_a_hand_added_material_in_its_own_world_alon
         .light
         .as_mut()
         .unwrap()
-        .look
+        .rendering
         .voxel_brightness = 250.0;
     app.update();
 
@@ -439,8 +450,14 @@ fn a_chunk_whose_mesh_has_no_cube_face_still_gets_light() {
     )
     .add_systems(Startup, spawn_camera::<LampFloor>);
     run_until_floor_shown::<LampFloor>(&mut app);
-    update_until(&mut app, "the lamp's light to land", |app| {
-        light_at::<LampFloor>(app, LAMP_AT + IVec3::Y).voxel > 0.0
+    // The neighbouring chunks can receive their light after the lamp chunk.
+    let sample = |chunk: IVec3| chunk * 32 + IVec3::new(5, 1, 5);
+    update_until(&mut app, "light in the lamp and floor chunks", |app| {
+        light_at::<LampFloor>(app, LAMP_AT + IVec3::Y)
+            .is_some_and(|levels| levels.voxel > 0.0)
+            && FLOOR_ONLY_WITH_NOTHING_BELOW
+                .iter()
+                .all(|&chunk| light_at::<LampFloor>(app, sample(chunk)).is_some())
     });
     app.update();
 
@@ -455,10 +472,12 @@ fn a_chunk_whose_mesh_has_no_cube_face_still_gets_light() {
     let tag = tag_of(&mut app, IVec3::ZERO);
     assert_ne!(tag & HAS_SLOT, 0, "tag {tag:#x}");
 
-    // Each floor chunk beside the one at the origin sees one sky light level and
-    // one voxel light level. Its tag carries both.
-    for position in FLOOR_ONLY {
-        let levels = light_at::<LampFloor>(&mut app, position * 32 + IVec3::new(5, 1, 5));
+    // Each floor chunk beside the one at the origin, with no chunk spawned below
+    // it, sees one sky light level and one voxel light level. Its tag carries
+    // both.
+    for position in FLOOR_ONLY_WITH_NOTHING_BELOW {
+        let levels = light_at::<LampFloor>(&mut app, sample(position))
+            .unwrap_or_else(|| panic!("no light in the chunk at {position}"));
         assert_eq!(
             tag_of(&mut app, position),
             levels.sky as u32 | (levels.voxel as u32) << 4,

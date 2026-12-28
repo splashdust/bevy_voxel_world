@@ -9,6 +9,12 @@
 //! prints each threshold it missed on stderr and counts it in its
 //! `gate_failures`, which `compare` only reports.
 //!
+//! The harness the scenarios run in, from the app and its camera to
+//! recording and comparing runs, is in `common/harness.rs`. The world of the
+//! `noise_terrain_lod` example is in `common/terrain_lod.rs`. A bench of
+//! another crate can include both files too, to stream a world as this bench
+//! streams it.
+//!
 //! # Recording and comparing
 //!
 //! Record a run of every scenario, or only of those listed:
@@ -23,8 +29,8 @@
 //! within the before build and within the after build, and the change between
 //! them. They gate nothing either.
 //!
-//! Background load on a desktop drifts by more than the gates over minutes, so
-//! a comparison alternates the two builds instead of reusing an old recording:
+//! Alternating the two builds reduces the effect of changes in background
+//! load during a comparison.
 //!     cargo bench --bench chunk_lifecycle -- save-binary baseline   # on the baseline commit
 //!     cargo bench --bench chunk_lifecycle -- ab baseline [<scenario>,…]   # on the candidate
 //! `ab` runs the saved baseline binary and this build alternately, `AB_ROUNDS`
@@ -46,13 +52,9 @@
 //! checkout, make its `target/bench/chunk_lifecycle` a link to the folder of
 //! the baseline.
 //!
-//! `[profile.bench]` in Cargo.toml builds both sides with one codegen unit.
-//! The generic code of the voxel world is compiled inside this crate, and how
-//! the default sixteen units group that code can move the generation
-//! throughput of flat terrain by more than the gates. It does so even between
-//! builds that differ only in code the bench never runs. One unit makes such
-//! builds identical. A baseline from a commit older than that setting needs
-//! it from the environment:
+//! Use one codegen unit for both builds so the compiler groups the generic
+//! code consistently. For a build without this setting in `[profile.bench]`,
+//! set it in the environment.
 //!     CARGO_PROFILE_BENCH_CODEGEN_UNITS=1 cargo bench --bench chunk_lifecycle -- save-binary baseline
 //!
 //! To see what the slow frames of a scenario are doing, run it once under
@@ -72,10 +74,17 @@
 //! settle later, on relights that change nothing, so the frames to settle are
 //! reported beside them.
 //!
-//! These scenarios repeat their edits over several runs. The frames and the
-//! main thread of each edit are the median over the runs, and the 1 ms gate
-//! on main thread binds that median. The main thread of the worst run is
-//! reported beside it, as `max_main_thread_us_worst_run`, and gates nothing.
+//! These scenarios repeat their edits over several runs. The benchmark
+//! checks the median of the main thread times. It reports the worst run
+//! separately as `max_main_thread_us_worst_run`.
+//!
+//! # Invalidations
+//!
+//! `invalidations_lit` and `invalidations_lit_near` invalidate a small range
+//! every frame on the lit sine terrain at rest, at two spawning distances, and
+//! report the solves each range costs. They only report: the solves per range
+//! hold across the two rows while the cost of an invalidation doesn't grow
+//! with the loaded chunks.
 //!
 //! # The fresh-solve check
 //!
@@ -107,11 +116,10 @@
 //!   `gate_failures`. They also print as ratio lines.
 //! - In `caves`, a shown chunk changes the light its faces show, a level or
 //!   a light colour, no more often than the limit for white allows.
-//! - The most main thread that light takes in a frame holds at 1 ms, as the
-//!   median over the runs. In `caves`, the frames of white itself can take
-//!   more than 1 ms while the world streams in, so a coloured row there also
-//!   passes within its ratio to white in `COLORED_CAVE_RATIO_GATES`. The worst
-//!   run is reported beside it as `main_thread_max_frame_ms_worst_run`.
+//! - The main thread limit applies to the median of the worst frame from
+//!   each run. A coloured `caves` row can also pass within the ratio to
+//!   white set by `COLORED_CAVE_RATIO_GATES`. The report lists the worst
+//!   run as `main_thread_max_frame_ms_worst_run`.
 //! - The last light change of a coloured edit lands within 2 frames, or
 //!   within the frames of white for the same edit where those are more.
 //!
@@ -166,8 +174,7 @@
 //!
 //! - no chunk or light entry is stale;
 //! - `visible_per_shown` holds at the limit of `caves`;
-//! - light takes at most 1 ms of main thread in a frame, as the median over
-//!   the runs;
+//! - the median of the worst frame times stays within the main thread budget;
 //! - the last light change of an edit lands within 2 frames.
 //!
 //! # The vehicle with glass
@@ -186,29 +193,48 @@
 //! paced edit, and the relights of the edits every frame. It also holds
 //! every limit of a lit row listed above:
 //!
-//! - The main thread limit binds the frames of each phase in which the hull
-//!   only moves, and of each paced edit. The build lands the light of the
-//!   whole hull in one frame, which takes more than 1 ms in `vehicle_lit`
-//!   too, so a frame of the build passes within its ratio to `vehicle_lit`
-//!   instead, as coloured `caves` passes within its ratio to white.
+//! - The main thread limit applies while the hull moves and during each
+//!   paced edit. The build applies light to the entire hull in one frame,
+//!   so the benchmark also compares that frame with `vehicle_lit`.
 //! - The light of a new sub-grid chunk lands by relight, which the change
 //!   counts of `lit_stream` don't see, so `visible_per_shown` bounds the
 //!   changes from above by the relights of the build: see
 //!   `build_lit_vehicle`.
 //! - Each run ends with the fresh-solve check.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+#[cfg(feature = "sub_grids")]
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::process::Command;
-use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(any(feature = "light_propagation", feature = "dislodged_fragments"))]
 use std::sync::Arc;
 use std::time::Instant;
 
-use bevy::app::{TaskPoolOptions, TaskPoolPlugin, TaskPoolThreadAssignmentPolicy};
-use bevy::camera::{CameraProjection, RenderTargetInfo};
 use bevy::ecs::system::SystemState;
 use bevy::prelude::*;
 use bevy_voxel_world::prelude::*;
+
+#[path = "common/harness.rs"]
+mod harness;
+
+use harness::{
+    build_app, chunk_count, coverage, offsets_within, percentile, profiling,
+    run_repeatedly, storm_positions, storm_value, stream_in, summarise_twins, twin_gates,
+    twin_of, Bench, CameraStart, EditStorm, Flight, Gate, Metrics, Tracker, TwinCaps,
+    MAX_FRAMES,
+};
+#[cfg(feature = "light_propagation")]
+use harness::{
+    light_is_settled, settle_light, stream_in_settled, summarise, StreamIn, IN_VIEW_CAP,
+};
+#[cfg(feature = "sub_grids")]
+use harness::{PublishMessage, SETTLE_FRAMES};
+
+#[cfg(feature = "light_propagation")]
+#[path = "common/terrain_lod.rs"]
+mod terrain_lod;
+
+#[cfg(feature = "light_propagation")]
+use terrain_lod::{TerrainLodWorld, TERRAIN_LOD_CAMERA};
 
 #[cfg(any(feature = "light_propagation", feature = "dislodged_fragments"))]
 #[path = "common/light_scene.rs"]
@@ -241,25 +267,9 @@ mod glass_scenes;
 
 use glass_scenes::{GlassKind, GlassScene, Hint};
 
-/// Pool sizes are pinned so the machine's core count can't skew comparisons, and
-/// kept, with the main thread, below the M1 Max's 8 performance cores so
-/// background work has room to run beside the benchmark rather than on top of it.
-const ASYNC_COMPUTE_THREADS: usize = 3;
-const COMPUTE_THREADS: usize = 2;
-const IO_THREADS: usize = 1;
 /// One-minute load average above which a run is flagged as likely noisy.
 const NOISY_LOAD: f64 = 8.0;
-const AB_ROUNDS: usize = 3;
 const SPAWNING_DISTANCE: i32 = 10;
-/// Chunks within this distance of the camera are the near ones, whose time to
-/// become Ready says how soon the player sees ground.
-const NEAR_DISTANCE: i32 = 4;
-/// How many frames in a row without any lifecycle change end `stream_in`.
-const SETTLE_FRAMES: u32 = 30;
-const MAX_FRAMES: u32 = 5000;
-/// How long a stream into a world that spawns only the chunks in view may
-/// take: see `Tracker::in_view`.
-const IN_VIEW_CAP: std::time::Duration = std::time::Duration::from_secs(120);
 
 /// For scenarios whose run-to-run spread sits close to the gates.
 const MANY_RUNS: usize = 9;
@@ -279,18 +289,11 @@ const IDLE_FRAMES: usize = 2000;
 #[cfg(feature = "light_propagation")]
 const IDLE_LIGHT_FRAMES: usize = 200;
 const FLY_FRAMES: usize = 1200;
-/// Camera speed in voxels per second of wall-clock time, just under the speed
-/// `stream_in` can keep up with.
-const FLY_SPEED: f32 = 180.0;
-const CAMERA_START: Vec3 = Vec3::new(16.0, 30.0, 16.0);
 const STORM_FRAMES: u32 = 300;
 /// Far enough that no chunk around the start stays wanted after the jump.
 const TELEPORT: Vec3 = Vec3::new(1000.0, 0.0, 0.0);
 /// Frames slower than these count as stutters.
 const STUTTER_MS: [u32; 2] = [4, 8];
-
-/// Set by `profile`: apps also send their traces to Tracy.
-static PROFILING: AtomicBool = AtomicBool::new(false);
 
 const SINE: u8 = 0;
 const FLAT: u8 = 1;
@@ -301,6 +304,22 @@ struct BenchWorld<const TERRAIN: u8, const IN_VIEW: bool>;
 type SineWorld = BenchWorld<SINE, false>;
 type FlatWorld = BenchWorld<FLAT, false>;
 type InViewWorld = BenchWorld<SINE, true>;
+
+/// Returns the voxel of the bench terrain `TERRAIN` at `pos`: sine hills,
+/// or flat ground at y = 0, with three voxels of material 0 over material 1.
+fn bench_voxel<const TERRAIN: u8>(pos: IVec3) -> WorldVoxel {
+    let height = match TERRAIN {
+        FLAT => 0,
+        _ => {
+            (8.0 * (pos.x as f32 / 23.0).sin() + 8.0 * (pos.z as f32 / 17.0).cos()) as i32
+        }
+    };
+    if pos.y < height {
+        WorldVoxel::Solid(if pos.y < height - 3 { 1 } else { 0 })
+    } else {
+        WorldVoxel::Air
+    }
+}
 
 impl<const TERRAIN: u8, const IN_VIEW: bool> VoxelWorldConfig
     for BenchWorld<TERRAIN, IN_VIEW>
@@ -328,24 +347,8 @@ impl<const TERRAIN: u8, const IN_VIEW: bool> VoxelWorldConfig
         }
     }
 
-    fn voxel_lookup_delegate(&self) -> VoxelLookupDelegate<Self::MaterialIndex> {
-        Box::new(|_, _, _| {
-            Box::new(|pos: IVec3, _| {
-                let height = match TERRAIN {
-                    FLAT => 0,
-                    _ => {
-                        (8.0 * (pos.x as f32 / 23.0).sin()
-                            + 8.0 * (pos.z as f32 / 17.0).cos())
-                            as i32
-                    }
-                };
-                if pos.y < height {
-                    WorldVoxel::Solid(if pos.y < height - 3 { 1 } else { 0 })
-                } else {
-                    WorldVoxel::Air
-                }
-            })
-        })
+    fn generator(&self) -> impl VoxelWorldGenerator<Self::MaterialIndex> {
+        generator_fn(|_key| bench_voxel::<TERRAIN>)
     }
 }
 
@@ -434,9 +437,9 @@ impl<const LIT: bool, const COLORS: usize> VoxelWorldConfig for LampWorld<LIT, C
         ChunkDespawnStrategy::FarAway
     }
 
-    fn voxel_lookup_delegate(&self) -> VoxelLookupDelegate<Self::MaterialIndex> {
-        Box::new(|_, _, _| {
-            Box::new(|pos: IVec3, _| {
+    fn generator(&self) -> impl VoxelWorldGenerator<Self::MaterialIndex> {
+        generator_fn(|_key| {
+            |pos: IVec3| {
                 let height = (8.0 * (pos.x as f32 / 23.0).sin()
                     + 8.0 * (pos.z as f32 / 17.0).cos())
                     as i32;
@@ -449,7 +452,7 @@ impl<const LIT: bool, const COLORS: usize> VoxelWorldConfig for LampWorld<LIT, C
                 } else {
                     WorldVoxel::Air
                 }
-            })
+            }
         })
     }
 
@@ -505,8 +508,8 @@ impl<const TERRAIN: u8, const LAMPS: bool, const COLORS: usize, const GLASS: boo
         ChunkDespawnStrategy::FarAway
     }
 
-    fn voxel_lookup_delegate(&self) -> VoxelLookupDelegate<Self::MaterialIndex> {
-        BenchWorld::<TERRAIN, false>.voxel_lookup_delegate()
+    fn generator(&self) -> impl VoxelWorldGenerator<Self::MaterialIndex> {
+        generator_fn(|_key| bench_voxel::<TERRAIN>)
     }
 
     fn light_propagation(&self) -> Option<LightPropagation> {
@@ -527,6 +530,17 @@ impl<const TERRAIN: u8, const LAMPS: bool, const COLORS: usize, const GLASS: boo
             return vehicle_hull::glass_materials();
         }
         Vec::new()
+    }
+}
+
+fn island_voxel(pos: IVec3) -> WorldVoxel {
+    if (64..72).contains(&pos.y)
+        && pos.x.rem_euclid(128) < 64
+        && pos.z.rem_euclid(128) < 64
+    {
+        WorldVoxel::Solid(1)
+    } else {
+        bench_voxel::<SINE>(pos)
     }
 }
 
@@ -570,43 +584,28 @@ impl<const HINTS: u8> VoxelWorldConfig for IslandWorld<HINTS> {
         ChunkDespawnStrategy::FarAway
     }
 
-    fn voxel_lookup_delegate(&self) -> VoxelLookupDelegate<Self::MaterialIndex> {
-        let terrain = SineWorld::default().voxel_lookup_delegate();
-        Box::new(move |position, lod, previous| {
-            let mut terrain = terrain(position, lod, previous);
-            Box::new(move |pos: IVec3, previous| {
-                let island = (64..72).contains(&pos.y)
-                    && pos.x.rem_euclid(128) < 64
-                    && pos.z.rem_euclid(128) < 64;
-                if island {
-                    WorldVoxel::Solid(1)
-                } else {
-                    terrain(pos, previous)
+    fn generator(&self) -> impl VoxelWorldGenerator<Self::MaterialIndex> {
+        generator_fn(|_key| island_voxel).with_fill_hint(|key| {
+            // The terrain lies within 16 voxels of y = 0, and the islands fill
+            // the chunk positions at y = 2 of their footprints.
+            let position = key.position;
+            let under_island = key.lod_level == 0
+                && position.x.rem_euclid(4) < 2
+                && position.z.rem_euclid(4) < 2;
+            let air = match HINTS {
+                ABOVE_HIGHEST_SOLID if under_island => position.y >= 3,
+                ABOVE_HIGHEST_SOLID => position.y >= 1,
+                EVERY_ALL_AIR_POSITION => {
+                    position.y >= 1 && !(under_island && position.y == 2)
                 }
-            })
-        })
-    }
-
-    fn chunk_fill_hint(&self, key: ChunkKey) -> FillHint<Self::MaterialIndex> {
-        // The terrain lies within 16 voxels of y = 0, and the islands fill
-        // the chunk positions at y = 2 of their footprints.
-        let position = key.position;
-        let under_island = key.lod_level == 0
-            && position.x.rem_euclid(4) < 2
-            && position.z.rem_euclid(4) < 2;
-        let air = match HINTS {
-            ABOVE_HIGHEST_SOLID if under_island => position.y >= 3,
-            ABOVE_HIGHEST_SOLID => position.y >= 1,
-            EVERY_ALL_AIR_POSITION => {
-                position.y >= 1 && !(under_island && position.y == 2)
+                _ => false,
+            };
+            if air && key.lod_level == 0 {
+                FillHint::Uniform(WorldVoxel::Air)
+            } else {
+                FillHint::Unknown
             }
-            _ => false,
-        };
-        if air && key.lod_level == 0 {
-            FillHint::Uniform(WorldVoxel::Air)
-        } else {
-            FillHint::Unknown
-        }
+        })
     }
 
     fn light_propagation(&self) -> Option<LightPropagation> {
@@ -648,15 +647,15 @@ impl<const SCENE: usize, const MODEL: u8, const CEILING: bool> VoxelWorldConfig
         ChunkDespawnStrategy::FarAway
     }
 
-    fn voxel_lookup_delegate(&self) -> VoxelLookupDelegate<Self::MaterialIndex> {
-        Box::new(|_, _, _| {
-            Box::new(|pos: IVec3, _| {
+    fn generator(&self) -> impl VoxelWorldGenerator<Self::MaterialIndex> {
+        generator_fn(|_key| {
+            |pos: IVec3| {
                 if FILL_SCENES[SCENE].solid(pos) {
                     WorldVoxel::Solid(1)
                 } else {
                     WorldVoxel::Air
                 }
-            })
+            }
         })
     }
 
@@ -723,8 +722,8 @@ impl VoxelWorldConfig for SettingsWorld {
         ChunkDespawnStrategy::FarAway
     }
 
-    fn voxel_lookup_delegate(&self) -> VoxelLookupDelegate<Self::MaterialIndex> {
-        BenchWorld::<SINE, false>.voxel_lookup_delegate()
+    fn generator(&self) -> impl VoxelWorldGenerator<Self::MaterialIndex> {
+        generator_fn(|_key| bench_voxel::<SINE>)
     }
 
     fn light_propagation(&self) -> Option<LightPropagation> {
@@ -736,6 +735,61 @@ impl VoxelWorldConfig for SettingsWorld {
             SETTINGS_GLASS,
             Translucency::cutout().with_light_filter(self.glass),
         )]
+    }
+}
+
+/// The sine terrain lit with the default light settings, streamed out to
+/// `DISTANCE` chunks, whose generator reports the voxel ranges that
+/// `invalidations_lit` queues in `INVALIDATIONS`. Its voxels never change, so
+/// an invalidation costs what it would for a real change, and light settles
+/// on the same light.
+#[cfg(feature = "light_propagation")]
+#[derive(Resource, Clone, Default)]
+struct InvalidatedWorld<const DISTANCE: u32>;
+
+/// The ranges the generator of `InvalidatedWorld` reports next.
+#[cfg(feature = "light_propagation")]
+static INVALIDATIONS: std::sync::Mutex<Vec<VoxelRange>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// The sine terrain, reporting the ranges of `INVALIDATIONS`.
+#[cfg(feature = "light_propagation")]
+struct InvalidatingSine;
+
+#[cfg(feature = "light_propagation")]
+impl VoxelWorldGenerator<u8> for InvalidatingSine {
+    fn chunk(&self, _key: ChunkKey) -> ChunkAnswer<VoxelLookupFn<u8>> {
+        ChunkAnswer::Voxels(Box::new(bench_voxel::<SINE>))
+    }
+
+    fn take_invalidations(&self) -> Vec<VoxelRange> {
+        std::mem::take(&mut *INVALIDATIONS.lock().unwrap())
+    }
+}
+
+#[cfg(feature = "light_propagation")]
+impl<const DISTANCE: u32> VoxelWorldConfig for InvalidatedWorld<DISTANCE> {
+    type MaterialIndex = u8;
+    type ChunkUserBundle = ();
+
+    fn spawning_distance(&self) -> u32 {
+        DISTANCE
+    }
+
+    fn chunk_spawn_strategy(&self) -> ChunkSpawnStrategy {
+        ChunkSpawnStrategy::Close
+    }
+
+    fn chunk_despawn_strategy(&self) -> ChunkDespawnStrategy {
+        ChunkDespawnStrategy::FarAway
+    }
+
+    fn generator(&self) -> impl VoxelWorldGenerator<Self::MaterialIndex> {
+        InvalidatingSine
+    }
+
+    fn light_propagation(&self) -> Option<LightPropagation> {
+        Some(LightPropagation::default())
     }
 }
 
@@ -781,27 +835,37 @@ impl<const HINTED: bool, const LAMPS: usize> VoxelWorldConfig
         ChunkDespawnStrategy::FarAway
     }
 
-    fn voxel_lookup_delegate(&self) -> VoxelLookupDelegate<Self::MaterialIndex> {
-        let terrain = SineWorld::default().voxel_lookup_delegate();
-        if LAMPS == 0 {
-            return terrain;
-        }
-        Box::new(move |position, lod, previous| {
-            let mut terrain = terrain(position, lod, previous);
-            Box::new(move |pos: IVec3, previous| {
-                let voxel = terrain(pos, previous);
+    fn generator(&self) -> impl VoxelWorldGenerator<Self::MaterialIndex> {
+        generator_fn(|_key| {
+            |pos: IVec3| {
+                let voxel = bench_voxel::<SINE>(pos);
+                if LAMPS == 0 {
+                    return voxel;
+                }
                 let hash = (pos.x as u32).wrapping_mul(73_856_093)
                     ^ (pos.y as u32).wrapping_mul(19_349_663)
                     ^ (pos.z as u32).wrapping_mul(83_492_791);
                 let lamp = matches!(voxel, WorldVoxel::Solid(_))
                     && hash.is_multiple_of(LOD_LAMP_EVERY)
-                    && terrain(pos + IVec3::Y, None) == WorldVoxel::Air;
+                    && bench_voxel::<SINE>(pos + IVec3::Y) == WorldVoxel::Air;
                 if lamp {
                     WorldVoxel::Solid(lamp_material(pos, LAMPS))
                 } else {
                     voxel
                 }
-            })
+            }
+        })
+        .with_fill_hint(|key| {
+            // The terrain lies within 16 voxels of y = 0.
+            if !HINTED {
+                FillHint::Unknown
+            } else if key.position.y + key.extent() <= -1 {
+                FillHint::Uniform(WorldVoxel::Solid(1))
+            } else if key.position.y >= 1 {
+                FillHint::Uniform(WorldVoxel::Air)
+            } else {
+                FillHint::Unknown
+            }
         })
     }
 
@@ -817,19 +881,6 @@ impl<const HINTED: bool, const LAMPS: usize> VoxelWorldConfig
             distance if distance < 10.0 => 1,
             distance if distance < 24.0 => 2,
             _ => 3,
-        }
-    }
-
-    fn chunk_fill_hint(&self, key: ChunkKey) -> FillHint<Self::MaterialIndex> {
-        // The terrain lies within 16 voxels of y = 0.
-        if !HINTED {
-            FillHint::Unknown
-        } else if key.position.y + key.extent() <= -1 {
-            FillHint::Uniform(WorldVoxel::Solid(1))
-        } else if key.position.y >= 1 {
-            FillHint::Uniform(WorldVoxel::Air)
-        } else {
-            FillHint::Unknown
         }
     }
 
@@ -878,7 +929,7 @@ struct IslandsLodWorld;
 /// slabs, looking along +x and a little down. It has the x of `CAMERA_START`,
 /// so that `Flight` flies it on from there.
 const ISLANDS_LOD_CAMERA: CameraStart = CameraStart {
-    at: Vec3::new(CAMERA_START.x, 40.0, 16.0),
+    at: Vec3::new(16.0, 40.0, 16.0),
     target: Vec3::new(400.0, 24.0, 96.0),
 };
 
@@ -909,20 +960,24 @@ impl VoxelWorldConfig for IslandsLodWorld {
         ChunkDespawnStrategy::FarAway
     }
 
-    fn voxel_lookup_delegate(&self) -> VoxelLookupDelegate<Self::MaterialIndex> {
-        let terrain = SineWorld::default().voxel_lookup_delegate();
-        Box::new(move |position, lod, previous| {
-            let mut terrain = terrain(position, lod, previous);
-            Box::new(move |pos: IVec3, previous| {
-                let island = (64..72).contains(&pos.y)
-                    && pos.x.rem_euclid(128) < 64
-                    && pos.z.rem_euclid(128) < 64;
-                if island {
-                    WorldVoxel::Solid(1)
-                } else {
-                    terrain(pos, previous)
-                }
-            })
+    fn generator(&self) -> impl VoxelWorldGenerator<Self::MaterialIndex> {
+        generator_fn(|_key| island_voxel).with_fill_hint(|key| {
+            // In chunks along y, the terrain lies in -1 and 0, and the slabs in 2.
+            let (min, extent) = (key.position, key.extent());
+            let (bottom, top) = (min.y, min.y + extent);
+            if top <= -1 {
+                return FillHint::Uniform(WorldVoxel::Solid(1));
+            }
+            let terrain = bottom < 1 && top > -1;
+            let slabs = bottom <= 2
+                && top > 2
+                && reaches_island_columns(min.x, extent)
+                && reaches_island_columns(min.z, extent);
+            if terrain || slabs {
+                FillHint::Unknown
+            } else {
+                FillHint::Uniform(WorldVoxel::Air)
+            }
         })
     }
 
@@ -953,25 +1008,6 @@ impl VoxelWorldConfig for IslandsLodWorld {
             }
         }
         level
-    }
-
-    fn chunk_fill_hint(&self, key: ChunkKey) -> FillHint<Self::MaterialIndex> {
-        // In chunks along y, the terrain lies in -1 and 0, and the slabs in 2.
-        let (min, extent) = (key.position, key.extent());
-        let (bottom, top) = (min.y, min.y + extent);
-        if top <= -1 {
-            return FillHint::Uniform(WorldVoxel::Solid(1));
-        }
-        let terrain = bottom < 1 && top > -1;
-        let slabs = bottom <= 2
-            && top > 2
-            && reaches_island_columns(min.x, extent)
-            && reaches_island_columns(min.z, extent);
-        if terrain || slabs {
-            FillHint::Unknown
-        } else {
-            FillHint::Uniform(WorldVoxel::Air)
-        }
     }
 }
 
@@ -1049,11 +1085,11 @@ impl<const COLORS: usize> VoxelWorldConfig for CaveWorld<COLORS> {
         ChunkDespawnStrategy::FarAway
     }
 
-    fn voxel_lookup_delegate(&self) -> VoxelLookupDelegate<Self::MaterialIndex> {
+    fn generator(&self) -> impl VoxelWorldGenerator<Self::MaterialIndex> {
         let table = cave_table();
-        Box::new(move |_, _, _| {
+        generator_fn(move |_key| {
             let table = table.clone();
-            Box::new(move |pos: IVec3, _| {
+            move |pos: IVec3| {
                 if table.open(pos) {
                     WorldVoxel::Air
                 } else if table.emissive(pos) {
@@ -1061,7 +1097,7 @@ impl<const COLORS: usize> VoxelWorldConfig for CaveWorld<COLORS> {
                 } else {
                     WorldVoxel::Solid(1)
                 }
-            })
+            }
         })
     }
 
@@ -1155,17 +1191,17 @@ impl VoxelWorldConfig for FragmentWorld {
         ChunkDespawnStrategy::FarAway
     }
 
-    fn voxel_lookup_delegate(&self) -> VoxelLookupDelegate<Self::MaterialIndex> {
+    fn generator(&self) -> impl VoxelWorldGenerator<Self::MaterialIndex> {
         let table = fragment_table();
-        Box::new(move |_, _, _| {
+        generator_fn(move |_key| {
             let table = table.clone();
-            Box::new(move |pos: IVec3, _| {
+            move |pos: IVec3| {
                 if table.open(pos) {
                     WorldVoxel::Air
                 } else {
                     WorldVoxel::Solid(1)
                 }
-            })
+            }
         })
     }
 
@@ -1175,129 +1211,6 @@ impl VoxelWorldConfig for FragmentWorld {
             auto_lift: self.auto_lift,
             ..default()
         })
-    }
-}
-
-/// The world of the `noise_terrain_lod` example: a noise terrain streamed
-/// out to 500 chunks in six levels of detail, with fill hints for the rock
-/// below it and the air above it, lit with the default light settings when
-/// `LIT`. Its camera starts where the example's does and stays there.
-#[cfg(feature = "light_propagation")]
-#[derive(Resource, Clone)]
-struct TerrainLodWorld<const LIT: bool> {
-    noise: Arc<noise::HybridMulti<noise::Perlin>>,
-}
-
-#[cfg(feature = "light_propagation")]
-impl<const LIT: bool> Default for TerrainLodWorld<LIT> {
-    fn default() -> Self {
-        let mut noise = noise::HybridMulti::<noise::Perlin>::new(1234);
-        noise.octaves = 5;
-        noise.frequency = 1.1;
-        noise.lacunarity = 2.8;
-        noise.persistence = 0.4;
-        Self {
-            noise: Arc::new(noise),
-        }
-    }
-}
-
-/// The camera of the `noise_terrain_lod` example.
-#[cfg(feature = "light_propagation")]
-const TERRAIN_LOD_CAMERA: CameraStart = CameraStart {
-    at: Vec3::new(-200.0, 260.0, -200.0),
-    target: Vec3::new(0.0, 170.0, 0.0),
-};
-
-/// What fills the chunk at `key` of `TerrainLodWorld` when no terrain
-/// crosses it, as in the `noise_terrain_lod` example.
-#[cfg(feature = "light_propagation")]
-fn terrain_lod_fill(key: ChunkKey) -> FillHint<u8> {
-    if key.position.y + key.extent() <= -1 {
-        FillHint::Uniform(WorldVoxel::Solid(3))
-    } else if key.position.y > 5 {
-        FillHint::Uniform(WorldVoxel::Air)
-    } else {
-        FillHint::Unknown
-    }
-}
-
-#[cfg(feature = "light_propagation")]
-impl<const LIT: bool> VoxelWorldConfig for TerrainLodWorld<LIT> {
-    type MaterialIndex = u8;
-    type ChunkUserBundle = ();
-
-    fn spawning_distance(&self) -> u32 {
-        500
-    }
-
-    fn min_despawn_distance(&self) -> u32 {
-        1
-    }
-
-    fn voxel_lookup_delegate(&self) -> VoxelLookupDelegate<Self::MaterialIndex> {
-        use noise::NoiseFn;
-
-        let chunk_noise = Arc::clone(&self.noise);
-        Box::new(move |chunk_pos, lod_level, _| {
-            if let FillHint::Uniform(voxel) =
-                terrain_lod_fill(ChunkKey::new(chunk_pos, lod_level))
-            {
-                return Box::new(move |_, _| voxel);
-            }
-            let chunk_min = chunk_pos * 32;
-            let chunk_max = chunk_min + IVec3::splat(32 << lod_level);
-            let skirt_enabled = lod_level == 1;
-            let noise = Arc::clone(&chunk_noise);
-            let mut cache = HashMap::<(i32, i32), f64>::new();
-            Box::new(move |pos: IVec3, _| {
-                if skirt_enabled
-                    && (pos.cmplt(chunk_min).any() || pos.cmpge(chunk_max).any())
-                {
-                    return WorldVoxel::Unset;
-                }
-                if pos.y < 0 {
-                    return WorldVoxel::Solid(3);
-                }
-                let sample = *cache.entry((pos.x, pos.z)).or_insert_with(|| {
-                    noise.get([pos.x as f64 / 1000.0, pos.z as f64 / 1000.0]) * 50.0
-                });
-                if (pos.y as f64) < sample {
-                    WorldVoxel::Solid(0)
-                } else {
-                    WorldVoxel::Air
-                }
-            })
-        })
-    }
-
-    fn chunk_lod(
-        &self,
-        chunk_position: IVec3,
-        _previous_lod: Option<LodLevel>,
-        camera_position: Vec3,
-    ) -> LodLevel {
-        let camera_chunk = (camera_position / 32.0).floor();
-        match chunk_position.as_vec3().distance(camera_chunk) {
-            distance if distance < 30.0 => 0,
-            distance if distance < 70.0 => 1,
-            distance if distance < 150.0 => 2,
-            distance if distance < 200.0 => 3,
-            distance if distance < 300.0 => 4,
-            _ => 5,
-        }
-    }
-
-    fn chunk_fill_hint(&self, key: ChunkKey) -> FillHint<Self::MaterialIndex> {
-        terrain_lod_fill(key)
-    }
-
-    fn attach_chunks_to_root(&self) -> bool {
-        false
-    }
-
-    fn light_propagation(&self) -> Option<LightPropagation> {
-        LIT.then(LightPropagation::default)
     }
 }
 
@@ -1373,24 +1286,21 @@ impl<const SCENE: u8, const LIT: bool, const TRANSLUCENT: bool> VoxelWorldConfig
             .collect()
     }
 
-    fn voxel_lookup_delegate(&self) -> VoxelLookupDelegate<Self::MaterialIndex> {
-        Box::new(|chunk, _, _| {
-            let mut sample = Self::SCENE.sampler(chunk);
-            Box::new(move |pos: IVec3, _| {
-                sample(pos).map_or(WorldVoxel::Air, WorldVoxel::Solid)
-            })
+    fn generator(&self) -> impl VoxelWorldGenerator<Self::MaterialIndex> {
+        generator_fn(|key: ChunkKey| {
+            let mut sample = Self::SCENE.sampler(key.position);
+            move |pos: IVec3| sample(pos).map_or(WorldVoxel::Air, WorldVoxel::Solid)
         })
-    }
-
-    fn chunk_fill_hint(&self, key: ChunkKey) -> FillHint<Self::MaterialIndex> {
-        if key.lod_level != 0 {
-            return FillHint::Unknown;
-        }
-        match Self::SCENE.hint(key.position) {
-            Hint::Unknown => FillHint::Unknown,
-            Hint::Air => FillHint::Uniform(WorldVoxel::Air),
-            Hint::Solid(material) => FillHint::Uniform(WorldVoxel::Solid(material)),
-        }
+        .with_fill_hint(|key| {
+            if key.lod_level != 0 {
+                return FillHint::Unknown;
+            }
+            match Self::SCENE.hint(key.position) {
+                Hint::Unknown => FillHint::Unknown,
+                Hint::Air => FillHint::Uniform(WorldVoxel::Air),
+                Hint::Solid(material) => FillHint::Uniform(WorldVoxel::Solid(material)),
+            }
+        })
     }
 
     #[cfg(feature = "light_propagation")]
@@ -1414,70 +1324,6 @@ impl<const SCENE: u8, const LIT: bool, const TRANSLUCENT: bool> VoxelWorldConfig
 
 // --- Lifecycle observation -------------------------------------------------
 
-/// The message that marks a chunk's voxel data as published.
-type PublishMessage<C> = ChunkPublished<C>;
-
-#[derive(Resource, Default)]
-struct Tracker {
-    frame: u32,
-    publishes: u64,
-    /// Chunks whose data has been published, and that have not been retired since.
-    ready: HashMap<IVec3, Entity>,
-    /// Frame of the latest lifecycle change of any kind.
-    last_change: u32,
-    /// Whether the world spawns only the chunks in view.
-    ///
-    /// The spawning rays of such a world find the next chunks only once the
-    /// chunks in front of them have published. Generating those takes longer
-    /// than `SETTLE_FRAMES` frames that have nothing else to do, so a stream
-    /// is quiet only once every spawned chunk has published. Frames that
-    /// wait for chunks are fast, so `stream_in` caps the stream at
-    /// `IN_VIEW_CAP` of wall-clock time rather than at `MAX_FRAMES`.
-    in_view: bool,
-}
-
-fn track<C: VoxelWorldConfig>(
-    mut tracker: ResMut<Tracker>,
-    mut published: MessageReader<PublishMessage<C>>,
-    mut despawned: MessageReader<ChunkWillDespawn<C>>,
-    mut remeshed: MessageReader<ChunkWillRemesh<C>>,
-) {
-    tracker.frame += 1;
-    let frame = tracker.frame;
-    let mut changed = remeshed.read().count() > 0;
-    for msg in published.read() {
-        tracker.publishes += 1;
-        tracker.ready.insert(msg.chunk_key.position, msg.entity);
-        changed = true;
-    }
-    for msg in despawned.read() {
-        tracker.ready.remove(&msg.chunk_key.position);
-        changed = true;
-    }
-    if changed {
-        tracker.last_change = frame;
-    }
-}
-
-/// When the camera started flying along +X. Paced by wall-clock time, not per
-/// frame, so a faster frame loop doesn't also mean a faster camera.
-#[derive(Resource, Default)]
-struct Flight(Option<Instant>);
-
-fn move_camera<C: VoxelWorldConfig>(
-    flight: Res<Flight>,
-    mut cameras: Query<(&mut Transform, &mut GlobalTransform), With<VoxelWorldCamera<C>>>,
-) {
-    let Some(start) = flight.0 else {
-        return;
-    };
-    for (mut transform, mut global) in &mut cameras {
-        transform.translation.x =
-            CAMERA_START.x + FLY_SPEED * start.elapsed().as_secs_f32();
-        *global = GlobalTransform::from(*transform);
-    }
-}
-
 fn teleport_camera<C: VoxelWorldConfig>(app: &mut App, offset: Vec3) {
     let world = app.world_mut();
     let mut cameras =
@@ -1485,39 +1331,6 @@ fn teleport_camera<C: VoxelWorldConfig>(app: &mut App, offset: Vec3) {
     for (mut transform, mut global) in cameras.iter_mut(world) {
         transform.translation += offset;
         *global = GlobalTransform::from(*transform);
-    }
-}
-
-/// Voxel edits issued every frame while active.
-#[derive(Resource, Default)]
-struct EditStorm {
-    active: bool,
-    tick: u32,
-}
-
-fn storm_positions() -> impl Iterator<Item = IVec3> {
-    // 8x8 voxels straddling the chunk corner at the origin: touches 4 chunks
-    // directly and their padding neighbours.
-    (-4..4).flat_map(|x| (-4..4).map(move |z| IVec3::new(x, 0, z)))
-}
-
-/// A distinct material per tick, never used by the terrain, so neither terrain nor
-/// a stale publish of an earlier tick can pass for the final edit.
-fn storm_value(tick: u32) -> WorldVoxel<u8> {
-    WorldVoxel::Solid(10 + (tick % 200) as u8)
-}
-
-fn edit_storm<C: VoxelWorldConfig<MaterialIndex = u8>>(
-    mut storm: ResMut<EditStorm>,
-    mut voxel_world: VoxelWorld<C>,
-) {
-    if !storm.active {
-        return;
-    }
-    storm.tick += 1;
-    let value = storm_value(storm.tick);
-    for pos in storm_positions() {
-        voxel_world.set_voxel(pos, value);
     }
 }
 
@@ -1534,54 +1347,6 @@ fn prefer_performance_cores() {
             0,
         );
     }
-}
-
-fn pool(threads: usize) -> TaskPoolThreadAssignmentPolicy {
-    TaskPoolThreadAssignmentPolicy {
-        min_threads: threads,
-        max_threads: threads,
-        percent: 1.0,
-        on_thread_spawn: Some(Arc::new(prefer_performance_cores)),
-        on_thread_destroy: None,
-    }
-}
-
-fn build_app<C: VoxelWorldConfig<MaterialIndex = u8>>(config: C) -> App {
-    let mut app = App::new();
-    // Bevy gives each system its span as the system is added, so the
-    // profiler's subscriber must be in place before any plugin adds one.
-    if PROFILING.load(Ordering::Relaxed) {
-        add_profiling(&mut app);
-    }
-    let threads = IO_THREADS + ASYNC_COMPUTE_THREADS + COMPUTE_THREADS;
-    let task_pool_options = TaskPoolOptions {
-        min_total_threads: threads,
-        max_total_threads: threads,
-        io: pool(IO_THREADS),
-        async_compute: pool(ASYNC_COMPUTE_THREADS),
-        compute: pool(COMPUTE_THREADS),
-    };
-    app.add_plugins(MinimalPlugins.set(TaskPoolPlugin { task_pool_options }))
-        .add_plugins((
-            bevy::asset::AssetPlugin::default(),
-            bevy::image::ImagePlugin::default(),
-            bevy::mesh::MeshPlugin,
-            TransformPlugin,
-            bevy::camera::CameraPlugin,
-        ))
-        // Normally registered by RenderPlugin; the voxel material loads a shader.
-        .init_asset::<bevy::shader::Shader>()
-        .add_plugins(VoxelWorldPlugin::with_config(config))
-        .init_resource::<Tracker>()
-        .init_resource::<Flight>()
-        .init_resource::<EditStorm>()
-        .add_systems(Startup, spawn_camera::<C>)
-        .add_systems(First, move_camera::<C>)
-        .add_systems(Update, edit_storm::<C>)
-        .add_systems(Last, track::<C>);
-    app.finish();
-    app.cleanup();
-    app
 }
 
 #[cfg(feature = "trace_tracy")]
@@ -1721,54 +1486,6 @@ impl SpanFrames {
     }
 }
 
-/// Where a scenario's camera starts and what it looks at, in place of
-/// `CAMERA_START` looking along the diagonal of the sine terrain.
-#[derive(Resource, Clone, Copy)]
-struct CameraStart {
-    at: Vec3,
-    target: Vec3,
-}
-
-fn spawn_camera<C: VoxelWorldConfig>(
-    mut commands: Commands,
-    start: Option<Res<CameraStart>>,
-) {
-    // Positive coordinates throughout, so chunk rounding conventions agree.
-    let start = start.map_or(
-        CameraStart {
-            at: CAMERA_START,
-            target: Vec3::new(116.0, 0.0, 116.0),
-        },
-        |start| *start,
-    );
-    let transform =
-        Transform::from_translation(start.at).looking_at(start.target, Vec3::Y);
-    let projection = PerspectiveProjection {
-        aspect_ratio: 1280.0 / 720.0,
-        ..default()
-    };
-    // Without a render target nothing computes these, and viewport rays degenerate.
-    let mut camera = Camera::default();
-    camera.computed.target_info = Some(RenderTargetInfo {
-        physical_size: UVec2::new(1280, 720),
-        scale_factor: 1.0,
-    });
-    camera.computed.clip_from_view = projection.get_clip_from_view();
-    commands.spawn((
-        camera,
-        Camera3d::default(),
-        Projection::Perspective(projection),
-        transform,
-        GlobalTransform::from(transform),
-        VoxelWorldCamera::<C>::default(),
-    ));
-}
-
-fn chunk_count<C: VoxelWorldConfig>(app: &mut App) -> usize {
-    let world = app.world_mut();
-    world.query::<&Chunk<C>>().iter(world).count()
-}
-
 /// Writes the keys of the chunks that exist to `path`, one a line, sorted, so
 /// that two builds whose `chunk_digest` differs can be diffed.
 fn write_chunk_keys<C: VoxelWorldConfig>(app: &mut App, path: &Path) {
@@ -1814,110 +1531,15 @@ fn chunk_digest<C: VoxelWorldConfig>(app: &mut App) -> f64 {
     (digest >> 32) as f64
 }
 
-/// Fraction of chunks within spawning distance of the camera that are Ready.
-fn coverage<C: VoxelWorldConfig>(app: &mut App, offsets: &[IVec3]) -> f64 {
-    let world = app.world_mut();
-    let camera = world
-        .query_filtered::<&GlobalTransform, With<VoxelWorldCamera<C>>>()
-        .single(world)
-        .unwrap()
-        .translation();
-    let camera_chunk = (camera / 32.0).floor().as_ivec3();
-    let tracker = world.resource::<Tracker>();
-    let ready = offsets
-        .iter()
-        .filter(|offset| {
-            tracker
-                .ready
-                .get(&(camera_chunk + **offset))
-                .is_some_and(|entity| world.get_entity(*entity).is_ok())
-        })
-        .count();
-    ready as f64 / offsets.len() as f64
-}
-
 fn wanted_offsets() -> Vec<IVec3> {
     offsets_within(SPAWNING_DISTANCE)
 }
 
-fn near_offsets() -> Vec<IVec3> {
-    offsets_within(NEAR_DISTANCE)
-}
-
-fn offsets_within(r: i32) -> Vec<IVec3> {
-    let mut offsets = Vec::new();
-    for x in -r..=r {
-        for y in -r..=r {
-            for z in -r..=r {
-                let offset = IVec3::new(x, y, z);
-                if offset.length_squared() <= r * r {
-                    offsets.push(offset);
-                }
-            }
-        }
-    }
-    offsets
-}
-
 // --- Scenarios -------------------------------------------------------------
-
-type Metrics = BTreeMap<String, f64>;
 
 /// A scenario that takes the prefix of its metrics' names.
 #[cfg(feature = "light_propagation")]
 type Scenario = fn(&str) -> Metrics;
-
-struct StreamIn {
-    time_ms: f64,
-    /// Time until every chunk within `NEAR_DISTANCE` of the camera was Ready, or
-    /// `time_ms` if that never happened.
-    near_time_ms: f64,
-    frames: u32,
-    /// Duration of each frame up to the last lifecycle change.
-    frame_times: Vec<f64>,
-}
-
-/// Runs frames until the lifecycle has been quiet for `SETTLE_FRAMES`, for
-/// at most `MAX_FRAMES`, or for at most `IN_VIEW_CAP` of wall-clock time in a
-/// world that spawns only the chunks in view.
-fn stream_in<C: VoxelWorldConfig>(app: &mut App) -> StreamIn {
-    let start = Instant::now();
-    let near = near_offsets();
-    let in_view = app.world().resource::<Tracker>().in_view;
-    let mut near_time_ms = None;
-    let mut frame_times = Vec::new();
-    let mut last_count = chunk_count::<C>(app);
-    let mut last_change = (0, 0.0);
-    let max_frames = if in_view { u32::MAX } else { MAX_FRAMES };
-    for frame in 1..=max_frames {
-        let frame_start = Instant::now();
-        app.update();
-        frame_times.push(frame_start.elapsed().as_secs_f64() * 1000.0);
-        if near_time_ms.is_none() && coverage::<C>(app, &near) >= 1.0 {
-            near_time_ms = Some(start.elapsed().as_secs_f64() * 1000.0);
-        }
-        let count = chunk_count::<C>(app);
-        let tracker = app.world().resource::<Tracker>();
-        let waiting = tracker.in_view && count != tracker.ready.len();
-        if count != last_count || tracker.last_change == tracker.frame || waiting {
-            last_change = (frame, start.elapsed().as_secs_f64() * 1000.0);
-        }
-        last_count = count;
-        if count > 0 && frame - last_change.0 >= SETTLE_FRAMES {
-            break;
-        }
-        if in_view && start.elapsed() >= IN_VIEW_CAP {
-            break;
-        }
-    }
-    frame_times.truncate(last_change.0 as usize);
-    StreamIn {
-        frames: last_change.0,
-        time_ms: last_change.1,
-        near_time_ms: near_time_ms.unwrap_or(last_change.1),
-        frame_times,
-    }
-}
 
 fn timed_frames(
     app: &mut App,
@@ -1932,12 +1554,6 @@ fn timed_frames(
         after(app);
     }
     times
-}
-
-fn percentile(values: &[f64], p: f64) -> f64 {
-    let mut sorted = values.to_vec();
-    sorted.sort_by(f64::total_cmp);
-    sorted[((sorted.len() - 1) as f64 * p).round() as usize]
 }
 
 fn frame_metrics(prefix: &str, times: &[f64], metrics: &mut Metrics) {
@@ -1989,123 +1605,6 @@ fn stream_in_metrics<C: VoxelWorldConfig>(app: &mut App, prefix: &str) -> Metric
     );
     frame_metrics(prefix, &result.frame_times, &mut metrics);
     metrics
-}
-
-#[cfg(feature = "light_propagation")]
-fn light_is_settled<C: VoxelWorldConfig>(app: &mut App) -> bool {
-    let mut state = SystemState::<VoxelWorld<C>>::new(app.world_mut());
-    state.get(app.world()).unwrap().light_is_settled()
-}
-
-/// Runs frames after a stream until the world's light is settled, for at
-/// most a minute. Returns how long that took, in milliseconds.
-#[cfg(feature = "light_propagation")]
-fn settle_light<C: VoxelWorldConfig>(app: &mut App) -> f64 {
-    let start = Instant::now();
-    while start.elapsed() < std::time::Duration::from_secs(60) {
-        if light_is_settled::<C>(app) {
-            break;
-        }
-        app.update();
-    }
-    assert!(light_is_settled::<C>(app), "light didn't settle");
-    start.elapsed().as_secs_f64() * 1000.0
-}
-
-/// How a stream into a lit world went, up to its light settling.
-#[cfg(feature = "light_propagation")]
-struct LitStreamIn {
-    /// As `stream_in`'s.
-    stream: StreamIn,
-    /// Time until the chunk lifecycle was quiet and light settled, whichever
-    /// came later.
-    settled_ms: f64,
-    /// Time until the lifecycle was quiet and no relight was queued, running
-    /// or waiting to land, whichever came later: `settled_ms` without the
-    /// sky probes and fill probes that run on after the stream.
-    relit_ms: f64,
-    /// Whether the wall-clock cap ended the run before light settled.
-    capped: bool,
-}
-
-/// Runs frames until the lifecycle has been quiet and light settled for
-/// `SETTLE_FRAMES`, or for at most `cap` of wall-clock time. Relights and
-/// sky and fill probes count, and so do the remeshes they cause.
-///
-/// Calls `at_quiet` once, on the first frame the lifecycle has been quiet for
-/// `SETTLE_FRAMES`, where `stream_in` would have stopped.
-#[cfg(feature = "light_propagation")]
-fn stream_in_settled<C: VoxelWorldConfig>(
-    app: &mut App,
-    cap: std::time::Duration,
-    mut at_quiet: impl FnMut(&mut App),
-) -> LitStreamIn {
-    let start = Instant::now();
-    let near = near_offsets();
-    let mut settled_state = SystemState::<VoxelWorld<C>>::new(app.world_mut());
-    let mut near_time_ms = None;
-    let mut frame_times = Vec::new();
-    let mut last_count = chunk_count::<C>(app);
-    let mut last_change = (0, 0.0);
-    // The frame light last settled on, and the time at its end.
-    let mut settled_at: Option<(u32, f64)> = None;
-    let mut relit_at: Option<f64> = None;
-    let mut frame = 0;
-    let mut was_quiet = false;
-    let capped = loop {
-        frame += 1;
-        let frame_start = Instant::now();
-        app.update();
-        frame_times.push(frame_start.elapsed().as_secs_f64() * 1000.0);
-        let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
-        if near_time_ms.is_none() && coverage::<C>(app, &near) >= 1.0 {
-            near_time_ms = Some(elapsed_ms);
-        }
-        let count = chunk_count::<C>(app);
-        let tracker = app.world().resource::<Tracker>();
-        let waiting = tracker.in_view && count != tracker.ready.len();
-        if count != last_count || tracker.last_change == tracker.frame || waiting {
-            last_change = (frame, elapsed_ms);
-        }
-        last_count = count;
-        let settled = settled_state.get(app.world()).unwrap().light_is_settled();
-        let relit = bevy_voxel_world::light_bench::relights_are_settled::<C>(app.world());
-        relit_at = match (relit, relit_at) {
-            (false, _) => None,
-            (true, None) => Some(elapsed_ms),
-            (true, at) => at,
-        };
-        settled_at = match (settled, settled_at) {
-            (false, _) => None,
-            (true, None) => Some((frame, elapsed_ms)),
-            (true, at) => at,
-        };
-        let quiet = count > 0 && frame - last_change.0 >= SETTLE_FRAMES;
-        if quiet && !was_quiet {
-            was_quiet = true;
-            at_quiet(app);
-        }
-        if quiet && settled_at.is_some_and(|(at, _)| frame - at >= SETTLE_FRAMES) {
-            break false;
-        }
-        if start.elapsed() >= cap {
-            break true;
-        }
-    };
-    let settled_ms = settled_at.map_or(f64::NAN, |(_, ms)| ms.max(last_change.1));
-    let last_frame = last_change.0.max(settled_at.map_or(frame, |(at, _)| at));
-    frame_times.truncate(last_frame as usize);
-    LitStreamIn {
-        stream: StreamIn {
-            frames: last_frame,
-            time_ms: last_change.1,
-            near_time_ms: near_time_ms.unwrap_or(last_change.1),
-            frame_times,
-        },
-        settled_ms,
-        relit_ms: relit_at.map_or(f64::NAN, |ms| ms.max(last_change.1)),
-        capped,
-    }
 }
 
 /// `stream_in` on a lit world, with what working out its direct sky and
@@ -2204,9 +1703,8 @@ fn scenario_stream_in_lit<C: VoxelWorldConfig<MaterialIndex = u8> + Default>(
         format!("{prefix}.main_thread_total_ms"),
         stats.main_thread_ms,
     );
-    // Sky fill's gates on the bench's worlds: no seeded solves, no relights
-    // from fill, and field updates of at most 2 µs per chunk during the
-    // stream. Checked by hand; nothing compares them.
+    // Report the costs of seeding, relighting and updating the field
+    // separately so changes in one cannot hide changes in another.
     let chunks = app.world().resource::<Tracker>().publishes.max(1) as f64;
     metrics.insert(format!("{prefix}.fill_seeded"), stats.fill_seeded as f64);
     metrics.insert(
@@ -2245,9 +1743,8 @@ fn scenario_stream_in_lit<C: VoxelWorldConfig<MaterialIndex = u8> + Default>(
 /// light cost: their solves in chunk tasks, their walks' lookups, the slots
 /// they took and the copies of their slots they keep.
 ///
-/// The cost gate for a coarse chunk's solve, walk included, is 250 µs a
-/// chunk in `coarse_solve_us_per_chunk`, set from the first runs in real
-/// chunk tasks at about 150 µs. It's checked by hand; nothing compares it.
+/// The `coarse_solve_us_per_chunk` metric includes the walk above each
+/// chunk. Compare it across runs with the same scene.
 #[cfg(feature = "light_propagation")]
 fn scenario_stream_in_lod<C: VoxelWorldConfig<MaterialIndex = u8> + Default>(
     prefix: &str,
@@ -2379,8 +1876,8 @@ const COLORED_CAVE_GATES: [(&str, f64); 2] = [
 /// The most that the solves per arrival of each coloured `caves` row may be,
 /// as a ratio to white in the same bench run.
 ///
-/// Where the most main thread of a coloured row in a frame is over 1 ms, it
-/// holds to the same ratio: see `main_thread_gate`.
+/// The same ratio applies to rows that exceed the main thread budget.
+/// See `main_thread_gate`.
 #[cfg(feature = "light_propagation")]
 const COLORED_CAVE_RATIO_GATES: [(&str, f64); 2] =
     [("caves_3_colors", 1.2), ("caves_8_colors", 1.3)];
@@ -2454,13 +1951,10 @@ fn scenario_cave_rows(runs: usize) -> Metrics {
 /// `row` unless the median is within `EDIT_MAIN_THREAD_GATE_US`, or its ratio
 /// to white in the same runs, `white`, is within `most`.
 ///
-/// An absolute limit alone would fail before colour adds anything, since the
-/// frames of white `caves` can take more than 1 ms of main thread while the
-/// world streams in. The ratio is taken run by run, since the rows interleave
-/// and a load spike weighs on both rows of one run. The median of the ratios
-/// is reported as `main_thread_max_frame_ms_to_white`. The frame of the worst
-/// run is reported as `main_thread_max_frame_ms_worst_run`, and gates
-/// nothing.
+/// Pair each sample with the white row from the same run so both reflect
+/// the same background load. The report lists the median of these ratios
+/// under `main_thread_max_frame_ms_to_white` and the worst run separately
+/// under `main_thread_max_frame_ms_worst_run`.
 #[cfg(feature = "light_propagation")]
 fn main_thread_gate(
     metrics: &mut Metrics,
@@ -3059,7 +2553,7 @@ fn report_stale(prefix: &str, fresh: &bevy_voxel_world::light_bench::FreshSolve)
 /// Returns how many runs a scenario that repeats itself makes: `runs`, or 1
 /// when profiling.
 fn repeats(runs: usize) -> usize {
-    if PROFILING.load(Ordering::Relaxed) {
+    if profiling() {
         1
     } else {
         runs
@@ -3403,6 +2897,81 @@ fn scenario_settings_lit() -> Metrics {
     metrics
 }
 
+/// How many frames in a row `invalidations_lit` invalidates a range.
+#[cfg(feature = "light_propagation")]
+const INVALIDATION_FRAMES: usize = 60;
+
+/// Invalidates a small range on the surface of the lit sine terrain once its
+/// light is at rest, every frame for `INVALIDATION_FRAMES` frames, and then
+/// lets light settle. A voxel editor invalidates its world this way while a
+/// brush stroke goes on. Each range is 4 voxels on a side, at one of four
+/// sites near the camera in turn.
+///
+/// It runs in two rows, at a spawning distance of 4 and of
+/// `SPAWNING_DISTANCE`, so the loaded chunks differ about fifteenfold. It
+/// reports the solves and sky probes the ranges cost, the frames light takes
+/// to settle after the last one, the most main thread light takes in a frame
+/// meanwhile, and the chunks loaded. The solves per range hold across the two
+/// rows when the cost doesn't grow with the loaded chunks. It gates nothing.
+#[cfg(feature = "light_propagation")]
+fn scenario_invalidations_lit<const DISTANCE: u32>(prefix: &str) -> Metrics {
+    use bevy_voxel_world::light_bench::light_stats;
+
+    type Stats = bevy_voxel_world::light_bench::LightStats;
+    let mut app = build_app(InvalidatedWorld::<DISTANCE>);
+    stream_in::<InvalidatedWorld<DISTANCE>>(&mut app);
+    settle_light::<InvalidatedWorld<DISTANCE>>(&mut app);
+    let stats = |app: &App| -> Stats {
+        light_stats::<InvalidatedWorld<DISTANCE>>(app.world()).unwrap()
+    };
+    let sites: Vec<IVec3> = [(16, 16), (40, 8), (8, 44), (36, 36)]
+        .into_iter()
+        .map(|(x, z)| IVec3::new(x, sine_height(x, z) - 2, z))
+        .collect();
+
+    let before = stats(&app);
+    let mut worst_ms: f64 = 0.0;
+    let mut timed_update = |app: &mut App| {
+        let main = stats(app).main_thread_ms;
+        app.update();
+        worst_ms = worst_ms.max(stats(app).main_thread_ms - main);
+    };
+    for frame in 0..INVALIDATION_FRAMES {
+        let site = sites[frame % sites.len()];
+        INVALIDATIONS
+            .lock()
+            .unwrap()
+            .push(VoxelRange::new(site, site + IVec3::splat(4)));
+        timed_update(&mut app);
+    }
+    let mut frames = 0;
+    while !light_is_settled::<InvalidatedWorld<DISTANCE>>(&mut app) {
+        timed_update(&mut app);
+        frames += 1;
+        assert!(frames < MAX_FRAMES, "light didn't settle after the ranges");
+    }
+    let after = stats(&app);
+
+    let mut metrics = Metrics::new();
+    let solves = (after.solves - before.solves) as f64;
+    metrics.insert(format!("{prefix}.solves"), solves);
+    metrics.insert(
+        format!("{prefix}.solves_per_range"),
+        solves / INVALIDATION_FRAMES as f64,
+    );
+    metrics.insert(
+        format!("{prefix}.probes"),
+        (after.probes - before.probes) as f64,
+    );
+    metrics.insert(format!("{prefix}.frames_to_settle"), frames as f64);
+    metrics.insert(format!("{prefix}.max_main_thread_ms"), worst_ms);
+    metrics.insert(
+        format!("{prefix}.chunks"),
+        chunk_count::<InvalidatedWorld<DISTANCE>>(&mut app) as f64,
+    );
+    metrics
+}
+
 /// `stream_in` on the world with lamps, lit, with what solving its light
 /// cost: in chunk tasks and relight tasks on the pool, against the same chunks
 /// solved one after another on one thread, and on the main thread landing
@@ -3658,10 +3227,8 @@ const CUT_FRAME_CAP: u32 = 600;
 #[cfg(feature = "dislodged_fragments")]
 const QUIET_CHECK_FRAMES: u32 = 10;
 
-/// The threshold of `fragments`: the most voxels a check of a dig that cuts
-/// nothing may visit on average, about 20% above its first run. The digs
-/// and the order a check floods in are fixed, so machine load doesn't move
-/// it.
+/// The maximum mean number of voxels visited per dig that cuts nothing
+/// loose. The scene fixes both the digs and the flood order.
 #[cfg(feature = "dislodged_fragments")]
 const FRAGMENT_DIG_VISITED_PER_CHECK: f64 = 22.0;
 
@@ -4639,9 +4206,7 @@ fn scenario_vehicle() -> Metrics {
 #[cfg(all(feature = "light_propagation", feature = "sub_grids"))]
 const VEHICLE_HOVER_FRAMES: u32 = 60;
 
-/// The thresholds of `vehicle_lit`'s tag map counts, as (metric, the most it
-/// may reach), each about 20% above its first run. The hull's path is the
-/// same every run, so machine load moves them little.
+/// The maximum count for each tag map metric along the fixed hull path.
 ///
 /// The world air around the hull's path is open sky at one level, so it
 /// needs no slot, and any slot it takes is over.
@@ -5197,10 +4762,8 @@ fn scenario_vehicle_lit_rows(runs: usize) -> Metrics {
         median_gate(&mut metrics, row, &name, EDIT_MAIN_THREAD_GATE_US);
     }
 
-    // The relights of the whole hull land in one frame of the build, which
-    // takes more than 1 ms of main thread in `vehicle_lit` too, so the build
-    // also passes within its ratio to `vehicle_lit`, as coloured `caves`
-    // passes within its ratio to white.
+    // The entire hull relights in one frame. Compare that frame with
+    // the same phase of the opaque vehicle build.
     let name = "build.max_main_thread_us";
     let key = format!("{row}.{name}");
     let ratios: Vec<f64> = glass
@@ -6054,44 +5617,6 @@ fn scenario_lift_burst_lit() -> Metrics {
     metrics
 }
 
-/// Combines repeated samples of the same metrics into one, key by key.
-fn combine(samples: &[Metrics], pick: impl Fn(&str, &[f64]) -> f64) -> Metrics {
-    samples[0]
-        .keys()
-        .map(|key| {
-            let values: Vec<f64> = samples.iter().map(|s| s[key]).collect();
-            (key.clone(), pick(key, &values))
-        })
-        .collect()
-}
-
-/// Runs `scenario` `runs` times within one process, and sums the runs up.
-///
-/// Interference only ever slows a run down, so whole-run totals take their
-/// best run. Everything else, already summarised over many frames, takes the
-/// median. `gate_failures`, `errors` and `stale_chunks` take the worst run: a
-/// promise of a scenario must hold in every run, and the median would read 0
-/// for a promise broken in fewer than half.
-fn run_repeatedly(runs: usize, scenario: impl Fn() -> Metrics) -> Metrics {
-    let samples: Vec<Metrics> = (0..runs).map(|_| scenario()).collect();
-    summarise(&samples)
-}
-
-/// Sums up the `samples` of repeated runs as `run_repeatedly` describes.
-fn summarise(samples: &[Metrics]) -> Metrics {
-    combine(samples, |key, values| {
-        match key.rsplit('.').next().unwrap() {
-            "time_ms" | "near_time_ms" | "settled_ms" | "relit_ms" => {
-                percentile(values, 0.0)
-            }
-            "chunks_per_s" | "gate_failures" | "errors" | "stale_chunks" => {
-                percentile(values, 1.0)
-            }
-            _ => percentile(values, 0.5),
-        }
-    })
-}
-
 fn load_average() -> Option<f64> {
     #[cfg(unix)]
     {
@@ -6115,10 +5640,10 @@ fn warn_if_noisy() {
 /// Runs every scenario, or only those named in `only` (comma-separated). When
 /// profiling, each runs once, without a warm-up.
 fn run_all(only: Option<&str>) -> Metrics {
-    let profiling = PROFILING.load(Ordering::Relaxed);
+    let profiling = profiling();
     if !profiling {
         warn_if_noisy();
-        // Unrecorded: the first scenario after a build or idle period runs measurably off.
+        // Warm up the first scenario before recording samples.
         eprintln!("warm-up...");
         scenario_stream_in::<SineWorld>("warm_up");
     }
@@ -6274,6 +5799,14 @@ fn run_all(only: Option<&str>) -> Metrics {
     step("edits_lamps", 1, &|| scenario_edits_lamps(repeats(RUNS)));
     #[cfg(feature = "light_propagation")]
     step("settings_lit", RUNS, &scenario_settings_lit);
+    #[cfg(feature = "light_propagation")]
+    step("invalidations_lit_near", RUNS, &|| {
+        scenario_invalidations_lit::<4>("invalidations_lit_near")
+    });
+    #[cfg(feature = "light_propagation")]
+    step("invalidations_lit", RUNS, &|| {
+        scenario_invalidations_lit::<{ SPAWNING_DISTANCE as u32 }>("invalidations_lit")
+    });
     #[cfg(feature = "dislodged_fragments")]
     step("fragments", FRAGMENT_RUNS, &scenario_fragments);
     #[cfg(feature = "sub_grids")]
@@ -6337,19 +5870,6 @@ const GLASS_GATES: [(&str, f64); 2] = [
     ("stale_chunks", 0.0),
 ];
 
-/// The ratio caps of a translucent row to its opaque twin in the same bench
-/// run, each as a metric and the most its ratio may be: see `twin_gates`.
-///
-/// Each cap sits a margin above the ratios of the first runs. A count of
-/// work moves little between runs, so its margin is smaller than the margin
-/// of a time.
-struct TwinCaps {
-    /// Counts of work, held as the ratio of the medians over the runs.
-    counts: &'static [(&'static str, f64)],
-    /// Times, held as the median of the ratios of each run.
-    times: &'static [(&'static str, f64)],
-}
-
 /// The caps of `forest_lit` to `forest_lit_opaque`.
 #[cfg(feature = "light_propagation")]
 const FOREST_LIT_CAPS: TwinCaps = TwinCaps {
@@ -6402,62 +5922,6 @@ fn glass_app<const SCENE: u8, const LIT: bool, const TRANSLUCENT: bool>() -> App
     app.insert_resource(GlassWorld::<SCENE, LIT, TRANSLUCENT>::camera());
     app.world_mut().resource_mut::<Tracker>().in_view = true;
     app
-}
-
-/// Returns the name of the opaque twin of the translucent row `row`.
-fn twin_of(row: &str) -> String {
-    format!("{row}_opaque")
-}
-
-/// Returns the runs of the translucent row `row` and of its opaque twin,
-/// each summed up as `run_repeatedly` sums up runs.
-fn summarise_twins(rows: &[Metrics], twins: &[Metrics]) -> Metrics {
-    let mut metrics = summarise(twins);
-    metrics.extend(summarise(rows));
-    metrics
-}
-
-/// Holds the translucent row `row` to its opaque twin, the row `twin`, by
-/// `caps`, in `metrics`, which holds both rows summed up. The lists `rows`
-/// and `twins` hold the runs of each in the order they ran, interleaved, so
-/// that run `i` of each saw the same load.
-///
-/// The ratio of each metric of `caps` is reported as `<name>_to_opaque`.
-/// Each ratio over its cap, or not a number, counts in the `gate_failures`
-/// of `row`. A count of work holds as the ratio of the medians, as the
-/// coloured rows hold theirs to white. A time holds as the median of the
-/// ratios of each run, since a load spike weighs on both rows of one run
-/// alike.
-fn twin_gates(
-    metrics: &mut Metrics,
-    row: &str,
-    twin: &str,
-    rows: &[Metrics],
-    twins: &[Metrics],
-    caps: &TwinCaps,
-) {
-    metrics.entry(format!("{row}.gate_failures")).or_default();
-    let put = |metrics: &mut Metrics, name: &str, ratio: f64, most: f64| {
-        metrics.insert(format!("{row}.{name}_to_opaque"), ratio);
-        if ratio > most || ratio.is_nan() {
-            eprintln!("{row}: {name} is {ratio:.3} of {twin}, over {most}");
-            *metrics.entry(format!("{row}.gate_failures")).or_default() += 1.0;
-        }
-    };
-    for &(name, most) in caps.counts {
-        let ratio =
-            metrics[&format!("{row}.{name}")] / metrics[&format!("{twin}.{name}")];
-        put(metrics, name, ratio, most);
-    }
-    for &(name, most) in caps.times {
-        let (key, twin_key) = (format!("{row}.{name}"), format!("{twin}.{name}"));
-        let ratios: Vec<f64> = rows
-            .iter()
-            .zip(twins)
-            .map(|(row, twin)| row[&key] / twin[&twin_key])
-            .collect();
-        put(metrics, name, percentile(&ratios, 0.5), most);
-    }
 }
 
 /// Streams the unlit glass world of `SCENE`, as the translucent row `row`
@@ -6765,20 +6229,6 @@ fn place_camera<C: VoxelWorldConfig>(app: &mut App, at: Vec3, target: Vec3) {
 
 // --- Gating ----------------------------------------------------------------
 
-enum Gate {
-    /// Lower is better: a regression when the relative increase exceeds the limit.
-    Lower(f64),
-    /// Like `Lower`, for small counts: a regression also needs an increase of
-    /// more than `min`.
-    LowerCount {
-        limit: f64,
-        min: f64,
-    },
-    /// Higher is better: a regression when the relative decrease exceeds the limit.
-    Higher(f64),
-    ReportOnly,
-}
-
 fn gate(key: &str) -> Gate {
     if key.starts_with("in_view_fly_through.")
         || key.starts_with("stream_in_lamps")
@@ -6814,8 +6264,7 @@ fn gate(key: &str) -> Gate {
     match key.rsplit('.').next().unwrap() {
         "p50_ms" | "time_ms" => Gate::Lower(0.05),
         "p99_ms" | "time_to_publish_ms" | "near_time_ms" => Gate::Lower(0.10),
-        // Stutter metrics rest on a handful of frames; with identical code they
-        // still move by up to about 10% (worst 1%) and 5 frames (counts).
+        // A few frames can dominate the stutter metrics.
         "worst_1pct_ms" => Gate::Lower(0.15),
         suffix if suffix.starts_with("over_") => Gate::LowerCount {
             limit: 0.20,
@@ -6824,95 +6273,6 @@ fn gate(key: &str) -> Gate {
         "chunks_per_s" | "coverage" => Gate::Higher(0.05),
         _ => Gate::ReportOnly,
     }
-}
-
-/// The relative change from `b` to `a`, with no change between two zeros.
-fn relative_change(b: f64, a: f64) -> f64 {
-    match (b, a) {
-        (0.0, 0.0) => 0.0,
-        (0.0, _) => f64::INFINITY,
-        _ => (a - b) / b,
-    }
-}
-
-/// Prints every metric of either side, the on gate and the ratio lines, and
-/// returns whether no gated metric regressed.
-///
-/// A metric on one side only prints as `new` (after only) or `gone` (before
-/// only) and gates nothing, so a scenario one build lacks still shows.
-fn compare(before: &Metrics, after: &Metrics) -> bool {
-    let mut ok = true;
-    println!(
-        "{:<38} {:>12} {:>12} {:>9}  gate",
-        "metric", "before", "after", "change"
-    );
-    let keys: BTreeSet<&String> = before.keys().chain(after.keys()).collect();
-    for key in keys {
-        let (b, a) = match (before.get(key), after.get(key)) {
-            (Some(b), Some(a)) => (b, a),
-            (None, Some(a)) => {
-                println!("{key:<38} {:>12} {a:>12.3} {:>9}  report", "-", "new");
-                continue;
-            }
-            (Some(b), None) => {
-                println!("{key:<38} {b:>12.3} {:>12} {:>9}  report", "-", "gone");
-                continue;
-            }
-            (None, None) => unreachable!(),
-        };
-        let change = relative_change(*b, *a);
-        let verdict = match gate(key) {
-            Gate::Lower(limit) if change > limit => "REGRESSED",
-            Gate::LowerCount { limit, min } if change > limit && a - b > min => {
-                "REGRESSED"
-            }
-            Gate::Higher(limit) if -change > limit => "REGRESSED",
-            Gate::ReportOnly => "report",
-            _ => "ok",
-        };
-        ok &= verdict != "REGRESSED";
-        println!(
-            "{key:<38} {b:>12.3} {a:>12.3} {:>+8.1}%  {verdict}",
-            change * 100.0
-        );
-    }
-    for (unlit, lit, gated) in ON_GATE {
-        let (Some(b), Some(a)) = (before.get(unlit), after.get(lit)) else {
-            continue;
-        };
-        let change = (a - b) / b;
-        let verdict = if !gated {
-            "report"
-        } else if change > ON_GATE_LIMIT || a.is_nan() {
-            "REGRESSED"
-        } else {
-            "ok"
-        };
-        ok &= verdict != "REGRESSED";
-        println!(
-            "{:<38} {b:>12.3} {a:>12.3} {:>+8.1}%  on gate {verdict}",
-            format!("{lit} vs {unlit}"),
-            change * 100.0
-        );
-    }
-    for (top, bottom) in RATIO_LINES {
-        let ratio = |metrics: &Metrics| Some(metrics.get(top)? / metrics.get(bottom)?);
-        let (b, a) = (ratio(before), ratio(after));
-        let cell =
-            |ratio: Option<f64>| ratio.map_or("-".to_string(), |r| format!("{r:.3}"));
-        let change = match (b, a) {
-            (None, None) => continue,
-            (Some(b), Some(a)) => format!("{:+.1}%", relative_change(b, a) * 100.0),
-            _ => String::new(),
-        };
-        println!(
-            "{:<38} {:>12} {:>12} {change:>9}  ratio report",
-            format!("{top} / {bottom}"),
-            cell(b),
-            cell(a),
-        );
-    }
-    ok
 }
 
 /// Ratio lines: two metrics of one build, as (numerator, denominator).
@@ -7004,160 +6364,23 @@ const ON_GATE: [(&str, &str, bool); 4] = [
 /// How much longer the on gate lets a lit stream take.
 const ON_GATE_LIMIT: f64 = 0.25;
 
-// --- Storage ---------------------------------------------------------------
-
-fn bench_dir() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/bench/chunk_lifecycle")
-}
-
-fn results_path(label: &str) -> PathBuf {
-    bench_dir().join(format!("{label}.json"))
-}
-
-fn binary_path(name: &str) -> PathBuf {
-    bench_dir().join(format!("{name}-bin"))
-}
-
-fn save(label: &str, metrics: &Metrics) {
-    let path = results_path(label);
-    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-    let body: Vec<String> = metrics
-        .iter()
-        .map(|(key, value)| format!("  \"{key}\": {value}"))
-        .collect();
-    std::fs::write(&path, format!("{{\n{}\n}}\n", body.join(",\n"))).unwrap();
-    eprintln!("wrote {}", path.display());
-}
-
-/// Reads the flat `{"key": number}` files written by `save`.
-fn load(label: &str) -> Metrics {
-    let path = results_path(label);
-    let text = std::fs::read_to_string(&path)
-        .unwrap_or_else(|e| panic!("can't read {}: {e}", path.display()));
-    text.trim()
-        .trim_start_matches('{')
-        .trim_end_matches('}')
-        .split(',')
-        .filter(|entry| !entry.trim().is_empty())
-        .map(|entry| {
-            let (key, value) = entry.split_once(':').unwrap();
-            (
-                key.trim().trim_matches('"').to_string(),
-                value.trim().parse().unwrap(),
-            )
-        })
-        .collect()
-}
-
-/// Loads a comma-separated list of labels and takes the median of each metric. Now
-/// and then a whole process runs well off the rest, so separate processes take the
-/// median, not the best, which would let one fast outlier decide.
-fn load_all(labels: &str) -> Metrics {
-    let samples: Vec<Metrics> = labels.split(',').map(load).collect();
-    combine(&samples, |_, values| percentile(values, 0.5))
-}
-
-fn save_binary(name: &str) {
-    let path = binary_path(name);
-    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-    std::fs::copy(std::env::current_exe().unwrap(), &path).unwrap();
-    eprintln!("wrote {}", path.display());
-}
-
-/// Runs `binary` as `run <label>`, passing `only` on as its scenario list.
-fn run_binary(binary: &Path, label: &str, only: Option<&str>) {
-    eprintln!("== {} run {label}", binary.display());
-    let status = Command::new(binary)
-        .args(["run", label])
-        .args(only)
-        .status()
-        .unwrap();
-    assert!(status.success(), "{} failed: {status}", binary.display());
-}
-
-/// Runs the saved `baseline` binary and this build alternately, then compares them.
-/// The order flips every round (ABBAAB…) so drift over the session hits both sides
-/// alike.
-///
-/// With `only`, a comma-separated list, both builds run only the listed
-/// scenarios. A scenario the baseline doesn't know records nothing there and
-/// prints as `new`.
-fn ab(baseline: &str, only: Option<&str>) -> bool {
-    let baseline = binary_path(baseline);
-    let this = std::env::current_exe().unwrap();
-    let mut before = Vec::new();
-    let mut after = Vec::new();
-    for round in 1..=AB_ROUNDS {
-        let before_label = format!("ab-before-{round}");
-        let after_label = format!("ab-after-{round}");
-        if round % 2 == 1 {
-            run_binary(&baseline, &before_label, only);
-            run_binary(&this, &after_label, only);
-        } else {
-            run_binary(&this, &after_label, only);
-            run_binary(&baseline, &before_label, only);
-        }
-        before.push(before_label);
-        after.push(after_label);
-    }
-    compare(&load_all(&before.join(",")), &load_all(&after.join(",")))
-}
-
 fn main() {
-    prefer_performance_cores();
     #[cfg(all(feature = "trace", not(feature = "trace_tracy")))]
     span_times::install();
-    // Cargo passes `--bench` to custom harnesses.
-    let args: Vec<String> = std::env::args()
-        .skip(1)
-        .filter(|a| a != "--bench")
-        .collect();
-    match args
-        .iter()
-        .map(String::as_str)
-        .collect::<Vec<_>>()
-        .as_slice()
-    {
-        ["run", label, rest @ ..] if rest.len() <= 1 => {
-            let metrics = run_all(rest.first().copied());
-            for (key, value) in &metrics {
-                println!("{key:<38} {value:>12.3}");
-            }
-            save(label, &metrics);
-        }
-        ["compare", before, after] => {
-            if !compare(&load_all(before), &load_all(after)) {
-                std::process::exit(1);
-            }
-        }
-        ["profile", scenario] => {
-            if !cfg!(feature = "trace_tracy") {
-                eprintln!("profile needs a Tracy build: add `--features trace_tracy`");
-                std::process::exit(2);
-            }
-            PROFILING.store(true, Ordering::Relaxed);
-            for (key, value) in &run_all(Some(scenario)) {
-                println!("{key:<38} {value:>12.3}");
-            }
-        }
-        ["save-binary", name] => save_binary(name),
-        ["ab", baseline, rest @ ..] if rest.len() <= 1 => {
-            if !ab(baseline, rest.first().copied()) {
-                std::process::exit(1);
-            }
-        }
-        [] => {}
-        _ => {
-            eprintln!(
-                "usage: chunk_lifecycle run <label> [<scenario>,…] | compare <before> <after> \
-                 | save-binary <name> | ab <baseline> [<scenario>,…] | profile <scenario>\n\
-                 \n\
-                 `ab` with a scenario list runs only those scenarios in both builds, as a quick \
-                 check; the run without a list is the binding one. `compare` and `ab` print a \
-                 metric found in one build only as `new` (after only) or `gone` (before only), \
-                 and print the ratio lines in `RATIO_LINES`; neither kind gates anything."
-            );
-            std::process::exit(2);
-        }
-    }
+    harness::main(Bench {
+        name: "chunk_lifecycle",
+        results: PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target/bench/chunk_lifecycle"),
+        run: run_all,
+        gate,
+        ratio_lines: &RATIO_LINES,
+        on_gate: &ON_GATE,
+        on_gate_limit: ON_GATE_LIMIT,
+        on_thread_start: prefer_performance_cores,
+        profiler: if cfg!(feature = "trace_tracy") {
+            Some(add_profiling)
+        } else {
+            None
+        },
+    });
 }

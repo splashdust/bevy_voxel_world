@@ -1,0 +1,91 @@
+{
+  "materials": [
+    {
+      "base_color": [
+        0.14,
+        0.24,
+        0.055
+      ],
+      "id": 1,
+      "name": "topsoil"
+    },
+    {
+      "base_color": [
+        0.27,
+        0.14,
+        0.065
+      ],
+      "id": 2,
+      "name": "subsoil"
+    },
+    {
+      "base_color": [
+        0.31,
+        0.33,
+        0.36
+      ],
+      "id": 3,
+      "name": "stone"
+    },
+    {
+      "base_color": [
+        0.79,
+        0.66,
+        0.42
+      ],
+      "id": 4,
+      "name": "sand"
+    },
+    {
+      "base_color": [
+        0.87,
+        0.93,
+        0.97
+      ],
+      "id": 5,
+      "name": "snow"
+    },
+    {
+      "base_color": [
+        0.43,
+        0.29,
+        0.21
+      ],
+      "id": 6,
+      "name": "strata"
+    },
+    {
+      "base_color": [
+        0.43,
+        0.36,
+        0.38
+      ],
+      "id": 7,
+      "name": "granite"
+    },
+    {
+      "base_color": [
+        0.24,
+        0.21,
+        0.18
+      ],
+      "id": 8,
+      "name": "gravel"
+    },
+    {
+      "base_color": [
+        0.035,
+        0.22,
+        0.38,
+        0.55
+      ],
+      "id": 9,
+      "name": "water",
+      "translucency": {
+        "back_faces": false,
+        "draw": "blended",
+        "inner_faces": false
+      }
+    }
+  ]
+}

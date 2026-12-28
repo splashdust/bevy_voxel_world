@@ -66,10 +66,9 @@ impl VoxelWorldConfig for MyWorld {
         ]
     }
 
-    // The settings every translucent face of the world shares. Mips keep far
-    // leaves from shimmering.
-    fn translucent_look(&self) -> TranslucentLook {
-        TranslucentLook {
+    // Mipmaps keep distant leaves from shimmering.
+    fn material_render_settings(&self) -> MaterialRenderSettings {
+        MaterialRenderSettings {
             mips: Some(Mips::KeepCoverage),
             ..default()
         }
@@ -79,10 +78,8 @@ impl VoxelWorldConfig for MyWorld {
         Some(LightPropagation::default())
     }
 
-    fn voxel_lookup_delegate(&self) -> VoxelLookupDelegate<Block> {
-        Box::new(|_chunk_position, _lod, _previous| {
-            Box::new(|position, _previous| room(position))
-        })
+    fn generator(&self) -> impl VoxelWorldGenerator<Block> {
+        generator_fn(|_key| room)
     }
 
     fn texture_index_mapper(&self) -> Arc<dyn Fn(Block) -> [u32; 3] + Send + Sync> {

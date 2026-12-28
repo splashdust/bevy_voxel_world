@@ -28,7 +28,7 @@ npm run build:demo
 npm run dev
 ```
 
-`npm run build:demo` puts the demo in `public/voxel_demo`, with the `light_mountain_house` example's voxel texture from `assets/`. The first run takes several minutes. Re-run it after changing `voxel_demo/`, the example or the crate.
+`npm run build:demo` puts the demo in `public/voxel_demo` with the voxel texture from `assets/` used by `light_mountain_house`. Re-run it after changing `voxel_demo/`, the example or the crate.
 
 ## Docs section
 

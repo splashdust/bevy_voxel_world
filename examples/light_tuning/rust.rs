@@ -98,10 +98,10 @@ fn sky_fill_rust(fill: &Option<SkyFill>) -> String {
     }
 }
 
-fn look_rust(look: &LightLook) -> String {
-    let default = LightLook::default();
+fn rendering_rust(rendering: &LightRenderSettings) -> String {
+    let default = LightRenderSettings::default();
     let mut fields = Vec::new();
-    differing!(fields, look, default,
+    differing!(fields, rendering, default,
         smoothing => |smoothing| format!("LightSmoothing::{smoothing:?}"),
         sky_falloff => curve_rust,
         voxel_falloff => curve_rust,
@@ -113,7 +113,7 @@ fn look_rust(look: &LightLook) -> String {
         ao => |ao| format!("LightAo::{ao:?}"),
         minimum_brightness => debug,
     );
-    literal("LightLook", fields)
+    literal("LightRenderSettings", fields)
 }
 
 /// `light` as a Rust expression, naming only the fields that differ from
@@ -131,7 +131,7 @@ pub fn light_rust(light: &LightPropagation) -> String {
         sky_fill => sky_fill_rust,
         precision => |precision| format!("LightPrecision::{precision:?}"),
         slot_capacity => debug,
-        look => look_rust,
+        rendering => rendering_rust,
         sky_record_cap => bytes_rust,
         wasm_relight_budget => duration_rust,
         sub_grid_sky => |sky| format!("SubGridSky::{sky:?}"),
@@ -196,7 +196,7 @@ mod tests {
     #[test]
     fn the_default_voxel_falloff_prints_as_itself() {
         assert_eq!(
-            curve_rust(&LightLook::default().voxel_falloff),
+            curve_rust(&LightRenderSettings::default().voxel_falloff),
             "LevelCurve::exponential_to_black(0.7)"
         );
     }
@@ -223,7 +223,7 @@ mod tests {
             })),
             precision: LightPrecision::Steps256,
             slot_capacity: 343,
-            look: LightLook {
+            rendering: LightRenderSettings {
                 smoothing: LightSmoothing::Stepped,
                 sky_falloff: LevelCurve::gamma(2.2),
                 sun: SunGate::ByLevel(LevelCurve::linear()),

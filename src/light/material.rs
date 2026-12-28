@@ -1,12 +1,9 @@
 //! Lit chunk materials
 //!
-//! This module wraps the material of a lit world that shows its light in
-//! [`VoxelWorldBindings`], the extension the crate adds, and gives the wrapped
-//! material to the chunks of the world. The extension binds the light texture, the look, the colour texture
-//! and, with the `sub_grids` feature, the tag map, for the shader to read
-//! light from. The systems here keep those bindings current as the textures
-//! are made, replaced or grown, and as the look or the light colours of the
-//! world change.
+//! This module adds [`VoxelWorldBindings`] to the material of a world that
+//! shows propagated light. The extension binds the light and colour textures,
+//! the light render settings and, with the `sub_grids` feature, the tag map.
+//! The systems here keep those bindings up to date.
 //!
 //! # The material wrap
 //!
@@ -21,9 +18,9 @@
 //! unlit world, a world with `shown: false` and a `VoxelWorldPlugin::minimal()`
 //! world keep their material unwrapped, or get none.
 //!
-//! The extension holds what the shader needs to read light, the light texture
-//! of the world and its look. They sit at bindings the crate keeps for itself,
-//! 200 to 219. The extension has no shader of its own, so the world material
+//! The extension holds the light texture and render settings a shader
+//! needs to read light. The crate reserves bindings 200 to 219 for them.
+//! The extension has no shader of its own, so the world material
 //! keeps its shaders. A shader that wants light imports the
 //! `bevy_voxel_world::light` module, which declares those bindings. The one
 //! exception is a world whose material is exactly `StandardMaterial`. The Bevy
@@ -134,7 +131,7 @@
 //! through the glass, and the cap lets the sky of the world in there too.
 //!
 //! Under [`SubGridSky::Enclosed`](super::config::SubGridSky) with sky light on,
-//! the `enclosure_caps_voxel` field of the look caps the world voxel light by
+//! the `enclosure_caps_voxel` field of the uniform caps the world voxel light by
 //! the same sky light level. So the emissive voxels of the world don't light
 //! the inside of a closed cabin through its walls. The face shows the larger
 //! of that capped level and the voxel light level of the sub-grid, so the
@@ -273,7 +270,7 @@ use crate::voxel_world_internal::Internals;
 pub type VoxelWorldMaterial<M> = ExtendedMaterial<M, VoxelWorldBindings<M>>;
 
 /// The extension the crate adds to the material of a lit world: the light
-/// texture of the world and how light looks, for the `bevy_voxel_world::light`
+/// texture and light render settings, for the `bevy_voxel_world::light`
 /// shader module.
 ///
 /// It passes on `enable_prepass` and `enable_shadows` from `M`, and adds the
@@ -281,7 +278,7 @@ pub type VoxelWorldMaterial<M> = ExtendedMaterial<M, VoxelWorldBindings<M>>;
 /// exactly `StandardMaterial`, which gets the lit PBR shader of the crate.
 /// That shader draws any mesh, with or without the texture index of the crate,
 /// and vertex colours tint the base colour as they do in the Bevy shader. The
-/// [`LightAo`] setting of the look doesn't apply to it, since the vertex
+/// [`LightAo`] setting doesn't apply to it, since the vertex
 /// colour belongs to the mesher. Any other `M`, including
 /// `ExtendedMaterial<StandardMaterial, _>`, reads light in its own shader by
 /// importing the `bevy_voxel_world::light` module, which declares the
@@ -290,7 +287,7 @@ pub type VoxelWorldMaterial<M> = ExtendedMaterial<M, VoxelWorldBindings<M>>;
 /// Bindings 200 to 219 belong to the crate, and the extension uses these:
 ///
 /// - Binding 200 holds the light texture of the world, and binding 201 holds
-///   the look.
+///   the light render settings.
 /// - With the `sub_grids` feature, binding 202 holds the tag map of the world,
 ///   and the extension adds the `SUB_GRIDS` shader def.
 /// - Binding 203 holds the colour texture of the world. The extension adds the
@@ -315,7 +312,7 @@ pub type VoxelWorldMaterial<M> = ExtendedMaterial<M, VoxelWorldBindings<M>>;
 /// - On the colour that `apply_pbr_lighting` returns, it calls
 ///   `finish_voxel_light`. That call removes the sun where the sun gate
 ///   shuts it, and gives the reflections of an environment map the sky light
-///   colour while the `tinted_reflections` of the look is on.
+///   colour while the `tinted_reflections` is on.
 ///
 /// A shader that calls `remove_unshadowed_sun` in place of
 /// `finish_voxel_light` still compiles, and draws white reflections under
@@ -367,7 +364,7 @@ pub struct VoxelWorldBindings<M: Material> {
     #[texture(200, dimension = "3d", sample_type = "u_int")]
     light_texture: Handle<Image>,
     #[uniform(201)]
-    look: LookUniform,
+    rendering: LightRenderUniform,
     /// The world's tag map, or a placeholder of one empty entry until the
     /// world has a sub-grid.
     #[cfg(feature = "sub_grids")]
@@ -411,10 +408,10 @@ impl<M: Material> From<&VoxelWorldBindings<M>> for VoxelWorldBindingsKey {
 }
 
 impl<M: Material> VoxelWorldBindings<M> {
-    /// The look the shader reads.
+    /// Returns the light render settings the shader reads.
     #[cfg(test)]
-    pub(crate) fn look(&self) -> &LookUniform {
-        &self.look
+    pub(crate) fn rendering(&self) -> &LightRenderUniform {
+        &self.rendering
     }
 
     /// The colour texture the shader reads.
@@ -488,13 +485,13 @@ fn lit_pbr_shader<M: Material>() -> ShaderRef {
     }
 }
 
-/// A world's [`LightLook`](super::config::LightLook) as the shader reads it, the `LightLook` struct of
-/// the `bevy_voxel_world::light` module.
+/// The shader representation of [`LightRenderSettings`](super::config::LightRenderSettings)
+/// in the `bevy_voxel_world::light` module.
 ///
 /// Each curve is 16 levels as 4 `vec4`s, with level 0 forced to 0, so a
 /// face with no light stays black whatever the curve says.
 #[derive(Clone, Copy, Debug, PartialEq, ShaderType)]
-pub(crate) struct LookUniform {
+pub(crate) struct LightRenderUniform {
     pub sky_falloff: [Vec4; 4],
     pub voxel_falloff: [Vec4; 4],
     /// How much of Bevy's directional lights reaches each sky light level,
@@ -525,11 +522,11 @@ pub(crate) struct LookUniform {
     pub tinted_reflections: u32,
 }
 
-impl LookUniform {
-    /// The uniform for `config`'s look, which must be clamped.
+impl LightRenderUniform {
+    /// Returns the uniform for the clamped render settings in `config`.
     pub fn new(config: &LightPropagation) -> Self {
-        let look = &config.look;
-        let (sun, sun_step) = match &look.sun {
+        let rendering = &config.rendering;
+        let (sun, sun_step) = match &rendering.sun {
             SunGate::DirectSkyOnly => {
                 let mut brightness = [0.0; 16];
                 brightness[15] = 1.0;
@@ -538,15 +535,15 @@ impl LookUniform {
             SunGate::ByLevel(curve) => (curve.clone(), 0.0),
         };
         Self {
-            sky_falloff: table(&look.sky_falloff),
-            voxel_falloff: table(&look.voxel_falloff),
+            sky_falloff: table(&rendering.sky_falloff),
+            voxel_falloff: table(&rendering.voxel_falloff),
             sun_falloff: table(&sun),
             sun_step,
-            voxel_brightness: look.voxel_brightness,
-            emissive_glow: look.emissive_glow,
-            minimum_brightness: look.minimum_brightness,
-            smoothed: (look.smoothing == LightSmoothing::Smoothed) as u32,
-            ao: match look.ao {
+            voxel_brightness: rendering.voxel_brightness,
+            emissive_glow: rendering.emissive_glow,
+            minimum_brightness: rendering.minimum_brightness,
+            smoothed: (rendering.smoothing == LightSmoothing::Smoothed) as u32,
+            ao: match rendering.ao {
                 LightAo::IndirectLight => 0,
                 LightAo::BaseColor => 1,
                 LightAo::Off => 2,
@@ -556,8 +553,8 @@ impl LookUniform {
             enclosure_caps_voxel: config.enclosure_caps_voxel_light() as u32,
             #[cfg(not(feature = "sub_grids"))]
             enclosure_caps_voxel: 0,
-            tinted_glow: look.tinted_glow as u32,
-            tinted_reflections: look.tinted_reflections as u32,
+            tinted_glow: rendering.tinted_glow as u32,
+            tinted_reflections: rendering.tinted_reflections as u32,
         }
     }
 }
@@ -627,7 +624,7 @@ pub(crate) fn add_light_shader(shaders: &mut Assets<Shader>) {
 ///
 /// `make_variant` makes the material of a face group of translucent faces
 /// from `base`. The variant of the wrapped material is a copy of it whose
-/// `base` is the variant, so it binds the same textures and look, and the
+/// `base` is the variant, so it binds the same textures and render settings, and the
 /// systems that keep those up to date reach it too.
 pub(crate) fn add_lit_material_path<C: VoxelWorldConfig, M: Material>(
     app: &mut App,
@@ -654,7 +651,7 @@ where
         &mut app.world_mut().resource_mut::<Assets<Image>>(),
     );
     super::read_light_colors(&mut route, world);
-    let look = LookUniform::new(&config);
+    let rendering = LightRenderUniform::new(&config);
     #[cfg(feature = "sub_grids")]
     let tag_map =
         TagMapBinding::<C>::new(&mut app.world_mut().resource_mut::<Assets<Image>>());
@@ -665,7 +662,7 @@ where
     );
     let color_binding = ColorBinding::<C>::new(&route);
     let handle = base.map(|base| {
-        let material = wrap(base, textures, look);
+        let material = wrap(base, textures, rendering);
         app.world_mut()
             .resource_mut::<Assets<VoxelWorldMaterial<M>>>()
             .add(material)
@@ -723,7 +720,7 @@ where
                 .after(super::follow_config::<C>)
                 .after(route::make_color_texture::<C>)
                 .before(AssetEventSystems),
-            apply_look::<C, M>
+            apply_render_settings::<C, M>
                 .run_if(resource_changed::<C>)
                 .after(super::follow_config::<C>)
                 .after(release_texture::<C, M>)
@@ -787,17 +784,17 @@ impl Textures {
     }
 }
 
-/// `base` wrapped with a world's textures and look.
+/// Wraps `base` with the textures and render settings of a world.
 fn wrap<M: Material>(
     base: M,
     textures: Textures,
-    look: LookUniform,
+    rendering: LightRenderUniform,
 ) -> VoxelWorldMaterial<M> {
     ExtendedMaterial {
         base,
         extension: VoxelWorldBindings {
             light_texture: textures.light,
-            look,
+            rendering,
             #[cfg(feature = "sub_grids")]
             tag_map: textures.tag_map,
             light_colors: textures.light_colors,
@@ -846,30 +843,27 @@ fn wrap_hand_added_material<C: VoxelWorldConfig, M: Material>(
     let Some(base) = materials.and_then(|materials| materials.get(id).cloned()) else {
         return;
     };
-    let look = LookUniform::new(&settings.config);
+    let rendering = LightRenderUniform::new(&settings.config);
     let textures = Textures::of(
         &route,
         #[cfg(feature = "sub_grids")]
         &tag_map,
     );
-    let handle = wrapped.add(wrap(base, textures, look));
+    let handle = wrapped.add(wrap(base, textures, rendering));
     state.wrapped_from = Some(id);
     world_material.handle = Some(handle.clone());
     commands.insert_resource(VoxelWorldMaterialHandle { handle });
 }
 
-/// Writes world `C`'s look into the uniform of each of its materials whose
-/// look differs from the one the world last applied.
+/// Updates the light render settings of each material in world `C`.
 ///
 /// A world's materials are those binding its light texture, or its
 /// placeholder before the texture is made: its material, and any earlier copy
 /// of a hand-added material that chunks still show.
 ///
-/// It runs only on frames where the world's config changed, and writes a
-/// material only when its look changed, since a write makes Bevy prepare the
-/// material's bind group again. It runs before Bevy sends this frame's asset
-/// events, so the frame renders the new look.
-fn apply_look<C: VoxelWorldConfig, M: Material>(
+/// Runs when the config changes, before Bevy sends the asset events for
+/// this frame. Skips unchanged uniforms so Bevy can reuse the bind groups.
+fn apply_render_settings<C: VoxelWorldConfig, M: Material>(
     settings: Res<LightSettings<C>>,
     route: Res<LightRoute<C>>,
     mut materials: ResMut<Assets<VoxelWorldMaterial<M>>>,
@@ -877,19 +871,19 @@ fn apply_look<C: VoxelWorldConfig, M: Material>(
     <VoxelWorldMaterial<M> as AsBindGroup>::Data:
         PartialEq + Eq + std::hash::Hash + Clone,
 {
-    let look = LookUniform::new(&settings.config);
+    let rendering = LightRenderUniform::new(&settings.config);
     let texture = route.texture().id();
     let changed: Vec<_> = materials
         .iter()
         .filter(|(_, material)| {
             material.extension.light_texture.id() == texture
-                && material.extension.look != look
+                && material.extension.rendering != rendering
         })
         .map(|(id, _)| id)
         .collect();
     for id in changed {
         if let Some(mut material) = materials.get_mut(id) {
-            material.extension.look = look;
+            material.extension.rendering = rendering;
         }
     }
 }
@@ -1217,7 +1211,7 @@ fn bind_tag_map<C: VoxelWorldConfig, M: Material>(
 
 #[cfg(test)]
 mod tests {
-    use super::super::config::LightLook;
+    use super::super::config::LightRenderSettings;
     use super::*;
     use crate::voxel_material::DefaultVoxelMaterial;
 
@@ -1274,13 +1268,13 @@ mod tests {
     }
 
     #[test]
-    fn the_looks_uniform_fits_webgl2s_uniform_block_and_level_0_is_black() {
-        assert!(LookUniform::min_size().get() <= 16 * 1024);
+    fn the_light_render_uniform_fits_webgl2s_uniform_block_and_level_0_is_black() {
+        assert!(LightRenderUniform::min_size().get() <= 16 * 1024);
 
         let mut config = LightPropagation::default();
-        config.look.sky_falloff.brightness[0] = 0.5;
-        config.look.voxel_falloff.brightness[0] = 0.5;
-        let uniform = LookUniform::new(&config);
+        config.rendering.sky_falloff.brightness[0] = 0.5;
+        config.rendering.voxel_falloff.brightness[0] = 0.5;
+        let uniform = LightRenderUniform::new(&config);
         assert_eq!(uniform.sky_falloff[0].x, 0.0);
         assert_eq!(uniform.voxel_falloff[0].x, 0.0);
         assert_eq!(uniform.sun_falloff[0].x, 0.0);
@@ -1294,7 +1288,7 @@ mod tests {
     #[test]
     fn the_sun_steps_between_direct_sky_and_the_brightest_level_beside_it() {
         let step = |sky_reach, precision| {
-            LookUniform::new(&LightPropagation {
+            LightRenderUniform::new(&LightPropagation {
                 sky_reach,
                 precision,
                 ..default()
@@ -1315,8 +1309,8 @@ mod tests {
             (step(14, LightPrecision::Steps256) - (beside_14 + 15.0) / 2.0).abs() < 1e-5
         );
 
-        let by_level = LookUniform::new(&LightPropagation {
-            look: LightLook {
+        let by_level = LightRenderUniform::new(&LightPropagation {
+            rendering: LightRenderSettings {
                 sun: SunGate::ByLevel(LevelCurve::default()),
                 ..default()
             },

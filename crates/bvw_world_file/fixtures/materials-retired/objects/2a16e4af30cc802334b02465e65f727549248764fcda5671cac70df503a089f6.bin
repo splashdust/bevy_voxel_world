@@ -1,0 +1,22 @@
+{
+  "materials": [
+    {
+      "id": 0,
+      "name": "stone"
+    },
+    {
+      "id": 300,
+      "name": "brass"
+    }
+  ],
+  "retired": [
+    {
+      "id": 1,
+      "mygame:footstep": "squelch",
+      "name": "mud"
+    },
+    {
+      "id": 5
+    }
+  ]
+}

@@ -1,0 +1,21 @@
+{
+  "format_version": 1,
+  "hash_algorithm": "blake3",
+  "region_edge": 128,
+  "sections": [
+    {
+      "compression": "none",
+      "encoding": "image/png",
+      "id": 1,
+      "index": {
+        "hash": "bba54f100536e010af0000c68edfac123966b8441072350a003c6d30be482746",
+        "layout": "flat",
+        "size": 118
+      },
+      "keys": "name",
+      "kind": "bvw:images",
+      "required": false
+    }
+  ],
+  "writer": "bvw_world_file 0.1.0"
+}

@@ -1,9 +1,11 @@
-//! Edit deltas: the voxel edits of one level-0 chunk that changed in one
-//! commit, as a value a game can send to another world or write to disk.
+//! Edit deltas
 //!
-//! [`EditDelta`], [`EditsCommitted`] and [`EditGap`] are also in the prelude.
-//! This module adds the forms a delta's voxels take, [`Voxels`] and [`Mask`],
-//! and the guide below to syncing and saving voxel edits.
+//! This module holds the forms that the voxels of an edit delta take,
+//! [`Voxels`] and [`Mask`], and the guide below to syncing and saving voxel
+//! edits. An [`EditDelta`] holds the voxel edits of one level-0 chunk that
+//! changed in one commit, as a value a game can send to another world or
+//! write to disk. [`EditDelta`], [`EditsCommitted`] and [`EditGap`] are also
+//! in the prelude.
 //!
 //! A commit writes an [`EditsCommitted`] message for each of the world's
 //! level-0 chunks whose voxel edits changed, carrying the chunk's
@@ -86,6 +88,36 @@
 //! chunk task looks up their voxels again rather than starting from the
 //! voxels they published, which have the edits in them. Until then, a cleared
 //! voxel reads the voxel its chunk last published.
+//!
+//! # Saving over a world file
+//!
+//! A world whose generator reads a world file, with the `world_file`
+//! feature, saves and loads its edits by the same recipe: the full delta of
+//! each chunk in [`VoxelWorld::edited_chunks`] to save, and a forget, then an
+//! apply of each saved delta, to load. Edits name world positions and
+//! material indices, so they mean the same over any revision of the world
+//! file. A load can apply them at any time, even before the world file has
+//! opened, and a save loaded at startup shows in the first chunks.
+//!
+//! Beside the edits, a save can record `WorldFile::identity`, which tells
+//! the revision of the world file the edits were made over. The crate never
+//! refuses, drops or moves edits because the identity differs, and reports
+//! nothing: the game compares, and decides. A revision that changed no voxel
+//! still has a new identity.
+//!
+//! A game can ship edit deltas with its content, in a section of its own in
+//! the world file, but content it ships belongs in the authored voxels:
+//!
+//! - Shipped edits can't be told apart from the edits of the player.
+//!   `full_delta` and `edited_chunks` give them back with every other edit
+//!   of the world.
+//! - Shipped edits never stream. A world holds every edit it is given,
+//!   wherever its cameras are.
+//! - A first load can pop. A chunk that spawned before the edits were
+//!   applied shows the authored voxels first, and then the edits.
+//! - Shipped edits are in the numbering of the game. They name materials by
+//!   the material indices of the game, not by the material IDs of the world
+//!   file, so a game that renumbers its materials rewrites them.
 //!
 //! # Sub-grids
 //!

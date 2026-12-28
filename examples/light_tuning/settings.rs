@@ -800,7 +800,7 @@ pub static SETTINGS: LazyLock<Vec<Setting>> = LazyLock::new(|| {
         },
         Setting {
             label: "Brightness",
-            rust: "look.voxel_brightness",
+            rust: "rendering.voxel_brightness",
             tab: Tab::Lamps,
             applies: Applies::Instant,
             about: "How bright voxel light is at level 15, multiplied by the \
@@ -811,14 +811,14 @@ pub static SETTINGS: LazyLock<Vec<Setting>> = LazyLock::new(|| {
                 max: 4000.0,
                 step: 250.0,
                 decimals: 0,
-                get: |t| t.light.look.voxel_brightness,
-                set: |t, value| t.light.look.voxel_brightness = value,
+                get: |t| t.light.rendering.voxel_brightness,
+                set: |t, value| t.light.rendering.voxel_brightness = value,
             },
             shown: always,
         },
         Setting {
             label: "Glow",
-            rust: "look.emissive_glow",
+            rust: "rendering.emissive_glow",
             tab: Tab::Lamps,
             applies: Applies::Instant,
             about: "How brightly a lamp's own faces glow, as a multiple of voxel \
@@ -829,14 +829,14 @@ pub static SETTINGS: LazyLock<Vec<Setting>> = LazyLock::new(|| {
                 max: 12.0,
                 step: 1.0,
                 decimals: 0,
-                get: |t| t.light.look.emissive_glow,
-                set: |t, value| t.light.look.emissive_glow = value,
+                get: |t| t.light.rendering.emissive_glow,
+                set: |t, value| t.light.rendering.emissive_glow = value,
             },
             shown: always,
         },
         Setting {
             label: "Tinted glow",
-            rust: "look.tinted_glow",
+            rust: "rendering.tinted_glow",
             tab: Tab::Lamps,
             applies: Applies::Instant,
             about: "Off, a lamp's own faces glow in their texture's colour, so \
@@ -845,14 +845,14 @@ pub static SETTINGS: LazyLock<Vec<Setting>> = LazyLock::new(|| {
             place: Place::Chamber,
             control: Control::Choice {
                 options: &["Off", "On"],
-                get: |t| t.light.look.tinted_glow as usize,
-                set: |t, index| t.light.look.tinted_glow = index == 1,
+                get: |t| t.light.rendering.tinted_glow as usize,
+                set: |t, index| t.light.rendering.tinted_glow = index == 1,
             },
             shown: always,
         },
         Setting {
             label: "Falloff",
-            rust: "look.voxel_falloff",
+            rust: "rendering.voxel_falloff",
             tab: Tab::Lamps,
             applies: Applies::Instant,
             about: "How quickly voxel light dims from one level to the next. \
@@ -861,15 +861,15 @@ pub static SETTINGS: LazyLock<Vec<Setting>> = LazyLock::new(|| {
             place: Place::Cave,
             control: Control::Choice {
                 options: &CURVE_LABELS,
-                get: |t| preset_of(&t.light.look.voxel_falloff).unwrap_or(0),
-                set: |t, index| t.light.look.voxel_falloff = curve(index),
+                get: |t| preset_of(&t.light.rendering.voxel_falloff).unwrap_or(0),
+                set: |t, index| t.light.rendering.voxel_falloff = curve(index),
             },
             shown: always,
         },
         // --- Shading -----------------------------------------------------------
         Setting {
             label: "Smoothing",
-            rust: "look.smoothing",
+            rust: "rendering.smoothing",
             tab: Tab::Shading,
             applies: Applies::Instant,
             about: "Blend light across a face, or show each voxel's level as a \
@@ -877,14 +877,14 @@ pub static SETTINGS: LazyLock<Vec<Setting>> = LazyLock::new(|| {
             place: Place::House,
             control: Control::Choice {
                 options: &["Smooth", "Stepped"],
-                get: |t| index_of(&SMOOTHINGS, &t.light.look.smoothing),
-                set: |t, index| t.light.look.smoothing = SMOOTHINGS[index],
+                get: |t| index_of(&SMOOTHINGS, &t.light.rendering.smoothing),
+                set: |t, index| t.light.rendering.smoothing = SMOOTHINGS[index],
             },
             shown: always,
         },
         Setting {
             label: "Sky falloff",
-            rust: "look.sky_falloff",
+            rust: "rendering.sky_falloff",
             tab: Tab::Shading,
             applies: Applies::Instant,
             about: "How quickly sky light dims from one level to the next, as the \
@@ -892,14 +892,14 @@ pub static SETTINGS: LazyLock<Vec<Setting>> = LazyLock::new(|| {
             place: Place::Cave,
             control: Control::Choice {
                 options: &CURVE_LABELS,
-                get: |t| preset_of(&t.light.look.sky_falloff).unwrap_or(0),
-                set: |t, index| t.light.look.sky_falloff = curve(index),
+                get: |t| preset_of(&t.light.rendering.sky_falloff).unwrap_or(0),
+                set: |t, index| t.light.rendering.sky_falloff = curve(index),
             },
             shown: always,
         },
         Setting {
             label: "Sun",
-            rust: "look.sun",
+            rust: "rendering.sun",
             tab: Tab::Shading,
             applies: Applies::Instant,
             about: "Where the sun shines: only on direct sky, so it stops at the \
@@ -908,14 +908,14 @@ pub static SETTINGS: LazyLock<Vec<Setting>> = LazyLock::new(|| {
             place: Place::Arch,
             control: Control::Choice {
                 options: &SUN_LABELS,
-                get: |t| sun_index(&t.light.look.sun),
-                set: |t, index| t.light.look.sun = sun(index),
+                get: |t| sun_index(&t.light.rendering.sun),
+                set: |t, index| t.light.rendering.sun = sun(index),
             },
             shown: always,
         },
         Setting {
             label: "Occlusion",
-            rust: "look.ao",
+            rust: "rendering.ao",
             tab: Tab::Shading,
             applies: Applies::Instant,
             about: "What darkens in the mesh's corners: ambient and voxel light \
@@ -923,14 +923,14 @@ pub static SETTINGS: LazyLock<Vec<Setting>> = LazyLock::new(|| {
             place: Place::Arch,
             control: Control::Choice {
                 options: &["Indirect", "All", "Off"],
-                get: |t| index_of(&AOS, &t.light.look.ao),
-                set: |t, index| t.light.look.ao = AOS[index],
+                get: |t| index_of(&AOS, &t.light.rendering.ao),
+                set: |t, index| t.light.rendering.ao = AOS[index],
             },
             shown: always,
         },
         Setting {
             label: "Minimum",
-            rust: "look.minimum_brightness",
+            rust: "rendering.minimum_brightness",
             tab: Tab::Shading,
             applies: Applies::Instant,
             about: "The least share of ambient light any face gets, so places no \
@@ -941,8 +941,8 @@ pub static SETTINGS: LazyLock<Vec<Setting>> = LazyLock::new(|| {
                 max: 0.2,
                 step: 0.01,
                 decimals: 2,
-                get: |t| t.light.look.minimum_brightness,
-                set: |t, value| t.light.look.minimum_brightness = value,
+                get: |t| t.light.rendering.minimum_brightness,
+                set: |t, value| t.light.rendering.minimum_brightness = value,
             },
             shown: always,
         },
@@ -1098,10 +1098,10 @@ mod tests {
     }
 
     #[test]
-    fn the_default_look_has_a_preset_for_every_curve() {
-        let look = LightLook::default();
-        assert!(preset_of(&look.sky_falloff).is_some());
-        assert!(preset_of(&look.voxel_falloff).is_some());
+    fn the_default_render_settings_have_a_preset_for_every_curve() {
+        let rendering = LightRenderSettings::default();
+        assert!(preset_of(&rendering.sky_falloff).is_some());
+        assert!(preset_of(&rendering.voxel_falloff).is_some());
     }
 
     #[test]

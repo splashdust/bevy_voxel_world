@@ -1,0 +1,9 @@
+{
+  "format_version": 1,
+  "writer": "bvw 0.19.3",
+  "hash_algorithm": "blake3",
+  "region_edge": 128,
+  "sections": [
+    { "id": 1, "kind": "bvw:markers", "encoding": "application/json", "compression": "none", "required": false, "keys": "region", "index": { "layout": "flat", "hash": "41a3f85c08cf218cd39d9e08794fc7555cee35c156fed486a51f61b55678001c", "size": 468 } }
+  ]
+}

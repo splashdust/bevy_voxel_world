@@ -60,7 +60,7 @@ needs_feature!(
     OpenFill,
     LightShape,
     LightPrecision,
-    LightLook,
+    LightRenderSettings,
     LightSmoothing,
     LevelCurve,
     SunGate,

@@ -14,6 +14,7 @@ mod debug_draw;
 #[cfg(feature = "dislodged_fragments")]
 mod dislodged_fragments;
 pub mod edits;
+mod generator;
 mod grid;
 /// Hooks for the crate's own sub-grid and fragment benchmarks. Not public
 /// API: it can change in any release.
@@ -26,9 +27,14 @@ mod light;
 #[cfg(not(feature = "light_propagation"))]
 mod light_off;
 mod material_table;
+pub mod materials;
 mod mesh_cache;
 mod meshing;
 mod plugin;
+/// Hooks for the streaming policy benchmark of the crate. Not public API: it
+/// can change in any release.
+#[doc(hidden)]
+pub mod policy_bench;
 mod pool_budget;
 mod streaming_policy;
 #[cfg(feature = "sub_grids")]
@@ -41,6 +47,8 @@ mod voxel_material;
 mod voxel_traversal;
 mod voxel_world;
 mod voxel_world_internal;
+#[cfg(feature = "world_file")]
+pub mod world_file;
 
 pub mod prelude {
     pub use crate::chunk::{Chunk, ChunkKey, MAX_LOD_LEVEL};
@@ -53,18 +61,31 @@ pub mod prelude {
     #[cfg(feature = "sub_grids")]
     pub use crate::edits::SubGridEditsCommitted;
     pub use crate::edits::{EditDelta, EditGap, EditsCommitted};
+    pub use crate::generator::{
+        generator_fn, ChunkAnswer, GeneratorFn, MeshLookup, StreamingReach,
+        VoxelLookupFn, VoxelRange, VoxelWorldGenerator, VoxelWorldGeneratorExt,
+        WithFallback, WithFillHint,
+    };
     #[cfg(all(feature = "light_propagation", feature = "sub_grids"))]
     pub use crate::light::config::SubGridSky;
     #[cfg(feature = "light_propagation")]
     pub use crate::light::config::{
-        Emission, LevelCurve, LightAo, LightLook, LightPrecision, LightPropagation,
-        LightShape, LightSmoothing, OpenFill, PathFill, Sky, SkyFill, SunGate,
+        Emission, LevelCurve, LightAo, LightPrecision, LightPropagation,
+        LightRenderSettings, LightShape, LightSmoothing, OpenFill, PathFill, Sky,
+        SkyFill, SunGate,
     };
     #[cfg(feature = "light_propagation")]
     pub use crate::light::LightLevels;
     #[cfg(not(feature = "light_propagation"))]
     pub use crate::light_off::*;
-    pub use crate::meshing::{ChunkMeshes, FaceGroup, MeshingInput, MeshingMaterials};
+    pub use crate::materials::{
+        FaceImages, FallbackMaterial, MaterialImage, MaterialImageError, MaterialImageId,
+        MaterialRenderSettings, MaterialSet, UntexturedImage, UntexturedReason,
+        VoxelMaterial,
+    };
+    pub use crate::meshing::{
+        ChunkMeshes, FaceGroup, MaterialSlots, MeshingInput, MeshingMaterials,
+    };
     pub use crate::plugin::VoxelWorldPlugin;
     #[cfg(feature = "sub_grids")]
     pub use crate::sub_grid::snap::GridRotation;
@@ -75,7 +96,6 @@ pub mod prelude {
     };
     pub use crate::translucency::{
         BackFaces, BlendedOrder, InnerFaces, LightFilter, Mips, Translucency,
-        TranslucentLook,
     };
     pub use crate::voxel::{VoxelFace, WorldVoxel, VOXEL_SIZE};
     pub use crate::voxel_world::{
@@ -107,6 +127,34 @@ pub mod debug {
 pub mod rendering {
     //! Materials, vertex layout and shaders for chunk meshes.
     //!
+    //! # Vertex attributes
+    //!
+    //! The mesher of the crate writes these attributes, which
+    //! [`vertex_layout`] gives the vertex shader of the crate, 48 bytes a
+    //! vertex:
+    //!
+    //! | Location | Attribute | Holds |
+    //! |---|---|---|
+    //! | 0 | `Mesh::ATTRIBUTE_POSITION` | The position in the padded local coordinates of the chunk. |
+    //! | 1 | `Mesh::ATTRIBUTE_NORMAL` | The normal. |
+    //! | 2 | `Mesh::ATTRIBUTE_UV_0` | The texture coordinates. |
+    //! | 8 | [`ATTRIBUTE_TEX_INDEX`] | The top, side and bottom texture indices of the voxel. |
+    //! | 9 | [`ATTRIBUTE_MATERIAL_SLOT_AND_AO`] | The ambient occlusion level in the low 2 bits, and the material slot in the rest. |
+    //!
+    //! The mesher writes no vertex colour. A mesher of your own may write
+    //! `Mesh::ATTRIBUTE_COLOR` in place of `ATTRIBUTE_MATERIAL_SLOT_AND_AO`,
+    //! which the vertex shader of the crate reads at location 5, as
+    //! [`vertex_layout_with_color`] gives it, and passes on as `color`. Its
+    //! faces then draw in material slot 0.
+    //!
+    //! The material slot of a face is where the default material finds the
+    //! colour of the material of the face. That colour multiplies the
+    //! texture, alpha included, on every path, the masking prepass of cutout
+    //! faces too. The colours
+    //! sit in a small texture by slot, so a change of colour shows on the
+    //! next frame with no remesh. A custom material ignores them. See
+    //! [`MaterialSlots`](crate::prelude::MaterialSlots).
+    //!
     //! # Vertex outputs
     //!
     //! The crate's vertex shader, [`VOXEL_TEXTURE_SHADER_HANDLE`], returns the
@@ -120,13 +168,14 @@ pub mod rendering {
     //! | 0 | `world_position` | The position in world space. |
     //! | 1 | `world_normal` | The normal in world space. |
     //! | 2 | `uv` | The mesher's texture coordinates. |
-    //! | 5 | `color` | The mesher's vertex colour. The crate's mesher puts ambient occlusion in it. |
+    //! | 5 | `color` | The ambient occlusion of the mesher of the crate, as a grey of 0.1, 0.3, 0.5 or 1.0 by level, or the vertex colour of a mesh that has one. |
     //! | 6 | `instance_index` | Flat. Present under Bevy's `VERTEX_OUTPUT_INSTANCE_INDEX` shader def. |
     //! | 8 | `tex_idx` | Flat. The top, side and bottom texture indices of the voxel, from [`texture_index_mapper`](crate::prelude::VoxelWorldConfig::texture_index_mapper). A back face holds them with the top and bottom swapped, so a shader that picks the face from `local_normal` shows the top texture on the inside of the top. |
     //! | 9 | `local_position` | The position in the chunk's padded local coordinates, centroid-sampled. |
     //! | 10 | `local_normal` | The normal in the chunk's padded local coordinates, as the mesh holds it. |
     //! | 11 | `light_tag` | Flat. The chunk's `MeshTag`, present only under the `VOXEL_LIGHT` shader def of a lit world. |
     //! | 12 | `world_grid_position` | `world_position`, centroid-sampled, which light reads as a position in the world's grid. Present only under the `SUB_GRIDS` shader def, which a lit world gets with the `sub_grids` feature. |
+    //! | 13 | `material_slot` | Flat. The material slot of the face, or 0 for a mesh with a vertex colour. |
     //!
     //! Locations 3 and 4 hold Bevy's `uv_b` and `world_tangent` for a mesh
     //! that has them. The crate's mesher makes neither.
@@ -180,7 +229,7 @@ pub mod rendering {
     //!
     //! - `AlphaMode::Mask(0.5)` for cutout faces, or
     //!   `AlphaMode::AlphaToCoverage` when the
-    //!   [`TranslucentLook`](crate::prelude::TranslucentLook) of the world
+    //!   [`MaterialRenderSettings`](crate::prelude::MaterialRenderSettings) of the world
     //!   turns on `alpha_to_coverage`;
     //! - `AlphaMode::Blend` for blended faces;
     //! - `AlphaMode::Multiply` for multiplied faces.
@@ -236,7 +285,7 @@ pub mod rendering {
     //! `PropagateOver<NotShadowCaster>`. So removing a
     //! `Propagate<NotShadowCaster>` from an ancestor, such as a sub-grid,
     //! leaves glass without a shadow. Under
-    //! [`blended_shadows`](crate::prelude::TranslucentLook::blended_shadows),
+    //! [`blended_shadows`](crate::prelude::MaterialRenderSettings::blended_shadows),
     //! they cast a full shadow, as opaque faces do.
     //!
     //! # Custom vertex shaders
@@ -246,9 +295,11 @@ pub mod rendering {
     //! shader. A custom vertex shader outputs `local_position` at location 9
     //! with `@interpolate(perspective, centroid)` and `local_normal` at
     //! location 10 in every world, `light_tag` at location 11 with
-    //! `@interpolate(flat)` under `VOXEL_LIGHT`, and `world_grid_position` at
+    //! `@interpolate(flat)` under `VOXEL_LIGHT`, `world_grid_position` at
     //! location 12 with `@interpolate(perspective, centroid)` under
-    //! `SUB_GRIDS`. The crate's fragment shader picks textures from
+    //! `SUB_GRIDS`, and `material_slot` at location 13 with
+    //! `@interpolate(flat)` for the fragment shader of the crate, which reads
+    //! the colour of that slot. That fragment shader picks textures from
     //! `local_normal`, so a vertex shader that declares location 10 but never
     //! writes it shows the side texture on every face. Light reads a
     //! sub-grid's faces at `world_grid_position`, so a vertex shader that
@@ -264,6 +315,8 @@ pub mod rendering {
     pub use crate::light::material::{VoxelWorldBindings, VoxelWorldMaterial};
     pub use crate::plugin::VoxelWorldMaterialHandle;
     pub use crate::voxel_material::vertex_layout;
+    pub use crate::voxel_material::vertex_layout_with_color;
+    pub use crate::voxel_material::ATTRIBUTE_MATERIAL_SLOT_AND_AO;
     pub use crate::voxel_material::ATTRIBUTE_TEX_INDEX;
     pub use crate::voxel_material::VOXEL_TEXTURE_SHADER_HANDLE;
 }
@@ -271,6 +324,11 @@ pub mod rendering {
 pub mod traversal_alg {
     pub use crate::voxel_traversal::*;
 }
+
+/// Hooks for benchmarks that stream a voxel world. Not public API: it can
+/// change in any release.
+#[doc(hidden)]
+pub use crate::chunk_lifecycle::bench as lifecycle_bench;
 
 /// Hooks for the crate's own light benchmarks. Not public API: it can change
 /// in any release.

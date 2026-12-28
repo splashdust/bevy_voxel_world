@@ -12,7 +12,7 @@ use crate::grid_bench::{handover_stats, HandoverStats};
 use crate::mesh_cache::MeshRef;
 use crate::prelude::*;
 use crate::test::{
-    floor_voxel, meshing_app, record_chunk_messages, recorded, spawn_camera,
+    floor_generator, meshing_app, record_chunk_messages, recorded, spawn_camera,
     test_plugins, update_until,
 };
 
@@ -50,8 +50,8 @@ impl VoxelWorldConfig for SlowFloor {
         }
     }
 
-    fn voxel_lookup_delegate(&self) -> VoxelLookupDelegate<Self::MaterialIndex> {
-        Box::new(|_, _, _| Box::new(|pos, _| floor_voxel(pos)))
+    fn generator(&self) -> impl VoxelWorldGenerator<Self::MaterialIndex> {
+        floor_generator()
     }
 }
 

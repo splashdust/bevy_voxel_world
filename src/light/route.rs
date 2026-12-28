@@ -3089,6 +3089,7 @@ impl<C: VoxelWorldConfig> LightRoute<C> {
                 sky,
                 color,
                 precision,
+                ..
             }) => {
                 let sky = to.convert(sky, precision);
                 let color = if self.sky_colored && sky > 0 {

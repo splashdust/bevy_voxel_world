@@ -1,0 +1,21 @@
+{
+  "format_version": 1,
+  "hash_algorithm": "blake3",
+  "region_edge": 128,
+  "sections": [
+    {
+      "compression": "none",
+      "encoding": "application/octet-stream",
+      "id": 1,
+      "index": {
+        "hash": "b0d99d9f8f0e1cc143046853cab70b1892aaaf25de0f1afa553d765ddc6a9d9a",
+        "layout": "flat",
+        "size": 346
+      },
+      "keys": "columns",
+      "kind": "mygame:moisture",
+      "required": false
+    }
+  ],
+  "writer": "bvw_world_file 0.1.0"
+}

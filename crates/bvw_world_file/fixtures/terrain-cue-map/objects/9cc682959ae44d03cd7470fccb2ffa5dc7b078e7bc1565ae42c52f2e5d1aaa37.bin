@@ -1,0 +1,1213 @@
+{
+  "base_height": 4.0,
+  "base_material": 0,
+  "cave_carvers": [
+    {
+      "enabled": true,
+      "feature_size": 64.0,
+      "key": "bf7979b5-3b58-4793-a576-6a9856982068",
+      "lacunarity": 2.0,
+      "name": "Caverns",
+      "octaves": 3,
+      "openness": {
+        "input": "depth",
+        "points": [
+          {
+            "input": 0.0,
+            "value": 0.0
+          },
+          {
+            "input": 16.0,
+            "value": 0.35
+          },
+          {
+            "input": 112.0,
+            "value": {
+              "input": "77ec40bc-ed38-4d49-b359-47b82eb1846c",
+              "points": [
+                {
+                  "input": -0.2,
+                  "value": 0.0
+                },
+                {
+                  "input": 0.2,
+                  "value": 0.35
+                }
+              ],
+              "repeat": false
+            }
+          },
+          {
+            "input": 128.0,
+            "value": 0.0
+          }
+        ],
+        "repeat": false
+      },
+      "roughness": 0.5,
+      "seed": 6006,
+      "shape": "rooms",
+      "style": "fbm",
+      "vertical_stretch": 0.67,
+      "warp_octaves": 2,
+      "warp_size": 128.0,
+      "warp_strength": 16.0
+    },
+    {
+      "enabled": true,
+      "feature_size": 96.0,
+      "key": "7853c78b-47cb-46f5-be06-42359115ba2e",
+      "lacunarity": 2.0,
+      "name": "Tunnels",
+      "octaves": 2,
+      "roughness": 0.5,
+      "seed": 7007,
+      "shape": "tunnels",
+      "vertical_stretch": 1.0,
+      "warp_octaves": 1,
+      "warp_size": 64.0,
+      "warp_strength": 0.0,
+      "width": {
+        "input": "height",
+        "points": [
+          {
+            "input": -200.0,
+            "value": 0.0
+          },
+          {
+            "input": -150.0,
+            "value": 3.0
+          },
+          {
+            "input": 40.0,
+            "value": 3.0
+          },
+          {
+            "input": 60.0,
+            "value": 0.0
+          }
+        ],
+        "repeat": false
+      }
+    },
+    {
+      "enabled": true,
+      "feature_size": 48.0,
+      "key": "f33c039c-37f0-448b-baf2-21c34df8a757",
+      "lacunarity": 2.5,
+      "name": "Fissures",
+      "octaves": 2,
+      "roughness": 0.4,
+      "seed": 8008,
+      "shape": "fissures",
+      "vertical_stretch": 3.0,
+      "warp_octaves": 1,
+      "warp_size": 32.0,
+      "warp_strength": 0.0,
+      "width": {
+        "input": "depth",
+        "points": [
+          {
+            "input": 0.0,
+            "value": {
+              "input": "slope",
+              "points": [
+                {
+                  "input": 20.0,
+                  "value": 0.0
+                },
+                {
+                  "input": 40.0,
+                  "value": 1.5
+                }
+              ],
+              "repeat": false
+            }
+          },
+          {
+            "input": 8.0,
+            "value": 1.5
+          },
+          {
+            "input": 64.0,
+            "value": 1.5
+          },
+          {
+            "input": 80.0,
+            "value": 0.0
+          }
+        ],
+        "repeat": false
+      }
+    }
+  ],
+  "fill": "floor",
+  "fill_height": -40.0,
+  "fill_margin": 256.0,
+  "material_rules": [
+    {
+      "conditions": [
+        {
+          "base": true,
+          "condition": "soil_layers",
+          "soil_layers": []
+        },
+        {
+          "condition": "range",
+          "from": {
+            "input": "2b3f8618-0b81-4611-a234-82419c6242fd",
+            "points": [
+              {
+                "input": -1.0,
+                "value": -40.0
+              },
+              {
+                "input": 1.0,
+                "value": -20.0
+              }
+            ],
+            "repeat": false
+          },
+          "input": "height",
+          "to": -10.0
+        }
+      ],
+      "enabled": true,
+      "key": "b7b29433-92d6-498c-b7fa-ac151114f794",
+      "material": 16,
+      "name": "Strata"
+    },
+    {
+      "conditions": [
+        {
+          "base": false,
+          "condition": "soil_layers",
+          "soil_layers": [
+            "b170fee7-1e7f-4a03-9051-f763d9d163aa",
+            "1120ce90-b283-406d-b4ed-c51245b3e46a"
+          ]
+        },
+        {
+          "condition": "range",
+          "from": null,
+          "input": "distance_to_water",
+          "to": 3.0
+        },
+        {
+          "condition": "range",
+          "from": null,
+          "input": "height_above_water",
+          "to": 2.5
+        }
+      ],
+      "enabled": true,
+      "key": "5bca670b-ea06-4c0b-a759-4e2714d0ea9f",
+      "material": 12,
+      "name": "Shore sand"
+    },
+    {
+      "conditions": [
+        {
+          "condition": "nearest_water",
+          "water": [
+            "sea",
+            "lake"
+          ]
+        },
+        {
+          "condition": "range",
+          "from": null,
+          "input": "depth",
+          "to": 2.0
+        }
+      ],
+      "enabled": true,
+      "key": "de00ec2f-6615-48f2-b510-6205cac08b08",
+      "material": 12,
+      "name": "Lake and sea beds"
+    },
+    {
+      "conditions": [
+        {
+          "condition": "nearest_water",
+          "water": [
+            "river"
+          ]
+        },
+        {
+          "condition": "range",
+          "from": 0.01,
+          "input": "water_depth",
+          "to": null
+        },
+        {
+          "condition": "range",
+          "from": 250000.0,
+          "input": "flow",
+          "to": null
+        }
+      ],
+      "enabled": true,
+      "key": "b594b1ea-751a-44c9-9002-21bb5ec3d3e6",
+      "material": 14,
+      "name": "Riverbed gravel"
+    },
+    {
+      "conditions": [
+        {
+          "base": false,
+          "condition": "soil_layers",
+          "soil_layers": [
+            "b170fee7-1e7f-4a03-9051-f763d9d163aa"
+          ]
+        },
+        {
+          "condition": "range",
+          "from": {
+            "input": "2b3f8618-0b81-4611-a234-82419c6242fd",
+            "points": [
+              {
+                "input": -1.0,
+                "value": 120.0
+              },
+              {
+                "input": 1.0,
+                "value": 150.0
+              }
+            ],
+            "repeat": false
+          },
+          "input": "height",
+          "to": null
+        },
+        {
+          "condition": "range",
+          "from": null,
+          "input": "slope",
+          "to": 40.0
+        }
+      ],
+      "enabled": true,
+      "key": "5ceed104-64cc-45e2-959b-ae6448193ad4",
+      "material": 13,
+      "name": "Snowline"
+    },
+    {
+      "conditions": [
+        {
+          "condition": "range",
+          "from": 45.0,
+          "input": "slope",
+          "to": null
+        },
+        {
+          "chance": {
+            "input": "surface_height",
+            "points": [
+              {
+                "input": 0.0,
+                "value": 0.2
+              },
+              {
+                "input": 200.0,
+                "value": 0.6
+              }
+            ],
+            "repeat": false
+          },
+          "condition": "chance"
+        }
+      ],
+      "enabled": true,
+      "key": "bb5ca3bd-75a9-43b5-b6e1-db223536e55f",
+      "material": 14,
+      "name": "Scree"
+    },
+    {
+      "conditions": [
+        {
+          "condition": "range",
+          "from": 0.0,
+          "input": "depth_below_cave",
+          "to": 1.0
+        },
+        {
+          "chance": 0.5,
+          "condition": "chance"
+        }
+      ],
+      "enabled": true,
+      "key": "3da33e3e-872a-4518-9036-a418360184ef",
+      "material": 15,
+      "name": "Cave moss"
+    },
+    {
+      "conditions": [
+        {
+          "base": false,
+          "condition": "soil_layers",
+          "soil_layers": [
+            "b170fee7-1e7f-4a03-9051-f763d9d163aa",
+            "1120ce90-b283-406d-b4ed-c51245b3e46a"
+          ]
+        },
+        {
+          "condition": "range",
+          "from": 0.0,
+          "input": "height_above_cave",
+          "to": 2.0
+        }
+      ],
+      "enabled": true,
+      "key": "6d3c93c5-77bd-43af-9539-4e1c61e3e516",
+      "material": 0,
+      "name": "Mouth stone"
+    },
+    {
+      "conditions": [
+        {
+          "condition": "range",
+          "from": 0.5,
+          "input": "931461b5-dbf6-43dd-8a09-a303beb3a15a",
+          "to": null
+        },
+        {
+          "condition": "range",
+          "from": 0.6,
+          "input": {
+            "cue": "fbce29fa-fda9-4c92-b328-b15c2f8e467f",
+            "reading": "weight"
+          },
+          "to": null
+        },
+        {
+          "condition": "range",
+          "from": 80.0,
+          "input": "surface_height",
+          "to": {
+            "input": {
+              "cue": "fbce29fa-fda9-4c92-b328-b15c2f8e467f",
+              "reading": "distance_in"
+            },
+            "points": [
+              {
+                "input": 0.0,
+                "value": 120.0
+              },
+              {
+                "input": 360.0,
+                "value": 400.0
+              }
+            ],
+            "repeat": false
+          }
+        }
+      ],
+      "enabled": true,
+      "key": "5677fda1-7ff8-45ed-a200-8335b783d385",
+      "material": 16,
+      "name": "Painted rock"
+    },
+    {
+      "conditions": [
+        {
+          "condition": "range",
+          "from": 0.7,
+          "input": "340ae6e4-a87e-437f-acc3-a887c28a5ebd",
+          "to": null
+        }
+      ],
+      "enabled": true,
+      "key": "8d0d7490-54be-4d5c-b0e4-16c8c5d98dff",
+      "material": 16,
+      "name": "Ridges"
+    }
+  ],
+  "mygame:note": "Every feature on",
+  "noise_fields": [
+    {
+      "feature_size": 2048.0,
+      "key": "77ec40bc-ed38-4d49-b359-47b82eb1846c",
+      "lacunarity": 2.0,
+      "name": "Continents",
+      "octaves": 5,
+      "roughness": 0.5,
+      "seed": 1001,
+      "slope_smoothing": 1.5,
+      "steerings": [
+        {
+          "cue": "b335bd66-7b22-472f-9a35-54fe38b34ac1",
+          "strength": 1.0,
+          "target": {
+            "input": {
+              "cue": "b335bd66-7b22-472f-9a35-54fe38b34ac1",
+              "reading": "distance_in"
+            },
+            "points": [
+              {
+                "input": 0.0,
+                "value": -0.3
+              },
+              {
+                "input": 320.0,
+                "value": -0.68
+              },
+              {
+                "input": 1024.0,
+                "value": -0.88
+              }
+            ],
+            "repeat": false
+          }
+        },
+        {
+          "cue": "a3c3fae7-1566-4927-b0bc-2fb8804f03cd",
+          "strength": 0.95,
+          "target": {
+            "input": {
+              "cue": "a3c3fae7-1566-4927-b0bc-2fb8804f03cd",
+              "reading": "level"
+            },
+            "points": [
+              {
+                "input": 0.0,
+                "value": 0.03
+              },
+              {
+                "input": 1.0,
+                "value": 0.5
+              }
+            ],
+            "repeat": false
+          }
+        }
+      ],
+      "style": "fbm",
+      "valley_smoothing": 0.4,
+      "warp_octaves": 2,
+      "warp_size": 900.0,
+      "warp_strength": 120.0
+    },
+    {
+      "feature_size": 640.0,
+      "key": "340ae6e4-a87e-437f-acc3-a887c28a5ebd",
+      "lacunarity": 2.0,
+      "name": "Mountains",
+      "octaves": 6,
+      "roughness": {
+        "input": "77ec40bc-ed38-4d49-b359-47b82eb1846c",
+        "points": [
+          {
+            "input": -0.2,
+            "value": 0.35
+          },
+          {
+            "input": 0.4,
+            "value": 0.55
+          }
+        ],
+        "repeat": false
+      },
+      "seed": 2002,
+      "slope_smoothing": 0.0,
+      "steerings": [
+        {
+          "cue": "fbce29fa-fda9-4c92-b328-b15c2f8e467f",
+          "strength": {
+            "input": {
+              "cue": "fbce29fa-fda9-4c92-b328-b15c2f8e467f",
+              "reading": "distance_in"
+            },
+            "points": [
+              {
+                "input": 0.0,
+                "value": 0.0
+              },
+              {
+                "input": 90.0,
+                "value": 0.38
+              },
+              {
+                "input": 180.0,
+                "value": {
+                  "input": {
+                    "cue": "fbce29fa-fda9-4c92-b328-b15c2f8e467f",
+                    "reading": "level"
+                  },
+                  "points": [
+                    {
+                      "input": 0.0,
+                      "value": 0.18
+                    },
+                    {
+                      "input": 1.0,
+                      "value": 0.78
+                    }
+                  ],
+                  "repeat": false
+                }
+              },
+              {
+                "input": 360.0,
+                "value": 0.59
+              }
+            ],
+            "repeat": false
+          },
+          "target": 1.0
+        },
+        {
+          "cue": "2d3d17fc-870b-4b63-a281-47b6e1b85af9",
+          "strength": 0.55,
+          "target": -0.64
+        },
+        {
+          "cue": "714894cf-c90b-442c-9c95-6d41c031bada",
+          "strength": 0.3,
+          "target": 0.8
+        }
+      ],
+      "style": "ridged",
+      "valley_smoothing": 0.0,
+      "warp_octaves": 1,
+      "warp_size": 256.0,
+      "warp_strength": 0.0
+    },
+    {
+      "feature_size": 160.0,
+      "key": "b2f57b3a-2e66-445a-9a63-e3d83e151a89",
+      "lacunarity": 2.2,
+      "name": "Hills",
+      "octaves": 4,
+      "roughness": 0.45,
+      "seed": 3003,
+      "slope_smoothing": 0.0,
+      "steerings": [],
+      "style": "billow",
+      "valley_smoothing": 0.0,
+      "warp_octaves": 1,
+      "warp_size": 128.0,
+      "warp_strength": 0.0
+    },
+    {
+      "feature_size": 300.0,
+      "key": "2b3f8618-0b81-4611-a234-82419c6242fd",
+      "lacunarity": 2.0,
+      "name": "Snowline",
+      "octaves": 3,
+      "roughness": 0.5,
+      "seed": 4004,
+      "slope_smoothing": 0.0,
+      "steerings": [],
+      "style": "fbm",
+      "valley_smoothing": {
+        "input": "931461b5-dbf6-43dd-8a09-a303beb3a15a",
+        "points": [
+          {
+            "input": 0.0,
+            "value": 0.0
+          },
+          {
+            "input": 1.0,
+            "value": 0.6
+          }
+        ],
+        "repeat": false
+      },
+      "warp_octaves": 1,
+      "warp_size": 64.0,
+      "warp_strength": 0.0
+    }
+  ],
+  "painted_maps": [
+    {
+      "cues": [
+        {
+          "colour": [
+            168,
+            92,
+            52
+          ],
+          "key": "fbce29fa-fda9-4c92-b328-b15c2f8e467f",
+          "name": "Mountains",
+          "slot": 1
+        },
+        {
+          "colour": [
+            196,
+            178,
+            64
+          ],
+          "key": "2d3d17fc-870b-4b63-a281-47b6e1b85af9",
+          "name": "Hills",
+          "slot": 2
+        },
+        {
+          "colour": [
+            126,
+            210,
+            96
+          ],
+          "key": "a3c3fae7-1566-4927-b0bc-2fb8804f03cd",
+          "name": "Flatland",
+          "slot": 3
+        },
+        {
+          "colour": [
+            96,
+            196,
+            240
+          ],
+          "key": "4fab1f8c-42cc-4218-b29a-10f2e6dc023f",
+          "name": "Lake",
+          "slot": 4
+        },
+        {
+          "colour": [
+            28,
+            64,
+            170
+          ],
+          "key": "b335bd66-7b22-472f-9a35-54fe38b34ac1",
+          "name": "Sea",
+          "slot": 5
+        }
+      ],
+      "edge_softness": 160.0,
+      "enabled": true,
+      "key": "8d1b8bb6-d59f-4b28-a770-4cb334e519d8",
+      "kind": "cues",
+      "name": "Sketch",
+      "outside": "b335bd66-7b22-472f-9a35-54fe38b34ac1",
+      "seed": 2718281828,
+      "wobble_size": 520.0,
+      "wobble_strength": 90.0
+    },
+    {
+      "cues": [
+        {
+          "colour": [
+            240,
+            244,
+            250
+          ],
+          "key": "714894cf-c90b-442c-9c95-6d41c031bada",
+          "name": "Snowy",
+          "slot": 1
+        }
+      ],
+      "edge_softness": 64.0,
+      "enabled": true,
+      "key": "b91f8861-3923-422f-b0cd-d56a062841e4",
+      "kind": "cues",
+      "name": "Snow",
+      "outside": null,
+      "seed": 161803398,
+      "wobble_size": 256.0,
+      "wobble_strength": 24.0
+    },
+    {
+      "enabled": true,
+      "key": "931461b5-dbf6-43dd-8a09-a303beb3a15a",
+      "kind": "values",
+      "name": "Calm"
+    }
+  ],
+  "rectangle": {
+    "from": {
+      "x": -2048,
+      "z": -2048
+    },
+    "to": {
+      "x": 2048,
+      "z": 2048
+    }
+  },
+  "sea_level": 0.0,
+  "seed": "9e3779b97f4a7c15",
+  "soil_layers": [
+    {
+      "enabled": true,
+      "key": "c852eb1d-3feb-4fab-b476-7810fa038e7e",
+      "material": 13,
+      "name": "Snow cap",
+      "thickness": {
+        "input": "surface_height",
+        "points": [
+          {
+            "input": 100.0,
+            "value": 0.0
+          },
+          {
+            "input": 160.0,
+            "value": 3.0
+          }
+        ],
+        "repeat": false
+      }
+    },
+    {
+      "enabled": true,
+      "key": "b170fee7-1e7f-4a03-9051-f763d9d163aa",
+      "material": 10,
+      "name": "Topsoil",
+      "thickness": {
+        "input": "slope",
+        "points": [
+          {
+            "input": 0.0,
+            "value": 2.0
+          },
+          {
+            "input": 35.0,
+            "value": 2.0
+          },
+          {
+            "input": 50.0,
+            "value": 0.0
+          }
+        ],
+        "repeat": false
+      }
+    },
+    {
+      "enabled": true,
+      "key": "1120ce90-b283-406d-b4ed-c51245b3e46a",
+      "material": 11,
+      "name": "Subsoil",
+      "thickness": 4.0
+    }
+  ],
+  "stack": [
+    {
+      "blend": "add",
+      "enabled": true,
+      "entry": "noise_layer",
+      "height": {
+        "input": "77ec40bc-ed38-4d49-b359-47b82eb1846c",
+        "points": [
+          {
+            "input": -1.0,
+            "value": -40.0
+          },
+          {
+            "input": 0.0,
+            "value": 8.0
+          },
+          {
+            "input": 0.5,
+            "value": 40.0
+          },
+          {
+            "input": 1.0,
+            "value": 70.0
+          }
+        ],
+        "repeat": false
+      },
+      "key": "f2487084-cf02-41c4-ba56-3bc83f2621fe",
+      "name": "Continents",
+      "opacity": 1.0,
+      "smoothness": 0.0
+    },
+    {
+      "blend": "max",
+      "enabled": true,
+      "entry": "noise_layer",
+      "height": {
+        "input": "340ae6e4-a87e-437f-acc3-a887c28a5ebd",
+        "points": [
+          {
+            "input": -1.0,
+            "value": 0.0
+          },
+          {
+            "input": 0.2,
+            "value": 30.0
+          },
+          {
+            "input": 1.0,
+            "value": {
+              "input": "77ec40bc-ed38-4d49-b359-47b82eb1846c",
+              "points": [
+                {
+                  "input": 0.0,
+                  "value": 90.0
+                },
+                {
+                  "input": 0.6,
+                  "value": 260.0
+                }
+              ],
+              "repeat": false
+            }
+          }
+        ],
+        "repeat": false
+      },
+      "key": "6930f407-0aed-4939-a10d-73bcf5ac2ce9",
+      "name": "Mountains",
+      "opacity": {
+        "input": "931461b5-dbf6-43dd-8a09-a303beb3a15a",
+        "points": [
+          {
+            "input": 0.0,
+            "value": 1.0
+          },
+          {
+            "input": 1.0,
+            "value": 0.1
+          }
+        ],
+        "repeat": false
+      },
+      "smoothness": 12.0
+    },
+    {
+      "blend": "min",
+      "enabled": true,
+      "entry": "noise_layer",
+      "height": {
+        "input": "b2f57b3a-2e66-445a-9a63-e3d83e151a89",
+        "points": [
+          {
+            "input": -1.0,
+            "value": -12.0
+          },
+          {
+            "input": 1.0,
+            "value": 30.0
+          }
+        ],
+        "repeat": false
+      },
+      "key": "2636cb9e-2144-4b72-885e-55801be986f1",
+      "name": "Canyons",
+      "opacity": {
+        "input": {
+          "cue": "a3c3fae7-1566-4927-b0bc-2fb8804f03cd",
+          "reading": "weight"
+        },
+        "points": [
+          {
+            "input": 0.0,
+            "value": 0.0
+          },
+          {
+            "input": 0.5,
+            "value": 0.7
+          }
+        ],
+        "repeat": false
+      },
+      "smoothness": 4.0
+    },
+    {
+      "blend": "replace",
+      "enabled": true,
+      "entry": "noise_layer",
+      "height": {
+        "input": {
+          "cue": "4fab1f8c-42cc-4218-b29a-10f2e6dc023f",
+          "reading": "distance_in"
+        },
+        "points": [
+          {
+            "input": 0.0,
+            "value": 7.0
+          },
+          {
+            "input": 48.0,
+            "value": -1.8
+          },
+          {
+            "input": 96.0,
+            "value": -5.1
+          },
+          {
+            "input": 240.0,
+            "value": {
+              "input": {
+                "cue": "4fab1f8c-42cc-4218-b29a-10f2e6dc023f",
+                "reading": "level"
+              },
+              "points": [
+                {
+                  "input": 0.0,
+                  "value": -3.5
+                },
+                {
+                  "input": 1.0,
+                  "value": -14.0
+                }
+              ],
+              "repeat": false
+            }
+          }
+        ],
+        "repeat": false
+      },
+      "key": "e24ef8eb-cb67-4fc8-8678-50bbac925051",
+      "name": "Painted lakes",
+      "opacity": {
+        "input": {
+          "cue": "4fab1f8c-42cc-4218-b29a-10f2e6dc023f",
+          "reading": "weight"
+        },
+        "points": [
+          {
+            "input": 0.0,
+            "value": 0.0
+          },
+          {
+            "input": 1.0,
+            "value": 1.0
+          }
+        ],
+        "repeat": false
+      },
+      "smoothness": 0.0
+    },
+    {
+      "enabled": true,
+      "entry": "erosion_step",
+      "gully_filter": {
+        "crest_sharpness": 1.5,
+        "detail": {
+          "input": {
+            "cue": "2d3d17fc-870b-4b63-a281-47b6e1b85af9",
+            "reading": "weight"
+          },
+          "points": [
+            {
+              "input": 0.0,
+              "value": 1.5
+            },
+            {
+              "input": 1.0,
+              "value": 2.0
+            }
+          ],
+          "repeat": false
+        },
+        "enabled": true,
+        "fade_amount": 0.35,
+        "fade_heights": {
+          "from": 20.0,
+          "to": 160.0
+        },
+        "gain": 0.5,
+        "gully_size": 96.0,
+        "jitter": 1.0,
+        "lacunarity": 2.0,
+        "octaves": 5,
+        "slope_weight": 0.5,
+        "slopes": {
+          "from": 0.1,
+          "to": 0.6
+        },
+        "strength": {
+          "input": "340ae6e4-a87e-437f-acc3-a887c28a5ebd",
+          "points": [
+            {
+              "input": -1.0,
+              "value": 6.0
+            },
+            {
+              "input": 1.0,
+              "value": 16.0
+            }
+          ],
+          "repeat": false
+        },
+        "wall_softness": 0.8,
+        "weight": 0.5
+      },
+      "key": "e03ad5fb-478e-4d9e-ad88-d2ec30556758",
+      "name": "Erosion",
+      "seed": 5005,
+      "stream_power": {
+        "area_exponent": 0.5,
+        "diffusivity": 2.0,
+        "enabled": true,
+        "erodibility": {
+          "input": "931461b5-dbf6-43dd-8a09-a303beb3a15a",
+          "points": [
+            {
+              "input": 0.0,
+              "value": 0.006
+            },
+            {
+              "input": 1.0,
+              "value": 0.002
+            }
+          ],
+          "repeat": false
+        },
+        "node_spacing": 8.0,
+        "steps": 200,
+        "time_step": 1.0,
+        "uplift": 0.1
+      }
+    },
+    {
+      "blend": "replace",
+      "enabled": true,
+      "entry": "noise_layer",
+      "height": {
+        "input": "surface_below",
+        "terraces": {
+          "sharpness": {
+            "input": "b2f57b3a-2e66-445a-9a63-e3d83e151a89",
+            "points": [
+              {
+                "input": -1.0,
+                "value": 0.2
+              },
+              {
+                "input": 1.0,
+                "value": 0.9
+              }
+            ],
+            "repeat": false
+          },
+          "step_height": 6.0
+        }
+      },
+      "key": "0e70cc05-0cf8-4891-8c86-e1e5ed336a03",
+      "name": "Terraces",
+      "opacity": 0.8,
+      "smoothness": 0.0
+    },
+    {
+      "blend": "replace",
+      "enabled": true,
+      "entry": "noise_layer",
+      "height": {
+        "input": "surface_below",
+        "points": [
+          {
+            "input": 0.0,
+            "value": 0.0
+          },
+          {
+            "input": 5.0,
+            "value": 1.0
+          },
+          {
+            "input": 12.0,
+            "value": 12.0
+          }
+        ],
+        "repeat": true
+      },
+      "key": "491a8a61-c98d-4c22-8196-3424213fe05b",
+      "name": "Benches",
+      "opacity": 0.4,
+      "smoothness": 0.0
+    }
+  ],
+  "water": {
+    "depth_exponent": 0.4,
+    "enabled": true,
+    "freeboard": 0.5,
+    "lake_min_area": 64.0,
+    "lake_min_depth": 2.0,
+    "material": 20,
+    "max_width": 48.0,
+    "meander": 1.5,
+    "meander_length": 14.0,
+    "meander_slope": 0.02,
+    "min_meander_length": 24.0,
+    "min_width": 1.0,
+    "river_depth": 4.0,
+    "river_start": 20000.0,
+    "river_width": 16.0,
+    "smoothing": 2,
+    "width_exponent": 0.5
+  },
+  "water_guides": [
+    {
+      "area": 5000.0,
+      "enabled": true,
+      "guide": "source",
+      "key": "cf351acd-1504-4cfd-8479-1c0fbd14140e",
+      "name": "Spring",
+      "position": {
+        "x": 300.5,
+        "z": -420.0
+      }
+    },
+    {
+      "depth": 3.0,
+      "enabled": true,
+      "flow": 2000.0,
+      "guide": "path",
+      "key": "c7f73ec2-41ff-4ef7-a4d4-9c87578b907b",
+      "name": "Canal",
+      "points": [
+        {
+          "x": -600.0,
+          "z": 100.0
+        },
+        {
+          "x": -450.0,
+          "z": 180.0
+        },
+        {
+          "x": -300.0,
+          "z": 160.0
+        }
+      ],
+      "width": 6.0
+    },
+    {
+      "depth": 5.0,
+      "enabled": true,
+      "guide": "lake",
+      "key": "8d12882e-c632-43df-a2a5-884cc125681c",
+      "level": 42.0,
+      "name": "Tarn",
+      "outline": [
+        {
+          "x": 600.0,
+          "z": 600.0
+        },
+        {
+          "x": 700.0,
+          "z": 600.0
+        },
+        {
+          "x": 700.0,
+          "z": 680.0
+        },
+        {
+          "x": 620.0,
+          "z": 700.0
+        }
+      ]
+    },
+    {
+      "depth": 2.0,
+      "enabled": true,
+      "guide": "lake",
+      "key": "8ae3f05c-0630-4fc3-a231-8ed45b1d4acd",
+      "level": null,
+      "name": "Pond",
+      "outline": [
+        {
+          "x": -200.0,
+          "z": -200.0
+        },
+        {
+          "x": -150.0,
+          "z": -200.0
+        },
+        {
+          "x": -170.0,
+          "z": -150.0
+        }
+      ]
+    }
+  ]
+}

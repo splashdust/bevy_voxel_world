@@ -28,7 +28,7 @@ mod glowing;
 #[cfg(feature = "light_propagation")]
 mod hinted_air;
 #[cfg(feature = "light_propagation")]
-mod look;
+mod invalidation;
 #[cfg(feature = "light_propagation")]
 mod materials;
 #[cfg(feature = "light_propagation")]
@@ -41,6 +41,8 @@ mod recolor;
 mod reference;
 #[cfg(feature = "light_propagation")]
 mod relights;
+#[cfg(feature = "light_propagation")]
+mod rendering;
 #[cfg(feature = "light_propagation")]
 mod route;
 #[cfg(feature = "light_propagation")]
@@ -59,6 +61,8 @@ mod slots;
 mod sub_grids;
 #[cfg(feature = "light_propagation")]
 mod voxel_light;
+#[cfg(feature = "light_propagation")]
+mod waiting_for_data;
 #[cfg(feature = "light_propagation")]
 mod wasm;
 
@@ -114,7 +118,7 @@ fn a_world_returning_no_light_config_spawns_the_same_chunks_with_the_same_compon
         .count();
     assert_eq!(
         (keys.len(), shown),
-        (7, 1),
+        (10, 3),
         "the world spawned or showed other chunks than before"
     );
 
@@ -203,8 +207,8 @@ mod with_feature {
     use bevy::prelude::*;
 
     use super::super::{
-        chunk_keys, chunk_status, chunk_status_of, floor_voxel, meshing_app,
-        spawn_camera, update_until, FloorWorld,
+        chunk_keys, chunk_status, chunk_status_of, floor_generator, meshing_app,
+        spawn_camera, update_until,
     };
     use crate::light::LightSettings;
     use crate::prelude::*;
@@ -230,19 +234,22 @@ mod with_feature {
         assert_eq!(config.sky_record_cap, 16 * 1024 * 1024);
         assert_eq!(config.wasm_relight_budget, Duration::from_millis(4));
 
-        let look = config.look;
-        assert_eq!(look.smoothing, LightSmoothing::Smoothed);
-        assert_eq!(look.sun, SunGate::DirectSkyOnly);
-        assert_eq!(look.voxel_brightness, 1000.0);
-        assert_eq!(look.emissive_glow, 6.0);
-        assert_eq!(look.ao, LightAo::IndirectLight);
-        assert_eq!(look.minimum_brightness, 0.0);
-        assert_eq!(look.sky_falloff.brightness[15], 1.0);
-        assert!((look.sky_falloff.brightness[14] - 0.7).abs() < 1e-6);
-        assert!((look.sky_falloff.brightness[13] - 0.49).abs() < 1e-6);
-        assert_eq!(look.voxel_falloff, LevelCurve::exponential_to_black(0.7));
-        assert_eq!(look.voxel_falloff.brightness[1], 0.0);
-        assert_eq!(look.voxel_falloff.brightness[15], 1.0);
+        let rendering = config.rendering;
+        assert_eq!(rendering.smoothing, LightSmoothing::Smoothed);
+        assert_eq!(rendering.sun, SunGate::DirectSkyOnly);
+        assert_eq!(rendering.voxel_brightness, 1000.0);
+        assert_eq!(rendering.emissive_glow, 6.0);
+        assert_eq!(rendering.ao, LightAo::IndirectLight);
+        assert_eq!(rendering.minimum_brightness, 0.0);
+        assert_eq!(rendering.sky_falloff.brightness[15], 1.0);
+        assert!((rendering.sky_falloff.brightness[14] - 0.7).abs() < 1e-6);
+        assert!((rendering.sky_falloff.brightness[13] - 0.49).abs() < 1e-6);
+        assert_eq!(
+            rendering.voxel_falloff,
+            LevelCurve::exponential_to_black(0.7)
+        );
+        assert_eq!(rendering.voxel_falloff.brightness[1], 0.0);
+        assert_eq!(rendering.voxel_falloff.brightness[15], 1.0);
 
         assert_eq!(
             OpenFill::default(),
@@ -256,7 +263,7 @@ mod with_feature {
         // Struct update syntax works on the config structs.
         let _ = LightPropagation {
             sky_reach: 16,
-            look: LightLook {
+            rendering: LightRenderSettings {
                 emissive_glow: 2.0,
                 ..default()
             },
@@ -277,8 +284,8 @@ mod with_feature {
             2
         }
 
-        fn voxel_lookup_delegate(&self) -> VoxelLookupDelegate<Self::MaterialIndex> {
-            Box::new(|_, _, _| Box::new(|pos, _| floor_voxel(pos)))
+        fn generator(&self) -> impl VoxelWorldGenerator<Self::MaterialIndex> {
+            floor_generator()
         }
 
         fn light_propagation(&self) -> Option<LightPropagation> {
@@ -339,8 +346,8 @@ mod with_feature {
             2
         }
 
-        fn voxel_lookup_delegate(&self) -> VoxelLookupDelegate<Self::MaterialIndex> {
-            FloorWorld.voxel_lookup_delegate()
+        fn generator(&self) -> impl VoxelWorldGenerator<Self::MaterialIndex> {
+            floor_generator()
         }
 
         fn light_propagation(&self) -> Option<LightPropagation> {
@@ -366,8 +373,8 @@ mod with_feature {
                 .query_filtered::<(), (With<Chunk<LitFloorWorld>>, With<Mesh3d>)>()
                 .iter(app.world())
                 .count();
-            keys.len() == 7
-                && shown == 1
+            keys.len() == 10
+                && shown == 3
                 && keys.iter().all(|key| {
                     chunk_status_of::<LitFloorWorld>(app, *key)
                         == Some(ChunkStatus::Ready)

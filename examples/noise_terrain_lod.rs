@@ -80,14 +80,20 @@ impl VoxelWorldConfig for MainWorld {
         1
     }
 
-    fn voxel_lookup_delegate(&self) -> VoxelLookupDelegate<Self::MaterialIndex> {
+    // With these fill hints, spawning rays pass through the air above the
+    // terrain and stop at the rock below it, without spawning chunks for
+    // either. Only the chunks the terrain crosses are generated, and the rays
+    // reach the terrain at the horizon right away.
+    fn generator(&self) -> impl VoxelWorldGenerator<Self::MaterialIndex> {
         let chunk_noise = Arc::clone(&self.noise);
-        Box::new(move |chunk_pos, lod_level, _previous| {
-            if let FillHint::Uniform(voxel) =
-                terrain_fill(ChunkKey::new(chunk_pos, lod_level))
-            {
-                return Box::new(move |_, _| voxel);
+        generator_fn(move |key: ChunkKey| -> VoxelLookupFn {
+            if let FillHint::Uniform(voxel) = terrain_fill(key) {
+                return Box::new(move |_| voxel);
             }
+            let ChunkKey {
+                position: chunk_pos,
+                lod_level,
+            } = key;
 
             // A chunk at level L spans CHUNK_SIZE << L voxels.
             let chunk_min = chunk_pos * CHUNK_SIZE_I;
@@ -101,7 +107,7 @@ impl VoxelWorldConfig for MainWorld {
 
             // Then we return this boxed closure that captures the noise and the cache
             // This will get sent off to a separate thread for meshing by bevy_voxel_world
-            Box::new(move |pos: IVec3, _previous_voxel| {
+            Box::new(move |pos: IVec3| {
                 if skirt_enabled {
                     let outside = pos.x < chunk_min.x
                         || pos.x >= chunk_max.x
@@ -138,6 +144,7 @@ impl VoxelWorldConfig for MainWorld {
                 }
             })
         })
+        .with_fill_hint(terrain_fill)
     }
 
     fn texture_index_mapper(
@@ -177,14 +184,6 @@ impl VoxelWorldConfig for MainWorld {
         } else {
             5
         }
-    }
-
-    // With these fill hints, spawning rays pass through the air above the
-    // terrain and stop at the rock below it, without spawning chunks for
-    // either. Only the chunks the terrain crosses are generated, and the rays
-    // reach the terrain at the horizon right away.
-    fn chunk_fill_hint(&self, key: ChunkKey) -> FillHint {
-        terrain_fill(key)
     }
 
     fn attach_chunks_to_root(&self) -> bool {

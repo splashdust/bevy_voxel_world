@@ -4,7 +4,7 @@ api:
   - VoxelWorldConfig
   - Emission
   - LightPropagation
-  - LightLook
+  - LightRenderSettings
   - LightSmoothing
   - LevelCurve
 ---
@@ -18,7 +18,7 @@ So let there be dark!
 To do this, we can turn on the `light_propagation` feature of `bevy_voxel_world`. In your `cargo.toml`, change the BVW dependency to:
 
 ```toml
-bevy_voxel_world = { version = "0.20.0", features = ["light_propagation"] }
+bevy_voxel_world = { version = "0.21.0", features = ["light_propagation"] }
 ```
 
 Then, in your `VoxelWorldConfig` implementation, add this to activate light propagation:
@@ -37,17 +37,15 @@ There, that's better!
 
 Light propagation in BVW works by flood fill. The light is computed on the CPU and stored in a 3D texture which can then by read by the shader to render the light. Two sources of light propagate: Sky and voxel light. Sky light propagates from any columns that are open to the sky, and voxel light propagates from emissive voxels. We'll get to those in a bit!
 
-There are several ways to configure the appearance of the light to you liking. This can be done by returning a `LightLook` from the config.
-
-For example:
+Set `LightPropagation::rendering` to control how light appears on the faces of voxels. You can change these settings while the game runs without recalculating the light in any chunk.
 
 ```rust
- fn light_propagation(&self) -> Option<LightPropagation> {
+fn light_propagation(&self) -> Option<LightPropagation> {
     Some(LightPropagation {
         sky_fill: None, // Controls how light spreads under overhangs. Turning it off makes less light enter the caves.
-        look: LightLook {
-            smoothing: LightSmoothing::Stepped, // Stepped smoothing gives a more old-school look, like early Minecraft versions.
-            sky_falloff: LevelCurve::exponential(0.6), // Controls how sharply the light is blended
+        rendering: LightRenderSettings {
+            smoothing: LightSmoothing::Stepped, // Each voxel has a single shade.
+            sky_falloff: LevelCurve::exponential(0.6), // Sets the brightness of each sky light level.
             minimum_brightness: 0.02, // Sets a minimum brightness. At 0.0, caves are pitch black beyond light reach.
             ..default()
         },
@@ -64,7 +62,7 @@ Clone the repo and run this from its root:
 cargo run -r --example light_tuning --features=light_propagation,sub_grids
 ```
 
-You can tweak the settings in the UI, then click "Print as Rust", and copy the settimgs struct from the terminal.
+You can tweak the settings in the UI, then click "Print as Rust", and copy the settings struct from the terminal.
 
 ## Adding some atmosphere
 

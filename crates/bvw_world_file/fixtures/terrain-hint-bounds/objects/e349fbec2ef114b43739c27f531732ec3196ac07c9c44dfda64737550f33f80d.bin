@@ -1,0 +1,50 @@
+{
+  "materials": [
+    {
+      "id": 0,
+      "name": "stone"
+    },
+    {
+      "id": 10,
+      "name": "grass"
+    },
+    {
+      "id": 11,
+      "name": "dirt"
+    },
+    {
+      "id": 12,
+      "name": "sand"
+    },
+    {
+      "id": 13,
+      "name": "snow"
+    },
+    {
+      "id": 14,
+      "name": "gravel"
+    },
+    {
+      "id": 15,
+      "name": "moss"
+    },
+    {
+      "id": 16,
+      "name": "granite"
+    },
+    {
+      "base_color": [
+        0.15,
+        0.35,
+        0.6,
+        0.6
+      ],
+      "id": 20,
+      "name": "water",
+      "translucency": {
+        "back_faces": false,
+        "draw": "blended"
+      }
+    }
+  ]
+}

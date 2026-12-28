@@ -3,10 +3,12 @@ use bevy::ecs::system::RunSystemOnce;
 use bevy::mesh::VertexAttributeValues;
 use bevy::prelude::*;
 use std::collections::HashSet;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 
 use crate::configuration::VoxelWorldConfig;
-use crate::meshing::{generate_chunk_mesh, MeshingInput, MeshingMaterials};
+use crate::meshing::{
+    generate_chunk_mesh, MaterialSlots, MeshingInput, MeshingMaterials,
+};
 use crate::plugin::VoxelWorldMaterialHandle;
 use crate::prelude::*;
 use crate::voxel_material::prepare_voxel_texture;
@@ -32,11 +34,13 @@ pub(crate) fn meshing_input<I: PartialEq>(
 ) -> MeshingInput<I> {
     MeshingInput {
         voxels,
+        lowered_tops: None,
         data_shape,
         mesh_shape,
         lod_level,
         texture_index_mapper,
         materials: MeshingMaterials::all_opaque(),
+        material_slots: MaterialSlots::default(),
     }
 }
 
@@ -93,6 +97,84 @@ fn chunks_spawn_with_multiple_voxel_world_cameras() {
         assert!(
             chunk_status::<DefaultWorld>(&mut app, chunk_pos).is_some(),
             "no chunk spawned at {chunk_pos}"
+        );
+    }
+}
+
+#[derive(Resource, Clone, Default)]
+struct OrthographicWorld;
+
+impl VoxelWorldConfig for OrthographicWorld {
+    type MaterialIndex = u8;
+    type ChunkUserBundle = ();
+
+    fn spawning_distance(&self) -> u32 {
+        2
+    }
+
+    fn generator(&self) -> impl VoxelWorldGenerator<u8> {
+        generator_fn(|_| |_| WorldVoxel::Air)
+    }
+}
+
+#[test]
+fn chunks_stream_across_the_view_rectangle_of_an_orthographic_camera() {
+    use bevy::camera::{CameraProjection, RenderTargetInfo};
+
+    let mut app = App::new();
+    app.add_plugins((
+        test_plugins(),
+        VoxelWorldPlugin::<OrthographicWorld>::minimal(),
+    ));
+    app.add_systems(Startup, |mut commands: Commands| {
+        // 16 chunks across, eight times the spawning distance, at the centre
+        // of the chunk at the origin, looking down -Z.
+        let mut projection = OrthographicProjection {
+            near: -1000.0,
+            scaling_mode: bevy::camera::ScalingMode::FixedHorizontal {
+                viewport_width: 16.0 * CHUNK_SIZE_F,
+            },
+            ..OrthographicProjection::default_3d()
+        };
+        projection.update(1280.0, 720.0);
+        // Headless, Bevy computes no projection matrix, so it is set here.
+        let mut camera = Camera::default();
+        camera.computed.target_info = Some(RenderTargetInfo {
+            physical_size: UVec2::new(1280, 720),
+            scale_factor: 1.0,
+        });
+        camera.computed.clip_from_view = projection.get_clip_from_view();
+        let transform = Transform::from_translation(Vec3::splat(CHUNK_SIZE_F / 2.0));
+        commands.spawn((
+            Camera3d::default(),
+            camera,
+            Projection::Orthographic(projection),
+            transform,
+            GlobalTransform::from(transform),
+            VoxelWorldCamera::<OrthographicWorld>::default(),
+        ));
+    });
+
+    // The rectangle reaches 8 chunks to either side and 4.5 up and down.
+    let across = [
+        IVec3::new(-7, 0, 0),
+        IVec3::new(7, 0, 0),
+        IVec3::new(0, 4, 0),
+        IVec3::new(-7, -4, 2),
+    ];
+    update_until(&mut app, "chunks across the rectangle", |app| {
+        across
+            .iter()
+            .all(|&position| chunk_status::<OrthographicWorld>(app, position).is_some())
+    });
+    for outside in [
+        IVec3::new(10, 0, 0),
+        IVec3::new(0, 6, 0),
+        IVec3::new(0, 0, 4),
+    ] {
+        assert!(
+            chunk_status::<OrthographicWorld>(&mut app, outside).is_none(),
+            "a chunk outside the rectangle spawned at {outside}"
         );
     }
 }
@@ -203,8 +285,8 @@ impl VoxelWorldConfig for FloorWorld {
         ChunkDespawnStrategy::FarAway
     }
 
-    fn voxel_lookup_delegate(&self) -> VoxelLookupDelegate<Self::MaterialIndex> {
-        Box::new(|_, _, _| Box::new(|pos, _| floor_voxel(pos)))
+    fn generator(&self) -> impl VoxelWorldGenerator<Self::MaterialIndex> {
+        floor_generator()
     }
 }
 
@@ -213,6 +295,50 @@ fn floor_voxel(position: IVec3) -> WorldVoxel {
         WorldVoxel::Solid(1)
     } else {
         WorldVoxel::Air
+    }
+}
+
+/// Returns a generator of solid ground below y = 0 and air above it.
+fn floor_generator() -> impl VoxelWorldGenerator<u8> {
+    generator_fn(|_| floor_voxel)
+}
+
+/// Hands the world of `C` a new generator built from its config resource,
+/// through `set_generator`, so that every chunk regenerates and light resets.
+fn regenerate_from_config<C: VoxelWorldConfig>(app: &mut App) {
+    let config = app.world().resource::<C>().clone();
+    app.world_mut()
+        .run_system_once(move |mut voxel_world: VoxelWorld<C>| {
+            voxel_world.set_generator(config.generator())
+        })
+        .unwrap();
+}
+
+/// A value that a config and the generator built from it share, so a test
+/// can change what the generator returns after the world has built it.
+///
+/// Clones share one value. A test sets the value and then hands the world a
+/// new generator, and the world reads the new voxels from then on.
+#[derive(Clone, Default)]
+pub(crate) struct LiveValue<T>(Arc<RwLock<T>>);
+
+impl<T: Clone> LiveValue<T> {
+    #[cfg_attr(
+        not(any(feature = "light_propagation", feature = "dislodged_fragments")),
+        expect(dead_code, reason = "called by the light and fragment tests")
+    )]
+    pub fn new(value: T) -> Self {
+        Self(Arc::new(RwLock::new(value)))
+    }
+
+    /// Returns the value as it is now.
+    pub fn get(&self) -> T {
+        self.0.read().unwrap().clone()
+    }
+
+    /// Replaces the value for every clone.
+    pub fn set(&self, value: T) {
+        *self.0.write().unwrap() = value;
     }
 }
 
@@ -253,9 +379,14 @@ fn test_plugins() -> bevy::app::PluginGroupBuilder {
 }
 
 /// Runs `app` at least once and until `done` holds, failing the test if it takes
-/// too long.
+/// more than a minute.
+///
+/// Every test in the process shares one async compute task pool, so the chunk
+/// tasks of a test can queue behind the tasks of other tests for several
+/// seconds on a busy machine. The deadline only catches a test that never gets
+/// there, so it is generous.
 fn update_until(app: &mut App, what: &str, mut done: impl FnMut(&mut App) -> bool) {
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
     app.update();
     while !done(app) {
         assert!(
@@ -408,8 +539,10 @@ impl VoxelWorldConfig for HintOnlyWorld {
     type MaterialIndex = u8;
     type ChunkUserBundle = ();
 
-    fn chunk_fill_hint(&self, _key: ChunkKey) -> FillHint<Self::MaterialIndex> {
-        FillHint::Uniform(WorldVoxel::Solid(self.hinted))
+    fn generator(&self) -> impl VoxelWorldGenerator<Self::MaterialIndex> {
+        let hinted = self.hinted;
+        generator_fn(|_| |_| WorldVoxel::Unset)
+            .with_fill_hint(move |_| FillHint::Uniform(WorldVoxel::Solid(hinted)))
     }
 }
 
@@ -434,6 +567,35 @@ fn a_startup_system_reads_a_config_inserted_after_the_plugin() {
         app.world().resource::<ReadAtStartup>().0,
         WorldVoxel::Solid(7)
     );
+}
+
+#[test]
+fn an_inactive_camera_streams_no_chunks_until_it_is_active() {
+    let mut app = App::new();
+    app.add_plugins((test_plugins(), VoxelWorldPlugin::<DefaultWorld>::minimal()));
+    let transform = Transform::from_xyz(10.0, 10.0, 10.0).looking_at(Vec3::ZERO, Vec3::Y);
+    let camera = app
+        .world_mut()
+        .spawn((
+            Camera {
+                is_active: false,
+                ..default()
+            },
+            Camera3d::default(),
+            transform,
+            GlobalTransform::from(transform),
+            VoxelWorldCamera::<DefaultWorld>::default(),
+        ))
+        .id();
+
+    for _ in 0..5 {
+        app.update();
+    }
+    assert!(chunk_status::<DefaultWorld>(&mut app, IVec3::ZERO).is_none());
+
+    app.world_mut().get_mut::<Camera>(camera).unwrap().is_active = true;
+    app.update();
+    assert!(chunk_status::<DefaultWorld>(&mut app, IVec3::ZERO).is_some());
 }
 
 #[derive(Resource, Default)]
@@ -602,8 +764,8 @@ impl VoxelWorldConfig for ThrottledWorld {
         self.task_slots
     }
 
-    fn voxel_lookup_delegate(&self) -> VoxelLookupDelegate<Self::MaterialIndex> {
-        FloorWorld.voxel_lookup_delegate()
+    fn generator(&self) -> impl VoxelWorldGenerator<Self::MaterialIndex> {
+        floor_generator()
     }
 }
 
@@ -786,8 +948,8 @@ impl VoxelWorldConfig for OneTaskLevelsWorld {
         1
     }
 
-    fn voxel_lookup_delegate(&self) -> VoxelLookupDelegate<Self::MaterialIndex> {
-        Box::new(|_, _, _| Box::new(|pos, _| floor_voxel(pos)))
+    fn generator(&self) -> impl VoxelWorldGenerator<Self::MaterialIndex> {
+        floor_generator()
     }
 
     fn chunk_lod(
@@ -852,8 +1014,8 @@ impl VoxelWorldConfig for AllAroundWorld {
         ChunkDespawnStrategy::FarAway
     }
 
-    fn voxel_lookup_delegate(&self) -> VoxelLookupDelegate<Self::MaterialIndex> {
-        FloorWorld.voxel_lookup_delegate()
+    fn generator(&self) -> impl VoxelWorldGenerator<Self::MaterialIndex> {
+        floor_generator()
     }
 }
 
@@ -1005,8 +1167,8 @@ impl VoxelWorldConfig for MissingTextureWorld {
         2
     }
 
-    fn voxel_lookup_delegate(&self) -> VoxelLookupDelegate<Self::MaterialIndex> {
-        FloorWorld.voxel_lookup_delegate()
+    fn generator(&self) -> impl VoxelWorldGenerator<Self::MaterialIndex> {
+        floor_generator()
     }
 
     fn voxel_texture(&self) -> Option<(String, u32)> {
@@ -1054,8 +1216,8 @@ impl VoxelWorldConfig for TexturedWorld {
         2
     }
 
-    fn voxel_lookup_delegate(&self) -> VoxelLookupDelegate<Self::MaterialIndex> {
-        FloorWorld.voxel_lookup_delegate()
+    fn generator(&self) -> impl VoxelWorldGenerator<Self::MaterialIndex> {
+        floor_generator()
     }
 
     fn voxel_texture(&self) -> Option<(String, u32)> {
@@ -1075,8 +1237,8 @@ impl VoxelWorldConfig for SecondFloorWorld {
         2
     }
 
-    fn voxel_lookup_delegate(&self) -> VoxelLookupDelegate<Self::MaterialIndex> {
-        FloorWorld.voxel_lookup_delegate()
+    fn generator(&self) -> impl VoxelWorldGenerator<Self::MaterialIndex> {
+        floor_generator()
     }
 }
 
@@ -1092,8 +1254,8 @@ impl VoxelWorldConfig for HandAddedMaterialWorld {
         2
     }
 
-    fn voxel_lookup_delegate(&self) -> VoxelLookupDelegate<Self::MaterialIndex> {
-        FloorWorld.voxel_lookup_delegate()
+    fn generator(&self) -> impl VoxelWorldGenerator<Self::MaterialIndex> {
+        floor_generator()
     }
 
     fn init_custom_materials(&self) -> bool {
@@ -1191,6 +1353,57 @@ fn worlds_with_different_voxel_textures_get_different_materials() {
             "a chunk of the textured world has another world's texture"
         );
     }
+}
+
+#[test]
+fn worlds_sharing_a_voxel_texture_can_use_different_filters() {
+    use bevy::image::{ImageFilterMode, ImageSampler};
+
+    #[derive(Resource, Clone, Default)]
+    struct LinearWorld;
+    impl VoxelWorldConfig for LinearWorld {
+        type MaterialIndex = u8;
+        type ChunkUserBundle = ();
+
+        fn voxel_texture(&self) -> Option<(String, u32)> {
+            TexturedWorld.voxel_texture()
+        }
+
+        fn material_render_settings(&self) -> MaterialRenderSettings {
+            MaterialRenderSettings {
+                texture_filtering: ImageFilterMode::Linear,
+                ..default()
+            }
+        }
+    }
+
+    let mut app = meshing_app();
+    app.register_asset_loader(bevy::image::ImageLoader::new(
+        bevy::image::CompressedImageFormats::empty(),
+    ))
+    .add_plugins(VoxelWorldPlugin::with_config(TexturedWorld))
+    .add_plugins(VoxelWorldPlugin::with_config(LinearWorld));
+
+    fn filters<C: VoxelWorldConfig>(
+        app: &App,
+    ) -> Option<(ImageFilterMode, ImageFilterMode)> {
+        let world = app.world();
+        let texture = world.resource::<crate::voxel_material::LoadingTexture<C>>();
+        if !texture.ready() {
+            return None;
+        }
+        let image = world.resource::<Assets<Image>>().get(&texture.handle)?;
+        let ImageSampler::Descriptor(sampler) = &image.sampler else {
+            return None;
+        };
+        Some((sampler.min_filter, sampler.mag_filter))
+    }
+    update_until(&mut app, "the shared texture to load", |app| {
+        filters::<TexturedWorld>(app).is_some() && filters::<LinearWorld>(app).is_some()
+    });
+    use ImageFilterMode::{Linear, Nearest};
+    assert_eq!(filters::<TexturedWorld>(&app), Some((Nearest, Nearest)));
+    assert_eq!(filters::<LinearWorld>(&app), Some((Linear, Linear)));
 }
 
 #[test]
@@ -1352,8 +1565,8 @@ impl VoxelWorldConfig for SecondHandAddedMaterialWorld {
         2
     }
 
-    fn voxel_lookup_delegate(&self) -> VoxelLookupDelegate<Self::MaterialIndex> {
-        FloorWorld.voxel_lookup_delegate()
+    fn generator(&self) -> impl VoxelWorldGenerator<Self::MaterialIndex> {
+        floor_generator()
     }
 
     fn init_custom_materials(&self) -> bool {
@@ -1516,8 +1729,8 @@ fn a_voxel_texture_shared_by_two_worlds_can_be_prepared_twice() {
         bevy::asset::RenderAssetUsages::default(),
     );
 
-    prepare_voxel_texture(&mut image, 4).unwrap();
-    prepare_voxel_texture(&mut image, 4).unwrap();
+    prepare_voxel_texture(&mut image, 4, None).unwrap();
+    prepare_voxel_texture(&mut image, 4, None).unwrap();
 
     assert_eq!(image.texture_descriptor.size.depth_or_array_layers, 4);
     assert_eq!(image.height(), 2);
@@ -1539,8 +1752,8 @@ fn a_voxel_texture_of_square_tiles_in_a_multiple_of_six_gets_a_blank_layer() {
         bevy::asset::RenderAssetUsages::default(),
     );
 
-    prepare_voxel_texture(&mut image, 6).unwrap();
-    prepare_voxel_texture(&mut image, 6).unwrap();
+    prepare_voxel_texture(&mut image, 6, None).unwrap();
+    prepare_voxel_texture(&mut image, 6, None).unwrap();
 
     assert_eq!(image.texture_descriptor.size.depth_or_array_layers, 7);
     assert_eq!(image.height(), 2);
@@ -1548,6 +1761,60 @@ fn a_voxel_texture_of_square_tiles_in_a_multiple_of_six_gets_a_blank_layer() {
     assert_eq!(data[..tiles.len()], tiles[..]);
     assert!(data[tiles.len()..].iter().all(|&byte| byte == 0));
     assert_eq!(data.len(), tiles.len() + 2 * 2 * 4);
+}
+
+#[test]
+fn a_voxel_texture_past_the_layer_limit_drops_the_layers_past_it() {
+    // Ten 2 x 2 tiles, each filled with its own index.
+    let tiles: Vec<u8> = (0..10u8).flat_map(|tile| [tile; 2 * 2 * 4]).collect();
+    let stacked = Image::new(
+        bevy::render::render_resource::Extent3d {
+            width: 2,
+            height: 20,
+            depth_or_array_layers: 1,
+        },
+        bevy::render::render_resource::TextureDimension::D2,
+        tiles.clone(),
+        bevy::render::render_resource::TextureFormat::Rgba8UnormSrgb,
+        bevy::asset::RenderAssetUsages::default(),
+    );
+
+    let mut image = stacked.clone();
+    assert_eq!(prepare_voxel_texture(&mut image, 10, Some(8)).unwrap(), 8);
+    assert_eq!(image.texture_descriptor.size.depth_or_array_layers, 8);
+    assert_eq!(image.data.as_ref().unwrap()[..], tiles[..8 * 16]);
+
+    // Six square layers would take a blank seventh, so a limit of six keeps
+    // five.
+    let mut image = stacked.clone();
+    assert_eq!(prepare_voxel_texture(&mut image, 10, Some(6)).unwrap(), 5);
+    assert_eq!(image.texture_descriptor.size.depth_or_array_layers, 5);
+    assert_eq!(prepare_voxel_texture(&mut image, 10, Some(6)).unwrap(), 5);
+    assert_eq!(image.texture_descriptor.size.depth_or_array_layers, 5);
+
+    let mut image = stacked;
+    assert_eq!(prepare_voxel_texture(&mut image, 10, None).unwrap(), 10);
+    assert_eq!(image.texture_descriptor.size.depth_or_array_layers, 10);
+}
+
+#[test]
+fn dropping_layers_respects_the_textures_bytes_per_texel() {
+    use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
+
+    // Four single-channel tiles, each 2 x 2.
+    let mut image = Image::new(
+        Extent3d {
+            width: 2,
+            height: 8,
+            depth_or_array_layers: 1,
+        },
+        TextureDimension::D2,
+        (0..16).collect(),
+        TextureFormat::R8Unorm,
+        bevy::asset::RenderAssetUsages::default(),
+    );
+    assert_eq!(prepare_voxel_texture(&mut image, 4, Some(2)).unwrap(), 2);
+    assert_eq!(image.data.as_deref().unwrap(), &[0, 1, 2, 3, 4, 5, 6, 7]);
 }
 
 #[test]
@@ -1729,14 +1996,14 @@ impl VoxelWorldConfig for ReuseWorld {
         1
     }
 
-    fn voxel_lookup_delegate(&self) -> VoxelLookupDelegate<Self::MaterialIndex> {
-        Box::new(|chunk_pos, _, _| {
-            Box::new(move |pos, _| {
-                if chunk_pos == IVec3::ZERO {
+    fn generator(&self) -> impl VoxelWorldGenerator<Self::MaterialIndex> {
+        generator_fn(|key: ChunkKey| {
+            move |pos| {
+                if key.position == IVec3::ZERO {
                     REUSE_LOOKUPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 }
                 floor_voxel(pos)
-            })
+            }
         })
     }
 }
@@ -1784,11 +2051,11 @@ fn a_remeshed_chunk_reuses_its_previous_data() {
     );
 }
 
-/// A world solid below `floor` and air above it, whose voxel lookups read
-/// `floor` from the config, so a test can change what they return.
+/// A world solid below `floor` and air above it. Its generator reads `floor`
+/// for each chunk, so a test can change what the generator returns.
 #[derive(Resource, Clone, Default)]
 struct MovableFloorWorld {
-    floor: i32,
+    floor: LiveValue<i32>,
 }
 
 impl VoxelWorldConfig for MovableFloorWorld {
@@ -1803,22 +2070,24 @@ impl VoxelWorldConfig for MovableFloorWorld {
         ChunkDespawnStrategy::FarAway
     }
 
-    fn voxel_lookup_delegate(&self) -> VoxelLookupDelegate<Self::MaterialIndex> {
-        let floor = self.floor;
-        Box::new(move |_, _, _| {
-            Box::new(move |pos, _| {
+    fn generator(&self) -> impl VoxelWorldGenerator<Self::MaterialIndex> {
+        let floor = self.floor.clone();
+        generator_fn(move |_| {
+            let floor = floor.get();
+            move |pos| {
                 if pos.y < floor {
                     WorldVoxel::Solid(1)
                 } else {
                     WorldVoxel::Air
                 }
-            })
+            }
         })
     }
 }
 
 #[test]
-fn regenerate_chunks_publishes_the_new_generated_voxels_with_the_edits_still_shown() {
+fn set_generator_publishes_the_new_generated_voxels_in_place_with_the_edits_still_shown()
+{
     let mut app = App::new();
     app.add_plugins((
         test_plugins(),
@@ -1847,12 +2116,8 @@ fn regenerate_chunks_publishes_the_new_generated_voxels_with_the_edits_still_sho
         .get(ChunkKey::new(IVec3::ZERO, 0));
 
     // The floor rises above `raised`, which the chunk published as air.
-    app.world_mut().resource_mut::<MovableFloorWorld>().floor = 16;
-    app.world_mut()
-        .run_system_once(|mut voxel_world: VoxelWorld<MovableFloorWorld>| {
-            voxel_world.regenerate_chunks();
-        })
-        .unwrap();
+    app.world().resource::<MovableFloorWorld>().floor.set(16);
+    regenerate_from_config::<MovableFloorWorld>(&mut app);
     update_until(&mut app, "the regenerated voxels to be published", |app| {
         chunk_data::<MovableFloorWorld>(app, IVec3::ZERO)
             .and_then(|data| data.get_voxel_at_world_position(raised))
@@ -1889,8 +2154,8 @@ impl VoxelWorldConfig for SolidWorld {
         ChunkDespawnStrategy::FarAway
     }
 
-    fn voxel_lookup_delegate(&self) -> VoxelLookupDelegate<Self::MaterialIndex> {
-        Box::new(|_, _, _| Box::new(|_, _| WorldVoxel::Solid(1)))
+    fn generator(&self) -> impl VoxelWorldGenerator<Self::MaterialIndex> {
+        generator_fn(|_| |_| WorldVoxel::Solid(1))
     }
 }
 
@@ -1971,8 +2236,8 @@ impl VoxelWorldConfig for LevelsWorld {
         ChunkDespawnStrategy::FarAway
     }
 
-    fn voxel_lookup_delegate(&self) -> VoxelLookupDelegate<Self::MaterialIndex> {
-        Box::new(|_, _, _| Box::new(|pos, _| floor_voxel(pos)))
+    fn generator(&self) -> impl VoxelWorldGenerator<Self::MaterialIndex> {
+        floor_generator()
     }
 
     fn chunk_lod(
@@ -2123,18 +2388,16 @@ impl VoxelWorldConfig for HintedFloorWorld {
         ChunkDespawnStrategy::FarAway
     }
 
-    fn voxel_lookup_delegate(&self) -> VoxelLookupDelegate<Self::MaterialIndex> {
-        FloorWorld.voxel_lookup_delegate()
-    }
-
-    fn chunk_fill_hint(&self, key: ChunkKey) -> FillHint<Self::MaterialIndex> {
-        if key.position.y >= 0 {
-            FillHint::Uniform(WorldVoxel::Air)
-        } else if key.position.y + key.extent() <= 0 {
-            FillHint::Uniform(WorldVoxel::Solid(1))
-        } else {
-            FillHint::Unknown
-        }
+    fn generator(&self) -> impl VoxelWorldGenerator<Self::MaterialIndex> {
+        floor_generator().with_fill_hint(|key| {
+            if key.position.y >= 0 {
+                FillHint::Uniform(WorldVoxel::Air)
+            } else if key.position.y + key.extent() <= 0 {
+                FillHint::Uniform(WorldVoxel::Solid(1))
+            } else {
+                FillHint::Unknown
+            }
+        })
     }
 }
 
@@ -2282,12 +2545,8 @@ impl VoxelWorldConfig for MisHintedWorld {
         ChunkDespawnStrategy::FarAway
     }
 
-    fn voxel_lookup_delegate(&self) -> VoxelLookupDelegate<Self::MaterialIndex> {
-        FloorWorld.voxel_lookup_delegate()
-    }
-
-    fn chunk_fill_hint(&self, _key: ChunkKey) -> FillHint<Self::MaterialIndex> {
-        FillHint::Uniform(WorldVoxel::Air)
+    fn generator(&self) -> impl VoxelWorldGenerator<Self::MaterialIndex> {
+        floor_generator().with_fill_hint(|_| FillHint::Uniform(WorldVoxel::Air))
     }
 }
 
@@ -2402,8 +2661,8 @@ impl VoxelWorldConfig for WideFloorWorld {
         3
     }
 
-    fn voxel_lookup_delegate(&self) -> VoxelLookupDelegate<Self::MaterialIndex> {
-        Box::new(|_, _, _| Box::new(|pos, _| floor_voxel(pos)))
+    fn generator(&self) -> impl VoxelWorldGenerator<Self::MaterialIndex> {
+        floor_generator()
     }
 }
 
@@ -2876,16 +3135,16 @@ impl VoxelWorldConfig for SlowLookupWorld {
         2
     }
 
-    fn voxel_lookup_delegate(&self) -> VoxelLookupDelegate<Self::MaterialIndex> {
-        Box::new(|_, _, _| {
-            Box::new(|_, _| {
+    fn generator(&self) -> impl VoxelWorldGenerator<Self::MaterialIndex> {
+        generator_fn(|_| {
+            |_| {
                 let until = *SLOW_LOOKUP_UNTIL
                     .get_or_init(|| std::time::Instant::now() + SLOW_LOOKUP_HOLD);
                 std::thread::sleep(
                     until.saturating_duration_since(std::time::Instant::now()),
                 );
                 WorldVoxel::Air
-            })
+            }
         })
     }
 }
@@ -2934,16 +3193,16 @@ impl VoxelWorldConfig for SlowTaskWorld {
         1
     }
 
-    fn voxel_lookup_delegate(&self) -> VoxelLookupDelegate<Self::MaterialIndex> {
-        Box::new(|_, _, _| {
+    fn generator(&self) -> impl VoxelWorldGenerator<Self::MaterialIndex> {
+        generator_fn(|_| {
             let mut slept = false;
-            Box::new(move |pos, _| {
+            move |pos| {
                 if !slept {
                     std::thread::sleep(std::time::Duration::from_millis(20));
                     slept = true;
                 }
                 floor_voxel(pos)
-            })
+            }
         })
     }
 }
@@ -3084,16 +3343,16 @@ impl VoxelWorldConfig for SlowEditedWorld {
         2
     }
 
-    fn voxel_lookup_delegate(&self) -> VoxelLookupDelegate<Self::MaterialIndex> {
-        Box::new(|_, _, _| {
-            Box::new(|_, _| {
+    fn generator(&self) -> impl VoxelWorldGenerator<Self::MaterialIndex> {
+        generator_fn(|_| {
+            |_| {
                 let until = *SLOW_EDITED_UNTIL
                     .get_or_init(|| std::time::Instant::now() + SLOW_EDITED_HOLD);
                 std::thread::sleep(
                     until.saturating_duration_since(std::time::Instant::now()),
                 );
                 WorldVoxel::Air
-            })
+            }
         })
     }
 }
@@ -3195,16 +3454,16 @@ impl VoxelWorldConfig for OneSlowTaskWorld {
         1
     }
 
-    fn voxel_lookup_delegate(&self) -> VoxelLookupDelegate<Self::MaterialIndex> {
-        Box::new(|_, _, _| {
+    fn generator(&self) -> impl VoxelWorldGenerator<Self::MaterialIndex> {
+        generator_fn(|_| {
             let mut slept = false;
-            Box::new(move |_, _| {
+            move |_| {
                 if !slept {
                     std::thread::sleep(std::time::Duration::from_millis(100));
                     slept = true;
                 }
                 WorldVoxel::Air
-            })
+            }
         })
     }
 }
@@ -3383,8 +3642,8 @@ impl VoxelWorldConfig for SparseDataWorld {
         2
     }
 
-    fn voxel_lookup_delegate(&self) -> VoxelLookupDelegate<Self::MaterialIndex> {
-        Box::new(|_, _, _| Box::new(|pos, _| floor_voxel(pos)))
+    fn generator(&self) -> impl VoxelWorldGenerator<Self::MaterialIndex> {
+        floor_generator()
     }
 
     fn chunk_data_shape(&self, _lod_level: LodLevel) -> UVec3 {
@@ -3581,15 +3840,15 @@ impl VoxelWorldConfig for TunnelWorld {
         ChunkDespawnStrategy::FarAway
     }
 
-    fn voxel_lookup_delegate(&self) -> VoxelLookupDelegate<Self::MaterialIndex> {
-        Box::new(|_, _, _| {
-            Box::new(|pos, _| {
+    fn generator(&self) -> impl VoxelWorldGenerator<Self::MaterialIndex> {
+        generator_fn(|_| {
+            |pos: IVec3| {
                 if (10..13).contains(&pos.y) && (10..13).contains(&pos.z) {
                     WorldVoxel::Air
                 } else {
                     WorldVoxel::Solid(1)
                 }
-            })
+            }
         })
     }
 }
@@ -3664,17 +3923,29 @@ fn a_chunk_task_works_out_the_passages_under_the_rule_of_the_world() {
 }
 
 mod blended_order;
+mod chunks_in_flight;
 mod declaration_changes;
 #[cfg(feature = "dislodged_fragments")]
 mod dislodged_fragments;
 mod edits;
 mod face_groups;
+mod fallback;
+mod generator;
+mod invalidation;
 mod level_0_reader;
 mod light;
+mod materials;
 mod meshing;
+mod not_loaded;
+mod scripted_generator;
+#[cfg(feature = "world_file")]
+mod scripted_source;
 #[cfg(feature = "sub_grids")]
 mod sub_grids;
 mod sync;
 mod translucency;
 mod translucent_streaming;
+mod waiting_for_data;
 mod warnings;
+#[cfg(feature = "world_file")]
+mod world_file;

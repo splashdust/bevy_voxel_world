@@ -19,18 +19,22 @@ use bevy::{
 use futures_lite::future;
 
 use crate::{
-    blended_order::{self, FirstSort},
+    blended_order::{self, FirstSort, SortCamera},
     chunk::{
         chunk_containing, padding_depth, Chunk, ChunkData, ChunkKey, ChunkTask,
         LevelCounts,
     },
     chunk_map::{ChunkMap, ChunkMapData, ChunkMapRemoveBuffer, ChunkMapUpdateBuffer},
-    configuration::{FillHint, LodLevel, RayPassage, VoxelLookupFn, VoxelWorldConfig},
+    configuration::{
+        FillHint, LodLevel, RayPassage, TextureIndexMapperFn, VoxelWorldConfig,
+    },
+    generator::{ChunkAnswer, MeshLookup, SharedGenerator, WorldGenerator},
     grid::{GridId, GridKey, GridTable, PerGrid},
     material_table::{MaterialTable, WorldMaterials},
+    materials::MaterialSet,
     mesh_cache::{GroupMeshes, MeshCache, MeshCacheInsertBuffer, MeshRef},
-    meshing::{MeshingMaterials, MAX_BINARY_MESH_EXTENT},
-    pool_budget::{JobKind, PendingChunks, PoolBudget},
+    meshing::{hash_material, MaterialSlots, MeshingMaterials, MAX_BINARY_MESH_EXTENT},
+    pool_budget::{JobKind, PendingChunks, PoolBudget, Start},
     prelude::default_chunk_meshing_delegate,
     streaming_policy::{CameraPosition, StartOrder},
     translucency::BlendedOrder,
@@ -45,10 +49,15 @@ use crate::{
     voxel_world_internal::{NeedsMaterial, SpawnMeshes},
 };
 
+pub mod bench;
+
 /// Where a chunk is in the chunk lifecycle, as seen from outside the crate.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ChunkStatus {
     /// The chunk exists and is waiting for a chunk task to start.
+    ///
+    /// A chunk whose generator doesn't have its voxels yet stays Pending
+    /// until the generator has them.
     Pending,
     /// The chunk's task is running.
     Generating,
@@ -346,6 +355,10 @@ pub struct ChunkIndex<C> {
     priority: VecDeque<Entity>,
     /// The other Pending chunks, with their chunk keys.
     pending: HashMap<Entity, ChunkKey>,
+    /// The Pending chunks waiting for data, with or without priority, and
+    /// their chunk keys. A chunk leaves once it starts its task or stops
+    /// being Pending.
+    waiting_for_data: HashMap<Entity, ChunkKey>,
     generating: HashSet<Entity>,
     pub(crate) retiring: HashSet<Entity>,
     /// How many generated chunks disagreed with their fill hint. Counted in
@@ -369,6 +382,7 @@ impl<C> Default for ChunkIndex<C> {
             ended: Vec::new(),
             priority: VecDeque::new(),
             pending: HashMap::new(),
+            waiting_for_data: HashMap::new(),
             generating: HashSet::new(),
             retiring: HashSet::new(),
             hint_mismatches: 0,
@@ -437,6 +451,12 @@ impl<C> ChunkIndex<C> {
         })
     }
 
+    /// Returns the keys of the live chunks of the world, in no order.
+    #[cfg_attr(not(feature = "light_propagation"), allow(dead_code))]
+    pub(crate) fn world_keys(&self) -> impl Iterator<Item = ChunkKey> + '_ {
+        self.entities.grid_keys(GridId::WORLD).map(|key| key.key())
+    }
+
     /// The world's LOD levels with chunks, finest first.
     pub(crate) fn levels_in_use(&self) -> impl Iterator<Item = LodLevel> + '_ {
         self.levels_in_use_in(GridId::WORLD)
@@ -494,15 +514,39 @@ impl<C> ChunkIndex<C> {
             self.owners.remove(&key.grid());
         }
         self.pending.remove(&entity);
+        self.waiting_for_data.remove(&entity);
         self.generating.remove(&entity);
         self.retiring.remove(&entity);
         Some(key)
     }
 
-    /// How many chunks are Pending, counting chunks in the priority queue that
-    /// may have moved on.
-    pub(crate) fn waiting(&self) -> usize {
-        self.pending.len() + self.priority.len()
+    /// Returns how many Pending chunks are about to start a chunk task,
+    /// counting chunks in the priority queue that may have moved on.
+    ///
+    /// Chunks waiting for data aren't counted. They take no start slot, so
+    /// they leave the spawn budget to chunks that can start.
+    pub(crate) fn to_start(&self) -> usize {
+        (self.pending.len() + self.priority.len())
+            .saturating_sub(self.waiting_for_data.len())
+    }
+
+    /// Returns the chunk keys of the chunks waiting for data, in their
+    /// [`StartOrder`] from `cameras`, with `protected_distance` as the
+    /// protected radius.
+    ///
+    /// It costs a sort of the chunks waiting for data.
+    pub(crate) fn waiting_for_data(
+        &self,
+        cameras: &[CameraPosition],
+        protected_distance: u32,
+    ) -> Vec<ChunkKey> {
+        let mut waiting: Vec<(StartOrder, ChunkKey)> = self
+            .waiting_for_data
+            .values()
+            .map(|&key| (StartOrder::of(key, cameras, protected_distance), key))
+            .collect();
+        waiting.sort_unstable_by_key(|&(order, _)| order);
+        waiting.into_iter().map(|(_, key)| key).collect()
     }
 
     /// Tells `budget` how many chunk tasks are running.
@@ -523,6 +567,9 @@ impl<C> ChunkIndex<C> {
         let effect = state.apply(event);
         let after = (state.status(), state.has_priority());
         if before != after {
+            if before.0 == ChunkStatus::Pending && after.0 != ChunkStatus::Pending {
+                self.waiting_for_data.remove(&entity);
+            }
             match before {
                 (ChunkStatus::Pending, false) => {
                     self.pending.remove(&entity);
@@ -681,15 +728,25 @@ pub struct ChunkRequests<C: VoxelWorldConfig> {
     /// Chunks to despawn.
     pub(crate) retire: Vec<GridKey>,
     /// Boxes of voxels whose chunks must regenerate: see
-    /// [`regenerate`](Self::regenerate).
+    /// [`regenerate_boxes`](Self::regenerate_boxes).
     regenerate: Mutex<Vec<EditedBox>>,
-    /// Whether [`regenerate`](Self::regenerate) was asked since the streaming
+    /// Chunks that must regenerate whether or not a box reaches them: see
+    /// [`regenerate_keys`](Self::regenerate_keys).
+    regenerate_keys: Mutex<Vec<GridKey>>,
+    /// Whether [`regenerate_boxes`](Self::regenerate_boxes) was asked since the streaming
     /// policy last took it: see [`take_regenerated`](Self::take_regenerated).
     regenerated: std::sync::atomic::AtomicBool,
     /// The kind of task every chunk of every grid holding a solid voxel needs
     /// after a change of the declaration of materials: see
     /// [`redo_every_chunk`](Self::redo_every_chunk).
     redo: Option<TaskKind>,
+    /// Chunks whose meshes must be made again, each on its own: see
+    /// [`remesh`](Self::remesh).
+    remesh: Vec<Entity>,
+    /// The material set the world takes at the next run of the
+    /// chunk lifecycle, `Some(None)` going back to the hooks of the config: see
+    /// [`set_materials`](Self::set_materials).
+    pending_materials: Mutex<Option<Option<MaterialSet<C::MaterialIndex>>>>,
     /// Whether this frame's commit lands as one handover.
     #[cfg(feature = "sub_grids")]
     handover: bool,
@@ -711,8 +768,11 @@ impl<C: VoxelWorldConfig> Default for ChunkRequests<C> {
             spawn: Vec::new(),
             retire: Vec::new(),
             regenerate: Mutex::default(),
+            regenerate_keys: Mutex::default(),
             regenerated: Default::default(),
             redo: None,
+            remesh: Vec::new(),
+            pending_materials: Mutex::default(),
             #[cfg(feature = "sub_grids")]
             handover: false,
             #[cfg(all(feature = "sub_grids", feature = "light_propagation"))]
@@ -765,38 +825,34 @@ impl<C: VoxelWorldConfig> ChunkRequests<C> {
 }
 
 impl<C: VoxelWorldConfig> ChunkRequests<C> {
-    /// Asks every spawned chunk of the world, at any LOD level, whose padded
-    /// voxels include a voxel of the box from `min` to `max`, both inclusive,
-    /// to regenerate: its next chunk task starts with none of its published
-    /// voxel data, so it publishes the generator's voxels with the voxel
-    /// edits over them.
+    /// Asks every spawned chunk of the grid of each of `boxes`, at any LOD
+    /// level, whose padded voxels include a voxel of the box to regenerate:
+    /// its next chunk task starts with none of its published voxel data, so
+    /// it publishes the voxels of the generator with the voxel edits over
+    /// them.
     ///
     /// A chunk whose task is running lets that task publish, and regenerates
-    /// in the task that follows. It takes a shared borrow, so `VoxelWorld`
-    /// can ask too; the next `apply_requests` picks the box up.
-    pub(crate) fn regenerate(&self, min: IVec3, max: IVec3) {
-        self.regenerate_boxes([EditedBox::world(min, max)]);
+    /// in the task that follows. It takes a shared borrow, so systems holding
+    /// `Res` of the requests can ask too; the next `apply_requests` picks the
+    /// boxes up.
+    pub(crate) fn regenerate_boxes(&self, boxes: impl IntoIterator<Item = EditedBox>) {
+        self.regenerate.lock().unwrap().extend(boxes);
         self.regenerated
             .store(true, std::sync::atomic::Ordering::Relaxed);
     }
 
-    /// Whether [`regenerate`](Self::regenerate) was asked since this was last
-    /// called, which it resets.
-    ///
-    /// A regenerate request follows a change to what the voxel lookups of the
-    /// world return, so the fill hints may have changed too. The streaming
-    /// policy then forgets the hinted chunks its flood fill crossed. The boxes
-    /// of removed voxel edits don't count, since the edits reach the streaming
-    /// policy as edited chunks.
+    /// Returns and clears the flag that tells the streaming policy to
+    /// revisit previously hinted chunks after a regeneration request.
     pub(crate) fn take_regenerated(&mut self) -> bool {
         std::mem::take(self.regenerated.get_mut())
     }
 
-    /// Asks the chunks of each box's grid including a voxel of any of `boxes`
-    /// to regenerate, as [`regenerate`](Self::regenerate) does for one box of
-    /// the world.
-    pub(crate) fn regenerate_boxes(&self, boxes: impl IntoIterator<Item = EditedBox>) {
-        self.regenerate.lock().unwrap().extend(boxes);
+    /// Asks the spawned chunks at `keys` to regenerate, as
+    /// [`regenerate_boxes`](Self::regenerate_boxes) does for the chunks a box
+    /// reaches. A key with no spawned chunk is skipped.
+    #[cfg_attr(not(feature = "light_propagation"), allow(dead_code))]
+    pub(crate) fn regenerate_keys(&self, keys: impl IntoIterator<Item = GridKey>) {
+        self.regenerate_keys.lock().unwrap().extend(keys);
     }
 
     /// Asks every spawned chunk of every grid whose published voxels the
@@ -805,6 +861,35 @@ impl<C: VoxelWorldConfig> ChunkRequests<C> {
     /// larger of their kinds.
     pub(crate) fn redo_every_chunk(&mut self, kind: TaskKind) {
         self.redo = Some(self.redo.map_or(kind, |redo| redo.and(kind)));
+    }
+
+    /// Asks the chunks `chunks` to mesh again from the voxels and light they
+    /// have, as a remesh of every chunk would, but each on its own.
+    pub(crate) fn remesh(&mut self, chunks: impl IntoIterator<Item = Entity>) {
+        self.remesh.extend(chunks);
+    }
+
+    /// Asks the world to take `set` at the next run of the chunk lifecycle,
+    /// in place of any set asked for before. It takes a shared borrow, so
+    /// `VoxelWorld` can ask.
+    pub(crate) fn set_materials(&self, set: Option<MaterialSet<C::MaterialIndex>>) {
+        *self.pending_materials.lock().unwrap() = Some(set);
+    }
+
+    /// Asks the world to take `set` again at the next run of the chunk
+    /// lifecycle, unless a set was asked for since the last was taken.
+    pub(crate) fn set_materials_unless_asked(&self, set: MaterialSet<C::MaterialIndex>) {
+        self.pending_materials
+            .lock()
+            .unwrap()
+            .get_or_insert_with(|| Some(set));
+    }
+
+    /// Takes the material set asked for since the last call, if any.
+    pub(crate) fn take_materials(
+        &mut self,
+    ) -> Option<Option<MaterialSet<C::MaterialIndex>>> {
+        self.pending_materials.get_mut().unwrap().take()
     }
 }
 
@@ -895,6 +980,14 @@ impl<C: VoxelWorldConfig> ChunkLifecycle<C> {
                 handovers: &handovers,
             };
             redo_requested(kind, &mut index, &mut chunks, &newest, &stale, ev_update);
+        }
+        for entity in requests.remesh.drain(..) {
+            let Some(&key) = index.keys.get(&entity) else {
+                continue;
+            };
+            if let Ok(mut state) = chunks.get_mut(entity) {
+                index.apply(entity, key.key(), &mut state, ChunkEvent::Remesh);
+            }
         }
         for key in stale {
             let Some(entity) = index.get_in(key) else {
@@ -995,12 +1088,13 @@ impl<C: VoxelWorldConfig> ChunkLifecycle<C> {
         mut chunks: Query<(&'static Chunk<C>, &'static mut ChunkStateOf<C>)>,
         frames: Query<(&Transform, Option<&ChildOf>), With<Chunk<C>>>,
         parents: Query<&GlobalTransform>,
-        cameras: Query<&GlobalTransform, With<VoxelWorldCamera<C>>>,
+        cameras: Query<(&Camera, &GlobalTransform), With<VoxelWorldCamera<C>>>,
         mut ev_chunk_will_remesh: MessageWriter<ChunkWillRemesh<C>>,
         mesh_cache: Res<MeshCache<C>>,
         voxel_edits: Res<VoxelEdits<C, C::MaterialIndex>>,
         chunk_map: Res<ChunkMap<C, C::MaterialIndex>>,
         configuration: Res<C>,
+        generator: Res<WorldGenerator<C>>,
         materials: Res<WorldMaterials<C>>,
         #[cfg(feature = "light_propagation")] light: Option<
             Res<crate::light::LightSettings<C>>,
@@ -1033,11 +1127,16 @@ impl<C: VoxelWorldConfig> ChunkLifecycle<C> {
         let mut pending = Pending::<C> {
             starter: TaskStarter {
                 blended_cameras: sorts_blended.then(|| BlendedCameras {
-                    cameras: cameras.iter().map(GlobalTransform::translation).collect(),
+                    cameras: cameras
+                        .iter()
+                        .filter(|(camera, _)| camera.is_active)
+                        .map(|(camera, transform)| SortCamera::of(camera, transform))
+                        .collect(),
                     mesh_from_world: &mesh_from_world,
                 }),
                 thread_pool: AsyncComputeTaskPool::get(),
                 configuration: configuration.as_ref(),
+                generator: &generator.generator,
                 mesh_cache: mesh_cache.as_ref(),
                 voxel_edits: voxel_edits.as_ref(),
                 chunk_map: &chunk_map_read_lock,
@@ -1048,6 +1147,8 @@ impl<C: VoxelWorldConfig> ChunkLifecycle<C> {
                     handovers: &handovers,
                 },
                 materials: &materials.table,
+                material_slots: &materials.slots,
+                set_mapper: materials.active_set.as_ref().map(|set| &set.mapper),
                 #[cfg(feature = "light_propagation")]
                 light: light.as_deref(),
             },
@@ -1056,7 +1157,7 @@ impl<C: VoxelWorldConfig> ChunkLifecycle<C> {
             ev_chunk_will_remesh: &mut ev_chunk_will_remesh,
             camera_positions: cameras
                 .iter()
-                .map(|transform| CameraPosition::new(transform.translation()))
+                .map(|(_, transform)| CameraPosition::new(transform.translation()))
                 .collect(),
             protected_distance: configuration.min_despawn_distance(),
         };
@@ -1084,6 +1185,7 @@ impl<C: VoxelWorldConfig> ChunkLifecycle<C> {
         ),
         mesh_cache: Res<MeshCache<C>>,
         mut budget: ResMut<PoolBudget<C>>,
+        materials: Res<WorldMaterials<C>>,
         #[cfg(feature = "light_propagation")] mut light_work: Option<
             ResMut<crate::light::relight::LightWork<C>>,
         >,
@@ -1179,6 +1281,7 @@ impl<C: VoxelWorldConfig> ChunkLifecycle<C> {
                             let mesh_ref = Arc::new(GroupMeshes::new(
                                 meshes,
                                 chunk_task.blended_triangles.take(),
+                                std::mem::take(&mut chunk_task.missing_slots),
                             ));
                             // The first chunk to show a blended mesh that
                             // resorts draws the one it made, and sorts it in
@@ -1216,11 +1319,31 @@ impl<C: VoxelWorldConfig> ChunkLifecycle<C> {
                 }
             };
 
+            // A task that meshed before the world gave a material its slot
+            // drew it in slot 0, so a chunk whose meshes did remeshes once
+            // more.
+            let lacks_slots = match &mesh {
+                MeshDecision::Shown { mesh, .. }
+                    if chunk_task.slots_count < materials.slots.count() =>
+                {
+                    let given: Vec<u64> = materials
+                        .slots
+                        .given_after(chunk_task.slots_count)
+                        .map(hash_material)
+                        .collect();
+                    mesh.lack_slots_of(&given)
+                }
+                _ => false,
+            };
+
             // The transition comes before publishing, so a superseded task's
             // follow-up starts whenever its result is published.
-            if index.apply(entity, chunk.key, &mut state, ChunkEvent::TaskFinished)
-                == Effect::Publish
-            {
+            let effect =
+                index.apply(entity, chunk.key, &mut state, ChunkEvent::TaskFinished);
+            if lacks_slots {
+                index.apply(entity, chunk.key, &mut state, ChunkEvent::Remesh);
+            }
+            if effect == Effect::Publish {
                 let finished = Finished::<C> {
                     entity,
                     key: chunk.grid_key(),
@@ -1336,8 +1459,8 @@ impl<C: VoxelWorldConfig> ChunkLifecycle<C> {
     }
 }
 
-/// Applies the regenerate requests in `requests` to the spawned chunks they
-/// reach, and announces the updates of those not in `stale`.
+/// Applies the regenerate requests in `requests`, by box and by key, to the
+/// spawned chunks they reach, and announces the updates of those not in `stale`.
 ///
 /// A chunk in `stale` stays there, so it is also marked edited and keeps an
 /// edited chunk's place at the front: a clear in front of the player
@@ -1353,10 +1476,11 @@ fn regenerate_requested<C: VoxelWorldConfig>(
     ev_update: &mut MessageWriter<ChunkWillUpdate<C>>,
 ) {
     let boxes = std::mem::take(requests.regenerate.get_mut().unwrap());
-    if boxes.is_empty() {
+    let keys = std::mem::take(requests.regenerate_keys.get_mut().unwrap());
+    if boxes.is_empty() && keys.is_empty() {
         return;
     }
-    let mut reached: HashSet<GridKey> = HashSet::new();
+    let mut reached: HashSet<GridKey> = keys.into_iter().collect();
     for voxels in boxes {
         let levels = levels.of(voxels.grid, index, configuration);
         let ranges: Vec<(LodLevel, ChunkRange)> = levels
@@ -1668,6 +1792,12 @@ impl<C: VoxelWorldConfig> PendingChunks for Pending<'_, '_, '_, '_, C> {
         self.index.priority.pop_front()
     }
 
+    fn put_back_priority(&mut self, entities: Vec<Entity>) {
+        for entity in entities.into_iter().rev() {
+            self.index.priority.push_front(entity);
+        }
+    }
+
     fn others(&self) -> Vec<(StartOrder, Entity)> {
         self.index
             .pending
@@ -1680,7 +1810,7 @@ impl<C: VoxelWorldConfig> PendingChunks for Pending<'_, '_, '_, '_, C> {
             .collect()
     }
 
-    fn start(&mut self, entity: Entity) -> bool {
+    fn start(&mut self, entity: Entity) -> Start {
         self.starter
             .start(entity, self.index, self.chunks, self.ev_chunk_will_remesh)
     }
@@ -1690,6 +1820,7 @@ impl<C: VoxelWorldConfig> PendingChunks for Pending<'_, '_, '_, '_, C> {
 struct TaskStarter<'a, C: VoxelWorldConfig> {
     thread_pool: &'a AsyncComputeTaskPool,
     configuration: &'a C,
+    generator: &'a SharedGenerator<C::MaterialIndex>,
     mesh_cache: &'a MeshCache<C>,
     voxel_edits: &'a VoxelEdits<C, C::MaterialIndex>,
     chunk_map: &'a RwLockReadGuard<'a, ChunkMapData<C::MaterialIndex>>,
@@ -1698,6 +1829,12 @@ struct TaskStarter<'a, C: VoxelWorldConfig> {
     /// The material table each task keeps while it runs, so a newer table
     /// never changes the opacity of a chunk midway.
     materials: &'a Arc<MaterialTable<C::MaterialIndex>>,
+    /// The material slot of each material, which the mesher writes.
+    material_slots: &'a MaterialSlots<C::MaterialIndex>,
+    /// The texture layers of each material in the material set of
+    /// the world, or `None` for a world with none, whose tasks each ask the
+    /// config.
+    set_mapper: Option<&'a TextureIndexMapperFn<C::MaterialIndex>>,
     /// The cameras the first sort of a blended mesh sorts for, in a world
     /// whose blended faces sort.
     blended_cameras: Option<BlendedCameras<'a>>,
@@ -1709,7 +1846,7 @@ struct TaskStarter<'a, C: VoxelWorldConfig> {
 /// chunk tasks.
 struct BlendedCameras<'a> {
     /// The cameras, in world space.
-    cameras: Vec<Vec3>,
+    cameras: Vec<SortCamera>,
     /// Returns the transform from world space into the frame of the mesh of a
     /// chunk entity.
     mesh_from_world: &'a dyn Fn(Entity) -> Option<Affine3A>,
@@ -1718,15 +1855,22 @@ struct BlendedCameras<'a> {
 impl BlendedCameras<'_> {
     /// Returns the camera nearest the chunk `entity` with the key `key`, in
     /// the frame of the mesh of the chunk.
-    fn nearest(&self, entity: Entity, key: ChunkKey) -> Option<Vec3> {
+    fn nearest(&self, entity: Entity, key: ChunkKey) -> Option<SortCamera> {
         let mesh_from_world = (self.mesh_from_world)(entity)?;
         blended_order::nearest_camera(&self.cameras, mesh_from_world, key.voxel_extent())
     }
 }
 
 impl<C: VoxelWorldConfig> TaskStarter<'_, C> {
-    /// Starts the chunk's task, unless the chunk is no longer Pending. Returns
-    /// whether it started.
+    /// Starts the task of the chunk, unless the chunk is no longer Pending or
+    /// waits for data. Returns what came of it.
+    ///
+    /// A world chunk with no voxel data of its own waits for data while its
+    /// generator answers [`ChunkAnswer::NotYet`]. A chunk that has its
+    /// previous data starts on that data instead, since a stand-in lookup
+    /// that gives `Unset` everywhere leaves every previous voxel as it was.
+    /// So an edit to a chunk whose voxels the generator has dropped shows at
+    /// once.
     #[allow(clippy::type_complexity)]
     fn start(
         &self,
@@ -1734,14 +1878,14 @@ impl<C: VoxelWorldConfig> TaskStarter<'_, C> {
         index: &mut ChunkIndex<C>,
         chunks: &mut Query<(&Chunk<C>, &mut ChunkStateOf<C>)>,
         ev_chunk_will_remesh: &mut MessageWriter<ChunkWillRemesh<C>>,
-    ) -> bool {
+    ) -> Start {
         let Ok((chunk, mut state)) = chunks.get_mut(entity) else {
             // The entity is gone. `forget_despawned_chunks` removes it from the
             // index on the next frame at the latest.
-            return false;
+            return Start::NotPending;
         };
         let ChunkState::Pending { kind, .. } = *state else {
-            return false;
+            return Start::NotPending;
         };
         let from_scratch = kind == TaskKind::Regenerate;
 
@@ -1753,17 +1897,17 @@ impl<C: VoxelWorldConfig> TaskStarter<'_, C> {
             .then(|| self.newest.to_remesh(grid_key, entity))
             .flatten()
             .cloned();
-        // A world chunk's voxels come from the world's voxel lookup over its
-        // published data. A sub-grid has no generator: its chunk's voxels are
-        // its voxel edits over air, worked out afresh each time, since its
-        // published data still shows voxels whose edits were removed.
+        // The voxels of a world chunk come from the generator of the world
+        // over its published data. A sub-grid has no generator. The voxels of
+        // its chunk are its voxel edits over air, worked out afresh each
+        // time, since its published data still shows voxels whose edits were
+        // removed.
         let in_world = grid_key.is_world();
-        let (previous_chunk_data, voxel_data_fn, hint, lookup_delegate) = if published
-            .is_some()
+        let (previous_chunk_data, voxel_data_fn, hint, generator) = if published.is_some()
         {
-            // A remesh generates nothing, so it never calls a voxel lookup.
-            let nothing: VoxelLookupFn<C::MaterialIndex> =
-                Box::new(|_, _| WorldVoxel::Unset);
+            // A remesh generates nothing, so it never asks the generator, and
+            // never waits for data.
+            let nothing = MeshLookup::Cubes(Box::new(|_| WorldVoxel::Unset));
             (published.clone(), nothing, FillHint::Unknown, None)
         } else if in_world {
             // Data left by a despawned chunk at this key isn't this
@@ -1771,17 +1915,35 @@ impl<C: VoxelWorldConfig> TaskStarter<'_, C> {
             let previous_chunk_data =
                 ChunkMap::<C, C::MaterialIndex>::get(&key, self.chunk_map)
                     .filter(|data| data.entity == entity && !from_scratch);
-            let lookup_delegate = self.configuration.voxel_lookup_delegate();
-            let voxel_data_fn =
-                lookup_delegate(key.position, key.lod_level, previous_chunk_data.clone());
+            let answer = if key.lod_level > 0
+                && chunk.data_shape == UVec3::splat(crate::chunk::PADDED_CHUNK_SIZE)
+                && chunk.mesh_shape == chunk.data_shape
+            {
+                self.generator.chunk_for_mesh(key)
+            } else {
+                match self.generator.chunk(key) {
+                    ChunkAnswer::Voxels(f) => ChunkAnswer::Voxels(MeshLookup::Cubes(f)),
+                    ChunkAnswer::NotYet => ChunkAnswer::NotYet,
+                }
+            };
+            let lookup = match answer {
+                ChunkAnswer::Voxels(lookup) => lookup,
+                ChunkAnswer::NotYet if previous_chunk_data.is_some() => {
+                    MeshLookup::Cubes(Box::new(|_| WorldVoxel::Unset))
+                }
+                ChunkAnswer::NotYet => {
+                    index.waiting_for_data.insert(entity, key);
+                    return Start::WaitsForData;
+                }
+            };
             (
                 previous_chunk_data,
-                voxel_data_fn,
-                self.configuration.chunk_fill_hint(key),
-                Some(lookup_delegate),
+                lookup,
+                self.generator.fill_hint(key),
+                Some(self.generator.clone()),
             )
         } else {
-            let air: VoxelLookupFn<C::MaterialIndex> = Box::new(|_, _| WorldVoxel::Air);
+            let air = MeshLookup::Cubes(Box::new(|_| WorldVoxel::Air));
             (None, air, FillHint::Unknown, None)
         };
         let data_shape = chunk.data_shape;
@@ -1810,7 +1972,10 @@ impl<C: VoxelWorldConfig> TaskStarter<'_, C> {
             mesh_shape,
             previous_chunk_data.clone(),
         );
-        let texture_index_mapper = self.configuration.texture_index_mapper().clone();
+        let texture_index_mapper = match self.set_mapper {
+            Some(mapper) => Arc::clone(mapper),
+            None => self.configuration.texture_index_mapper(),
+        };
 
         let edits = match published {
             Some(_) => ChunkEdits::none(key.position),
@@ -1838,18 +2003,17 @@ impl<C: VoxelWorldConfig> TaskStarter<'_, C> {
         }
 
         #[cfg(not(feature = "light_propagation"))]
-        let _ = lookup_delegate;
-        // A sub-grid's chunk has no lookup delegate, which only the world's
-        // sky walks need. A remesh keeps the light the chunk has.
+        let _ = generator;
+        // The chunk of a sub-grid has no generator, which only the sky walks
+        // of the world need. A remesh keeps the light the chunk has.
         #[cfg(feature = "light_propagation")]
         if let Some(light) = self.light.filter(|_| !chunk_task.remeshes) {
             chunk_task.light = light.task_for(
                 grid_key,
                 entity,
                 data_shape,
-                self.configuration,
                 self.voxel_edits,
-                lookup_delegate,
+                generator,
                 from_scratch,
             );
         }
@@ -1857,6 +2021,8 @@ impl<C: VoxelWorldConfig> TaskStarter<'_, C> {
         let mesh_map = self.mesh_cache.get_mesh_map();
         let materials = Arc::clone(self.materials);
         let meshing_materials = MeshingMaterials::of_table(Arc::clone(self.materials));
+        let material_slots = self.material_slots.for_task();
+        chunk_task.slots_count = material_slots.count();
         // `None` where blended faces don't sort, and `Some(None)` where they
         // do but no camera is known.
         let blended_camera = self
@@ -1868,7 +2034,11 @@ impl<C: VoxelWorldConfig> TaskStarter<'_, C> {
             #[cfg(feature = "trace")]
             let _span = bevy::log::info_span!("chunk_task").entered();
             if !chunk_task.remeshes {
-                chunk_task.generate(voxel_data_fn, previous_chunk_data, &materials);
+                chunk_task.generate_mesh_data(
+                    voxel_data_fn,
+                    previous_chunk_data,
+                    &materials,
+                );
                 #[cfg(debug_assertions)]
                 chunk_task.check_hint();
                 chunk_task.post_voxel(&materials);
@@ -1882,6 +2052,7 @@ impl<C: VoxelWorldConfig> TaskStarter<'_, C> {
                     chunk_meshing_fn,
                     texture_index_mapper,
                     meshing_materials,
+                    material_slots,
                 );
                 chunk_task.order_by_plane();
                 if let Some(camera) = blended_camera {
@@ -1898,7 +2069,7 @@ impl<C: VoxelWorldConfig> TaskStarter<'_, C> {
         if let Some(message) = index.message(grid_key, chunk.entity) {
             ev_chunk_will_remesh.write(message);
         }
-        true
+        Start::Started
     }
 }
 

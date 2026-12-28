@@ -3,7 +3,7 @@
 // This module reads the light of a lit world for chunk faces, and applies it
 // to the PBR input of Bevy. Import it as `bevy_voxel_world::light`. The
 // material of a lit world holds the light texture of the world at binding 200
-// and the look of the world at binding 201. The vertex shaders of the crate
+// and the light render settings at binding 201. The vertex shaders of the crate
 // output the local position and local normal of each face in every world,
 // and the tag of the chunk under the `VOXEL_LIGHT` shader def. A fragment
 // shader reads the light of a face with `sample_face_light`, and applies it
@@ -30,7 +30,7 @@
 // rows along z. Without bit 31, the low bits hold the one sky light level and
 // the one voxel light level that every face of the chunk sees.
 //
-// The `steps_256` of the look says how levels are stored:
+// The `steps_256` says how levels are stored:
 //
 // - At 16 levels a texel is one `R8Uint` byte, with sky light in its low
 //   nibble and voxel light in its high one. A tag with no slot holds them the
@@ -91,7 +91,7 @@
 //
 // Under `SKY_COLOR`, a view with an environment map also tints the
 // reflections of the environment map by the sky light colour, while the
-// `tinted_reflections` of the look is on. Each fragment of a face whose sky
+// `tinted_reflections` is on. Each fragment of a face whose sky
 // light colour isn't white samples the environment map once more for it:
 // see `tint_reflections`.
 //
@@ -144,9 +144,9 @@ import bevy_pbr::{
 @if(SKY_COLOR && ENVIRONMENT_MAP && !PREPASS_PIPELINE && STANDARD_MATERIAL_ANISOTROPY)
 import bevy_pbr::render::pbr_functions::bend_normal_for_anisotropy;
 
-// How light looks, from the world's `LightLook`. Each table is the brightness
+// Light render settings of the world. Each table is the brightness
 // of levels 0 to 15, with level 0 at 0.
-struct LightLook {
+struct LightRenderSettings {
     sky_falloff: array<vec4<f32>, 4>,
     voxel_falloff: array<vec4<f32>, 4>,
     sun_falloff: array<vec4<f32>, 4>,
@@ -175,7 +175,7 @@ struct LightLook {
 var light_texture: texture_3d<u32>;
 
 @group(constants::MATERIAL_BIND_GROUP) @binding(201)
-var<uniform> light_look: LightLook;
+var<uniform> light_rendering: LightRenderSettings;
 
 // The tag map of the world, under `SUB_GRIDS`: see `tag_map_entry`.
 @if(SUB_GRIDS)
@@ -220,7 +220,7 @@ const EMPTY: u32 = 0xFFFFFFFFu;
 // How many voxels a level-0 chunk spans on a side, as a shift.
 const CHUNK_SHIFT: u32 = 5u;
 
-// The look's `ao`, as `LightAo`: 0 is `IndirectLight`.
+// The `ao` setting, as `LightAo`: 0 is `IndirectLight`.
 const AO_BASE_COLOR: u32 = 1u;
 const AO_OFF: u32 = 2u;
 
@@ -428,7 +428,7 @@ const MIXING_FLOOR: f32 = 0.0067822307;
 // Returns the weight of a light colour at `level` where colours meet, under
 // the fixed mixing curve `(0.7^(15 - level) - 0.7^14) / (1 - 0.7^14)`. The
 // weight is 1 at level 15, about 0.70 at level 14, and 0 at level 1 and
-// below, whatever the voxel falloff of the look.
+// below, whatever voxel falloff is used for rendering.
 @if(LIGHT_COLOR)
 fn mixing_weight(level: f32) -> f32 {
     return max((pow(0.7, 15.0 - level) - MIXING_FLOOR) / (1.0 - MIXING_FLOOR), 0.0);
@@ -487,7 +487,7 @@ fn load_cell(origin: vec3<i32>, cell: vec3<i32>) -> vec3<f32> {
     var voxel = texel.r >> 4u;
     var top = 15u;
     var per_level = 1.0;
-    if light_look.steps_256 == 1u {
+    if light_rendering.steps_256 == 1u {
         sky = texel.r;
         voxel = texel.g;
         top = 255u;
@@ -690,7 +690,7 @@ fn blend_eight(levels: array<f32, 8>, weights: array<f32, 8>, counted: u32) -> f
     }
     var l = levels;
     var w = weights;
-    if light_look.smoothed == 0u {
+    if light_rendering.smoothed == 0u {
         return l[nearest_counted(weights, counted)];
     }
     var total = 0.0;
@@ -720,7 +720,7 @@ fn blend_eight_colors(
     if counted == 0u {
         return vec3<f32>(1.0);
     }
-    if light_look.smoothed == 0u {
+    if light_rendering.smoothed == 0u {
         return cell_color(colors, base + block_voxel(nearest_counted(weights, counted)));
     }
     var l = levels;
@@ -795,7 +795,7 @@ fn eight_read(
 fn tag_levels(tag: u32) -> LightLevels {
     var sky = f32(tag & 15u);
     var voxel = f32((tag >> 4u) & 15u);
-    if light_look.steps_256 == 1u {
+    if light_rendering.steps_256 == 1u {
         sky = f32(tag & 255u) / 17.0;
         voxel = f32((tag >> 8u) & 255u) / 17.0;
     }
@@ -845,7 +845,7 @@ fn read_front(
         && abs(along - round(along)) <= 0.01;
     if !on_grid {
         return eight_read(origin, colors, sky_colors, front);
-    } else if light_look.smoothed == 1u {
+    } else if light_rendering.smoothed == 1u {
         return smoothed_read(origin, colors, sky_colors, front, axis);
     }
     let cell = vec3<i32>(floor(front));
@@ -880,7 +880,7 @@ fn read_front(
 // chunk if the chunk has one. Otherwise it is the one light colour of the
 // chunk, which counts the colours of its emissive voxels. Only `glow_color`
 // uses this colour, so the colour slot is read only when the `tinted_glow` of
-// the look is on.
+// the render settings is on.
 fn sample_light(tag: u32, chunk_local: vec3<f32>, normal: vec3<f32>) -> LightLevels {
     if (tag & HAS_SLOT) == 0u {
         return tag_levels(tag);
@@ -894,7 +894,7 @@ fn sample_light(tag: u32, chunk_local: vec3<f32>, normal: vec3<f32>) -> LightLev
     let front = read_front(origin, colors, sky_cell_colors(tag), local, n);
     var own_color = colors.color;
     @if(LIGHT_COLOR) {
-        if colors.slotted == 1u && behind.z > 0.0 && light_look.tinted_glow == 1u {
+        if colors.slotted == 1u && behind.z > 0.0 && light_rendering.tinted_glow == 1u {
             own_color = cell_color(colors, behind_cell);
         }
     }
@@ -1009,7 +1009,7 @@ fn world_light(world_position: vec3<f32>, world_normal: vec3<f32>) -> LightLevel
 // def, a face of a sub-grid chunk, whose tag has bit 30 set, also reads the
 // light of the world with `world_light`. The sky light of the sub-grid itself
 // is its enclosure, so the smaller of the two sky levels caps the sky of the
-// world by how closed in the face is. When `light_look.enclosure_caps_voxel`
+// world by how closed in the face is. When `light_rendering.enclosure_caps_voxel`
 // is set, the voxel light of the world is capped the same way, so the lamps
 // of the world don't shine through the walls of a closed cabin. The face then
 // shows the larger of that voxel light and the voxel light of the sub-grid.
@@ -1034,7 +1034,7 @@ fn sample_face_light(
             let world = world_light(world_position, world_normal);
             var world_voxel = world.voxel;
             var world_color = world.voxel_color;
-            if light_look.enclosure_caps_voxel == 1u {
+            if light_rendering.enclosure_caps_voxel == 1u {
                 world_voxel = min(world_voxel, own.sky);
                 @if(SKY_COLOR) {
                     world_color *= own.sky_color;
@@ -1072,7 +1072,7 @@ fn sample_face_light(
     return own;
 }
 
-// The brightness of `level` in one of the look's tables, between entries for
+// The brightness of `level` in one of the uniform tables, between entries for
 // a level between whole levels.
 fn falloff(table: u32, level: f32) -> f32 {
     if level <= 0.0 {
@@ -1084,14 +1084,14 @@ fn falloff(table: u32, level: f32) -> f32 {
     var a: f32;
     var b: f32;
     if table == SKY_TABLE {
-        a = light_look.sky_falloff[low / 4u][low % 4u];
-        b = light_look.sky_falloff[high / 4u][high % 4u];
+        a = light_rendering.sky_falloff[low / 4u][low % 4u];
+        b = light_rendering.sky_falloff[high / 4u][high % 4u];
     } else if table == VOXEL_TABLE {
-        a = light_look.voxel_falloff[low / 4u][low % 4u];
-        b = light_look.voxel_falloff[high / 4u][high % 4u];
+        a = light_rendering.voxel_falloff[low / 4u][low % 4u];
+        b = light_rendering.voxel_falloff[high / 4u][high % 4u];
     } else {
-        a = light_look.sun_falloff[low / 4u][low % 4u];
-        b = light_look.sun_falloff[high / 4u][high % 4u];
+        a = light_rendering.sun_falloff[low / 4u][low % 4u];
+        b = light_rendering.sun_falloff[high / 4u][high % 4u];
     }
     return mix(a, b, l - floor(l));
 }
@@ -1101,18 +1101,18 @@ fn voxel_falloff(level: f32) -> f32 {
 }
 
 // Returns the light colour that tints the glow of a face: the light colour
-// of its emissive voxel when the `tinted_glow` of the look is on, and white
+// of its emissive voxel when the `tinted_glow` is on, and white
 // otherwise.
 fn glow_color(levels: LightLevels) -> vec3<f32> {
-    return select(vec3<f32>(1.0), levels.own_voxel_color, light_look.tinted_glow == 1u);
+    return select(vec3<f32>(1.0), levels.own_voxel_color, light_rendering.tinted_glow == 1u);
 }
 
 // How much of Bevy's directional lights reaches a face at sky light `level`,
 // from 0 to 1. By default only direct sky gets the sun: the face's level must
 // reach the step halfway between direct sky and the level beside it.
 fn sun_brightness(level: f32) -> f32 {
-    if light_look.sun_step > 0.0 {
-        return select(0.0, 1.0, level >= light_look.sun_step);
+    if light_rendering.sun_step > 0.0 {
+        return select(0.0, 1.0, level >= light_rendering.sun_step);
     }
     return falloff(SUN_TABLE, level);
 }
@@ -1120,7 +1120,7 @@ fn sun_brightness(level: f32) -> f32 {
 // How much of Bevy's ambient light reaches a face at sky light `level`, from 0
 // to 1.
 fn sky_brightness(level: f32) -> f32 {
-    return max(falloff(SKY_TABLE, level), light_look.minimum_brightness);
+    return max(falloff(SKY_TABLE, level), light_rendering.minimum_brightness);
 }
 
 // Returns the voxel light a face shows, as light to multiply by its diffuse
@@ -1128,8 +1128,8 @@ fn sky_brightness(level: f32) -> f32 {
 // belongs to an emissive voxel. It includes the exposure of the view.
 fn voxel_brightness(levels: LightLevels) -> vec3<f32> {
     let around = voxel_falloff(levels.voxel) * levels.voxel_color;
-    let glow = light_look.emissive_glow * voxel_falloff(levels.own_voxel) * glow_color(levels);
-    return (around + glow) * light_look.voxel_brightness * view_bindings::view.exposure;
+    let glow = light_rendering.emissive_glow * voxel_falloff(levels.own_voxel) * glow_color(levels);
+    return (around + glow) * light_rendering.voxel_brightness * view_bindings::view.exposure;
 }
 
 // Applies the light of a face to the PBR input of Bevy. Light is never baked
@@ -1152,20 +1152,20 @@ fn voxel_brightness(levels: LightLevels) -> vec3<f32> {
 // Voxel light, in its light colour, and the glow of an emissive voxel add
 // through the emissive output, in the forward pass only, so no other pass
 // counts them twice. The glow takes the light colour of the emissive voxel
-// only when the `tinted_glow` of the look is on.
+// only when the `tinted_glow` is on.
 //
 // `face_ao` is the ambient occlusion of the face, from 0 to 1, applied as the
-// `ao` of the look says. By default it darkens ambient light and voxel light,
+// `ao` says. By default it darkens ambient light and voxel light,
 // and leaves the base colour and the sun alone. With `AO_BASE_COLOR` it
 // darkens the base colour instead, and with `AO_OFF` it's ignored. The glow
 // of an emissive voxel is never darkened.
 fn apply_voxel_light(pbr_input: ptr<function, PbrInput>, levels: LightLevels, face_ao: f32) {
     var ao = face_ao;
-    if light_look.ao == AO_BASE_COLOR {
+    if light_rendering.ao == AO_BASE_COLOR {
         let base = (*pbr_input).material.base_color;
         (*pbr_input).material.base_color = vec4<f32>(base.rgb * face_ao, base.a);
         ao = 1.0;
-    } else if light_look.ao == AO_OFF {
+    } else if light_rendering.ao == AO_OFF {
         ao = 1.0;
     }
     let sky = sky_brightness(levels.sky);
@@ -1186,9 +1186,9 @@ fn apply_voxel_light(pbr_input: ptr<function, PbrInput>, levels: LightLevels, fa
             material.diffuse_transmission,
         );
         let around = voxel_falloff(levels.voxel) * ao * levels.voxel_color;
-        let glow = light_look.emissive_glow * voxel_falloff(levels.own_voxel) * glow_color(levels);
+        let glow = light_rendering.emissive_glow * voxel_falloff(levels.own_voxel) * glow_color(levels);
         let exposure = view_bindings::view.exposure;
-        let light = (around + glow) * light_look.voxel_brightness * exposure;
+        let light = (around + glow) * light_rendering.voxel_brightness * exposure;
         // Bevy multiplies emissive light by the exposure as far as the
         // material's emissive alpha says, and this light already has it.
         let weight = mix(1.0, exposure, material.emissive.a);
@@ -1316,7 +1316,7 @@ fn remove_unshadowed_sun(pbr_input: PbrInput, color: vec4<f32>) -> vec4<f32> {
 
 // Gives the reflections of the environment map in `color` the sky light
 // colour of the face, as its diffuse light has, when the
-// `tinted_reflections` of the look is on.
+// `tinted_reflections` is on.
 //
 // Bevy scales the reflections of an environment map by `specular_occlusion`,
 // a scalar, so they stay white under coloured glass. This function computes
@@ -1336,7 +1336,7 @@ fn remove_unshadowed_sun(pbr_input: PbrInput, color: vec4<f32>) -> vec4<f32> {
 @if(SKY_COLOR && ENVIRONMENT_MAP && !PREPASS_PIPELINE)
 fn tint_reflections(pbr_input: PbrInput, color: vec4<f32>) -> vec4<f32> {
     let tint = face_sky_color;
-    if light_look.tinted_reflections == 0u || all(tint >= vec3<f32>(0.9999)) {
+    if light_rendering.tinted_reflections == 0u || all(tint >= vec3<f32>(0.9999)) {
         return color;
     }
     @if(SCREEN_SPACE_REFLECTIONS) {

@@ -1,18 +1,18 @@
 use std::hash::Hash;
 use std::sync::Arc;
 
-use crate::chunk::{ChunkData, ChunkKey, PADDED_CHUNK_SIZE};
+use crate::chunk::{ChunkData, PADDED_CHUNK_SIZE};
 #[cfg(feature = "dislodged_fragments")]
 use crate::dislodged_fragments::FragmentDetection;
+use crate::generator::VoxelWorldGenerator;
 #[cfg(feature = "light_propagation")]
 use crate::light::config::{Emission, LightPropagation};
+use crate::materials::MaterialRenderSettings;
 use crate::meshing::{generate_chunk_mesh, ChunkMeshes, MeshingInput};
-use crate::translucency::{Translucency, TranslucentLook};
+use crate::translucency::Translucency;
 use crate::voxel::WorldVoxel;
 use bevy::prelude::*;
 
-pub type VoxelLookupFn<I = u8> =
-    Box<dyn FnMut(IVec3, Option<WorldVoxel<I>>) -> WorldVoxel<I> + Send + Sync>;
 /// How coarsely a chunk samples the voxel world, from 0 up to
 /// [`MAX_LOD_LEVEL`].
 ///
@@ -24,27 +24,52 @@ pub type VoxelLookupFn<I = u8> =
 ///
 /// [`MAX_LOD_LEVEL`]: crate::prelude::MAX_LOD_LEVEL
 pub type LodLevel = u8;
-/// Makes the voxel lookup function for one chunk.
+
+/// A camera as [`chunk_lod_for_view`](VoxelWorldConfig::chunk_lod_for_view)
+/// sees it: where it is, how it projects, and how much of the world a pixel
+/// covers.
 ///
-/// It is given the position of the chunk in level-0 chunks, its LOD level,
-/// and the previous data of the chunk if it was generated before.
-///
-/// # Above level 0
-///
-/// At LOD level `L`, the voxel a lookup returns stands for a cell `1 << L`
-/// voxels wide, for meshing and for light. So a pane of glass or a canopy
-/// one voxel thick shows far away only where a lookup lands on it. A
-/// generator that wants thin glass and canopies to last far away thickens
-/// them at the levels it is given. A cell of a translucent material dims
-/// light as much as the voxels it stands for.
-///
-/// The padding of a chunk is the ring of voxels just outside it, which the
-/// mesher reads to decide the faces at its border. A face of a translucent
-/// voxel beside `Unset` shows, so padding left `Unset` gives a translucent
-/// voxel at the border its outer face, as a skirt. A generator that wants no
-/// skirt returns the translucent voxel in the padding too.
-pub type VoxelLookupDelegate<I = u8> =
-    Box<dyn Fn(IVec3, LodLevel, Option<ChunkData<I>>) -> VoxelLookupFn<I> + Send + Sync>;
+/// BVW tells an orthographic camera from its projection matrix, whose last row
+/// is (0, 0, 0, 1). Bevy computes the matrix once the camera has a render
+/// target, so until then every camera is perspective.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CameraView {
+    /// The position of the camera in the world.
+    pub position: Vec3,
+    /// The projection of the camera.
+    pub projection: ViewProjection,
+}
+
+impl CameraView {
+    /// How many voxels one physical pixel spans, across the view of an
+    /// orthographic camera. `None` for a perspective camera, whose pixels span
+    /// more the farther they look.
+    pub fn world_units_per_pixel(&self) -> Option<f32> {
+        match self.projection {
+            ViewProjection::Perspective => None,
+            ViewProjection::Orthographic {
+                world_units_per_pixel,
+                ..
+            } => Some(world_units_per_pixel),
+        }
+    }
+}
+
+/// How a [`CameraView`] projects the world.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ViewProjection {
+    /// Farther things look smaller.
+    Perspective,
+    /// Things look the same size however far away, as in a map or a top-down
+    /// view. The camera shows a rectangle across its view direction.
+    Orthographic {
+        /// Half the width and half the height of the view rectangle, in
+        /// voxels.
+        half_size: Vec2,
+        /// How many voxels one physical pixel spans.
+        world_units_per_pixel: f32,
+    },
+}
 
 pub type TextureIndexMapperFn<I = u8> = Arc<dyn Fn(I) -> [u32; 3] + Send + Sync>;
 
@@ -92,7 +117,7 @@ pub enum ChunkDespawnStrategy {
 
 /// What a world knows about a chunk's voxels before the chunk is generated.
 ///
-/// See [`VoxelWorldConfig::chunk_fill_hint`].
+/// See [`VoxelWorldGenerator::fill_hint`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum FillHint<I = u8> {
     /// Nothing is known, so the chunk must be generated to find out.
@@ -116,7 +141,7 @@ pub enum ChunkSpawnStrategy {
     /// since they would be despawned right away. If this strategy is used a flood fill will
     /// be used to find unspawned chunks and therefore it might make sense to lower the
     /// `spawning_rays` option. The flood fill crosses the chunks that a
-    /// [`chunk_fill_hint`](VoxelWorldConfig::chunk_fill_hint) stands for without
+    /// [`VoxelWorldGenerator::fill_hint`] stands for without
     /// spawning them: see there for what that costs.
     Close,
 }
@@ -208,13 +233,14 @@ pub trait VoxelWorldConfig: Resource + Default + Clone {
         10000
     }
 
-    /// Number of rays to cast when spawning chunks.
+    /// Returns the number of rays to cast when spawning chunks.
     ///
     /// A ray passes through generated chunks it can see through, as
     /// [`spawning_ray_passage`](Self::spawning_ray_passage) decides, and
-    /// through missing chunks whose [fill hint](Self::chunk_fill_hint) says
-    /// they are air. It spawns the first chunks past them. So chunks spawn
-    /// from the camera outwards as the chunks in front of them are generated.
+    /// through missing chunks whose
+    /// [fill hint](VoxelWorldGenerator::fill_hint) says they are air. It
+    /// spawns the first chunks past them. So chunks spawn from the camera
+    /// outwards as the chunks in front of them are generated.
     ///
     /// Voxels of a material that
     /// [`translucent_materials`](Self::translucent_materials) declares don't
@@ -259,58 +285,13 @@ pub trait VoxelWorldConfig: Resource + Default + Clone {
         RayPassage::default()
     }
 
-    /// What the world knows about the voxels of the chunk at `key` before it is
-    /// generated.
-    ///
-    /// Returns [`FillHint::Uniform`] when every voxel in the chunk is the same,
-    /// and [`FillHint::Unknown`] otherwise, which is the default. Hints are an
-    /// optional speed-up: the world works fully without them, and a hint never
-    /// fills a chunk's data.
-    ///
-    /// Spawning rays pass through missing chunks hinted air and stop at missing
-    /// chunks hinted opaque, and spawn neither. A world that hints where it is
-    /// air and where it is opaque therefore streams only the chunks in
-    /// between. Its rays reach those chunks, up to the spawning distance, in one
-    /// frame instead of finding them chunk by chunk. Where no chunk covers a
-    /// voxel, [`get_voxel`](crate::prelude::VoxelWorld::get_voxel) and
-    /// [`raycast`](crate::prelude::VoxelWorld::raycast) answer from the hint of
-    /// the voxel's level-0 chunk.
-    ///
-    /// A chunk hinted to be one translucent material throughout still spawns
-    /// and generates, since it has faces to draw. Spawning rays pass through it
-    /// as through air, before and after it spawns, so every chunk of a hinted
-    /// lake spawns along with the floor below it.
-    ///
-    /// Chunks within `min_despawn_distance` of a camera spawn whatever their
-    /// hint, and are generated through the voxel lookup delegate like any other.
-    /// In debug builds, a generated chunk whose voxels disagree with its hint
-    /// logs a warning, once per world. A chunk reached by a voxel edit, within
-    /// the chunk or in the level-0 chunks its padding samples, is treated as
-    /// `Unknown`, since the hint doesn't know about voxel edits.
-    ///
-    /// This is called for every missing chunk a spawning ray passes through. In
-    /// a world with translucent materials, it is also called for every chunk a
-    /// ray reaches that is spawned but not yet published. Keep it cheap: a few
-    /// comparisons on the key, not a noise sample.
-    ///
-    /// With [`ChunkSpawnStrategy::Close`], the flood fill also crosses the
-    /// hinted chunks within the spawning distance without spawning them, so as
-    /// to reach the chunks past them. It calls this for each chunk around a
-    /// hinted chunk it crosses. The flood fill remembers the hinted chunks it
-    /// has crossed:
-    ///
-    /// - While the cameras stay still, it crosses each hinted chunk once.
-    /// - While a camera moves, it crosses a bounded number of them again each
-    ///   frame. A chunk past them that no spawning ray reaches, such as one
-    ///   out of view, may then spawn some frames later.
-    /// - When the config resource changes, as Bevy detects changes, it crosses
-    ///   every hinted chunk afresh. A system that takes the config by `ResMut`
-    ///   every frame therefore has it cross every hinted chunk every frame.
-    ///
-    /// The hint must hold at every LOD level: a chunk above level 0 is uniform
-    /// only when its whole extent is.
-    fn chunk_fill_hint(&self, _key: ChunkKey) -> FillHint<Self::MaterialIndex> {
-        FillHint::Unknown
+    /// Also stop spawning rays where they hit an opaque voxel of an
+    /// already published mixed chunk. Useful for dense caves whose air
+    /// joins many faces along winding passages. This tests straight lines
+    /// against cubes on the default grid and costs a voxel walk per mixed
+    /// chunk crossed. Leave off for meshes that don't fill opaque cells.
+    fn occlude_spawning_rays(&self) -> bool {
+        false
     }
 
     /// How far outside of the viewports spawning rays should get cast. Higher values will
@@ -332,20 +313,80 @@ pub trait VoxelWorldConfig: Resource + Default + Clone {
     ///
     /// With the `sub_grids` feature it maps the voxels of sub-grids' chunks
     /// too, with no word of which grid they are on.
+    ///
+    /// [`VoxelWorld::set_materials`](crate::prelude::VoxelWorld::set_materials)
+    /// overrides this method until you pass `None`.
     fn texture_index_mapper(&self) -> TextureIndexMapperFn<Self::MaterialIndex> {
         Arc::new(|_mat| [0, 0, 0])
     }
 
-    /// A function that returns a function that returns true if a voxel exists at the given position
+    /// Returns the generator that makes the voxels of the world.
     ///
-    /// The delegate will be called every time a new chunk needs to be computed. The delegate should
-    /// return a function that can be called to check if a voxel exists at a given position. This function
-    /// needs to be thread-safe, since chunk computation happens on a separate thread.
+    /// The world calls this once, when it is set up, and keeps the generator
+    /// until [`VoxelWorld::set_generator`](crate::prelude::VoxelWorld::set_generator)
+    /// replaces it. Changing the config resource later doesn't build it
+    /// again, so a generator can keep the data it has loaded.
     ///
-    /// With sky light on, a lookup must return the same voxel for a position every
-    /// time: see `Sky` in the `light_propagation` feature.
-    fn voxel_lookup_delegate(&self) -> VoxelLookupDelegate<Self::MaterialIndex> {
-        Box::new(|_, _, _| Box::new(|_, _| WorldVoxel::Unset))
+    /// A generator can be a type of its own, a
+    /// `Box<dyn VoxelWorldGenerator<_>>` picked at runtime, or a closure or a
+    /// named function turned into a generator by
+    /// [`generator_fn`](crate::prelude::generator_fn):
+    ///
+    /// ```
+    /// # use bevy::prelude::*;
+    /// # use bevy_voxel_world::prelude::*;
+    /// #[derive(Resource, Clone, Default)]
+    /// struct MyWorld;
+    ///
+    /// impl VoxelWorldConfig for MyWorld {
+    ///     type MaterialIndex = u8;
+    ///     type ChunkUserBundle = ();
+    ///
+    ///     fn generator(&self) -> impl VoxelWorldGenerator<u8> {
+    ///         generator_fn(|_key| {
+    ///             |pos| {
+    ///                 if pos.y < 0 {
+    ///                     WorldVoxel::Solid(0)
+    ///                 } else {
+    ///                     WorldVoxel::Air
+    ///                 }
+    ///             }
+    ///         })
+    ///         .with_fill_hint(|key| {
+    ///             if key.position.y + key.extent() <= 0 {
+    ///                 FillHint::Uniform(WorldVoxel::Solid(0))
+    ///             } else {
+    ///                 FillHint::Unknown
+    ///             }
+    ///         })
+    ///     }
+    /// }
+    /// ```
+    ///
+    /// A closure returned on its own is not a generator, and fails to
+    /// compile with a note that points at `generator_fn`:
+    ///
+    /// ```compile_fail,E0277
+    /// # use bevy::prelude::*;
+    /// # use bevy_voxel_world::prelude::*;
+    /// #[derive(Resource, Clone, Default)]
+    /// struct MyWorld;
+    ///
+    /// impl VoxelWorldConfig for MyWorld {
+    ///     type MaterialIndex = u8;
+    ///     type ChunkUserBundle = ();
+    ///
+    ///     fn generator(&self) -> impl VoxelWorldGenerator<u8> {
+    ///         |_key: ChunkKey| |_pos: IVec3| WorldVoxel::<u8>::Air
+    ///     }
+    /// }
+    /// ```
+    ///
+    /// The default generator answers [`WorldVoxel::Unset`] everywhere and
+    /// hints [`FillHint::Unknown`], so a world that keeps it has no voxels
+    /// until voxel edits set them.
+    fn generator(&self) -> impl VoxelWorldGenerator<Self::MaterialIndex> {
+        crate::generator::generator_fn(|_key| |_position| WorldVoxel::Unset)
     }
 
     /// Makes the meshing function of one chunk, for a mesher of your own.
@@ -384,6 +425,9 @@ pub trait VoxelWorldConfig: Resource + Default + Clone {
     }
 
     /// A tuple of the path to the texture and the number of indexes in the texture. `None` if no texture is used.
+    ///
+    /// [`VoxelWorld::set_materials`](crate::prelude::VoxelWorld::set_materials)
+    /// overrides this method until you pass `None`.
     fn voxel_texture(&self) -> Option<(String, u32)> {
         None
     }
@@ -406,7 +450,10 @@ pub trait VoxelWorldConfig: Resource + Default + Clone {
     /// chunk while this function asks for a finer level than the chunk has. It
     /// asks about the chunk's level-0 chunk nearest the camera, so each chunk is
     /// as coarse as its nearest point allows. The coarsest level in use is what
-    /// this returns at the spawning distance.
+    /// this returns at the edge of the streaming reach: the spawning distance,
+    /// or farther for an orthographic camera showing more. The policy calls it
+    /// through [`chunk_lod_for_view`](Self::chunk_lod_for_view), which a world
+    /// can override to pick levels by the projection of a camera too.
     ///
     /// When a position's level changes, the chunks at the new level spawn first,
     /// and the old ones retire once the new ones cover them. The levels overlap
@@ -431,6 +478,29 @@ pub trait VoxelWorldConfig: Resource + Default + Clone {
         _camera_position: Vec3,
     ) -> LodLevel {
         0
+    }
+
+    /// The LOD level the chunk at `chunk_position`, in level-0 chunks, should
+    /// have for the camera `view`. Defaults to
+    /// [`chunk_lod`](Self::chunk_lod) at the position of the camera.
+    ///
+    /// Override this rather than `chunk_lod` to pick levels by how a camera
+    /// projects as well as where it is, such as the [world units per
+    /// pixel](CameraView::world_units_per_pixel) of an orthographic camera: a
+    /// map zoomed out far wants coarse chunks across all of it. The rules of
+    /// `chunk_lod` hold here too, for each camera: the level must not get finer
+    /// with distance, so a level that is the same across the view of an
+    /// orthographic camera keeps them.
+    ///
+    /// With several cameras, a chunk takes the finest level any camera that
+    /// reaches it wants.
+    fn chunk_lod_for_view(
+        &self,
+        chunk_position: IVec3,
+        previous_lod: Option<LodLevel>,
+        view: &CameraView,
+    ) -> LodLevel {
+        self.chunk_lod(chunk_position, previous_lod, view.position)
     }
 
     /// The padded shape of the voxel data generated for a chunk at the given LOD
@@ -520,6 +590,9 @@ pub trait VoxelWorldConfig: Resource + Default + Clone {
     /// Used only by a world whose
     /// [`light_propagation`](Self::light_propagation) returns a config.
     #[cfg(feature = "light_propagation")]
+    ///
+    /// [`VoxelWorld::set_materials`](crate::prelude::VoxelWorld::set_materials)
+    /// overrides this method until you pass `None`.
     fn emissive_materials(&self) -> Vec<(Self::MaterialIndex, Emission)> {
         Vec::new()
     }
@@ -530,7 +603,7 @@ pub trait VoxelWorldConfig: Resource + Default + Clone {
     ///
     /// A translucent voxel shows the faces of the voxels beside it, as air does,
     /// and its own faces draw with the alpha of its texture: see [`Translucency`]
-    /// for the kinds and for which faces show. Spawning rays pass translucent
+    /// for how each draws and which faces show. Spawning rays pass translucent
     /// voxels, so chunks seen through glass or water spawn. In every other way a
     /// translucent voxel is solid. Ray casts hit it, unless the filter of the ray
     /// cast skips its material, and edits, edit deltas, fill hints and dislodged
@@ -566,20 +639,24 @@ pub trait VoxelWorldConfig: Resource + Default + Clone {
     /// The first time a running world switches between light filters that are all
     /// colourless and light filters with a colour, its chunk shaders compile for
     /// the new case, and that frame waits for them.
+    ///
+    /// [`VoxelWorld::set_materials`](crate::prelude::VoxelWorld::set_materials)
+    /// overrides this method until you pass `None`.
     fn translucent_materials(&self) -> Vec<(Self::MaterialIndex, Translucency)> {
         Vec::new()
     }
 
-    /// How the translucent faces of the world draw. The defaults suit most worlds.
+    /// Returns the texture and transparency settings for the whole world.
     ///
-    /// Read again each time the config changes. See [`TranslucentLook`] for what
-    /// each setting does, and what a change of it redoes.
-    fn translucent_look(&self) -> TranslucentLook {
-        TranslucentLook::default()
+    /// The world reads these settings again whenever the config changes.
+    /// They also apply when you supply a material set through
+    /// [`VoxelWorld::set_materials`](crate::prelude::VoxelWorld::set_materials).
+    fn material_render_settings(&self) -> MaterialRenderSettings {
+        MaterialRenderSettings::default()
     }
 
-    /// The world's settings for finding dislodged fragments, or `None` for
-    /// no detection, the default.
+    /// Returns the settings of the world for finding dislodged fragments, or
+    /// `None` for no detection, the default.
     ///
     /// Whether this returns `None` is read once at plugin build, and a world
     /// that returns `None` gets no detection systems. The settings themselves
@@ -597,12 +674,19 @@ pub trait VoxelWorldConfig: Resource + Default + Clone {
     /// `sub_grids`, sub-grids are checked too, and the crate can lift each
     /// fragment itself, with `FragmentDetection::auto_lift`.
     ///
-    /// A check's cost grows with its [`limit`](FragmentDetection::limit) and
-    /// with how many separate pieces a commit's digs touch, and a sub-grid's
-    /// check grows with the sub-grid's size. A region edited
-    /// in every frame holds its check back until the edits stop. In a
-    /// multiplayer game, opt in only the authority's world, so that clients
-    /// never disagree about what fell.
+    /// A voxel the generator of the world has no data for yet, where no
+    /// chunk is published, counts as holding its neighbours up, so a piece
+    /// never falls for want of data. A check runs again only after a later edit
+    /// beside the piece, not when the data arrives. So such a piece stays up
+    /// until then.
+    ///
+    /// The cost of a check grows with its
+    /// [`limit`](FragmentDetection::limit), and with how many separate pieces
+    /// the digs of a commit touch. The check of a sub-grid also grows with
+    /// the size of the sub-grid. A region edited in every frame holds its
+    /// check back until the edits stop. In a multiplayer game, opt in only
+    /// the world of the authority, so that clients never disagree about what
+    /// fell.
     #[cfg(feature = "dislodged_fragments")]
     fn detect_dislodged_fragments(
         &self,

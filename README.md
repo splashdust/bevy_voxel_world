@@ -16,9 +16,9 @@ This plugin makes it easy to generate and modify voxel terrains in Bevy. `bevy_v
 $ cargo run -r --example bombs
 ```
 
-The world can be controlled in two main ways: through a terrain lookup function, and directly by `set_voxel` and `get_voxel` functions. The world has two "layers" of voxel information, one that is procedural and determined by the terrain lookup function, and one that is controlled by `set_voxel` and persisted in a `HashMap`. The persistent layer always overrides the procedural layer. This way, the world can be infinitely large, but we only need to store information about voxels that are deliberately changed. In the current implementation, the proceduaral layer is cached for spawned chunks, so it may still use a lot of memory if the spawning distance is large.
+The world can be controlled in two main ways: through a generator, and directly by `set_voxel` and `get_voxel` functions. The world has two "layers" of voxel information, one that is procedural and determined by the generator, and one that is controlled by `set_voxel` and persisted in a `HashMap`. The persistent layer always overrides the procedural layer. This way, the world can be infinitely large, but we only need to store information about voxels that are deliberately changed.
 
-For an example on how to use a terrain lookup function, see [this example](https://github.com/splashdust/bevy_voxel_world/blob/main/examples/noise_terrain.rs).
+Check out the [getting started guide](https://splashdust.github.io/bevy_voxel_world/docs/guides/?topic=hello-voxel) for a walkthrough on how to use bevy_voxel_world.
 
 ## Basic setup
 
@@ -69,13 +69,46 @@ Voxels are keyed by their XYZ coordinate in the world, specified by an `IVec3`. 
 
 <img width="800" height="445" alt="" src="https://raw.githubusercontent.com/splashdust/bevy_voxel_world/main/assets/readme/voxel_animation.webp" />
 
+### Supplying the generated layer
+
+The generated layer is created by a generator function, which BVW calls to figure out the voxel data at each location:
+
+```rust
+fn generator(&self) -> impl VoxelWorldGenerator<u8> {
+    generator_fn(|_key| {
+        |pos| if pos.y < 0 { WorldVoxel::Solid(0) } else { WorldVoxel::Air } // Flat ground everywhere
+    })
+}
+```
+
+For an example of generating with noise, check out the [`noise_terrain` example](https://github.com/splashdust/bevy_voxel_world/blob/main/examples/noise_terrain.rs).
+
 ## Voxel materials
 
-`Solid` voxels holds a material type value. You can configure the type of the material index, but it's advisable to keep it small (like `u8`), since each voxel will hold one of these values. Material types can easily be mapped to indexes in a 2d texture array though a mapping callback. The mapping callback always returns a `[u32; 3]` which is passed along to the shader.
+Each `WorldVoxel::Solid` stores a material index. Keep `MaterialIndex` small, such as `u8`, since each solid voxel holds one.
 
-A custom array texture can be supplied in the config. It should be image with a size of `W x (W * n)`, where `n` is the number of indexes. So an array of 4 16x16 px textures would be 16x64 px in size. The number of indexes is specified in the second parameter.
+### Material sets
 
-Then, to map out which indexes belong to which material type, you can supply a `texture_index_mapper` callback:
+Use a `MaterialSet` to define textures, colours, translucency and light emission by index. You can build textures from square, power-of-two images in memory and change materials while the world runs.
+
+```rust
+fn set_materials(mut world: VoxelWorld<MyWorld>) {
+    let mut materials = MaterialSet::default();
+    let grass = MaterialImage::from_rgba8(1, 1, vec![60, 160, 40, 255]).unwrap();
+    let grass = materials.add_image(grass);
+    materials.insert(0, VoxelMaterial {
+        texture: FaceImages::all(grass),
+        ..default()
+    });
+    world.set_materials(Some(materials));
+}
+```
+
+Indices missing from the set use its `FallbackMaterial`. Pass `None` to `set_materials` to restore the textures, translucency and emission from your config. The [materials example](https://github.com/splashdust/bevy_voxel_world/blob/main/examples/materials.rs) shows how to swap textures and update colours at runtime.
+
+### Stacked textures
+
+You can also configure a single image containing a vertical stack of square textures. For example, four 16×16 textures make a 16×64 image. Return the image path and number of layers from `voxel_texture`, then map material indices to layers with `texture_index_mapper`.
 
 ```rust
 impl VoxelWorldConfig for MyWorld {
@@ -124,7 +157,7 @@ impl VoxelWorldConfig for MyWorld {
 }
 ```
 
-There are two kinds of translucent material:
+A translucent material draws in one of two ways:
 
 - A **cutout** material, such as leaves, is fully opaque or fully clear at each point of its faces, by the alpha of its texture.
 - A **blended** material, such as glass or water, lets part of what's behind it show through. A blended material can also be drawn **multiplied**, as stained glass is: its faces darken and tint what's behind them, and add no light of their own.
@@ -143,7 +176,7 @@ Translucency::multiplied().with_light_filter(
 ),
 ```
 
-`VoxelWorldConfig::translucent_look` configures global settings: mips, alpha to coverage, blended order and shadows.
+Return `MaterialRenderSettings` from `VoxelWorldConfig::material_render_settings` to configure texture filtering, texture size limits, mipmaps, alpha to coverage, blend order and shadows for the whole world.
 
 Check out the [`translucency` example](https://github.com/splashdust/bevy_voxel_world/blob/main/examples/translucency.rs) to see how it is set up.
 
@@ -214,9 +247,9 @@ A chunk is addressed by a `ChunkKey`, which holds its position and its level. Ch
 Other `VoxelWorldConfig` methods that matter with LOD levels:
 
 - `chunk_data_shape` and `chunk_meshing_shape` can be used for sampling a level more or less densely than the default.
-- `voxel_lookup_delegate` is called with world positions, so it works unchanged at every level.
+- The lookup a generator returns is called with world positions, so it works unchanged at every level.
 - `chunk_meshing_delegate` builds its mesh as for a level-0 chunk, and the crate scales it to the chunk's size. `generate_chunk_mesh` already scales its texture coordinates by the LOD level. A custom mesher that builds its own mesh should scale its texture coordinates with `scale_texture_coordinates`.
-- `chunk_fill_hint` is an opt-in optimization that lets a world hint at the contents of a chunk. By hinting that a chunk is all air or all one material, the chunk streaming policy can decide to skip over it, or to stop at it when the material is opaque, thereby avoiding unnecessary work.
+- A fill hint, which a generator gets from `with_fill_hint`, is an opt-in optimization that lets a world hint at the contents of a chunk. By hinting that a chunk is all air or all one material, the chunk streaming policy can decide to skip over it, or to stop at it when the material is opaque, thereby avoiding unnecessary work.
 
 The consuming code is responsible for hiding seams between levels. `examples/noise_terrain_lod.rs` streams terrain 500 chunks out in six levels, uses fill hints, and hides cracks with skirts by returning `WorldVoxel::Unset` in the padding of its level-1 chunks.
 
@@ -254,7 +287,7 @@ By default, the `light_propagation` method returns `None`, which means no light 
 
 When Some config is returned, the light calculations are performed in the chunk tasks, and chunk computation will be slightly slower as a result.
 
-Every setting is documented in [`LightPropagation`](https://docs.rs/bevy_voxel_world/latest/bevy_voxel_world/prelude/struct.LightPropagation.html), along with what light can't do. The [`light_tuning` example](https://github.com/splashdust/bevy_voxel_world/blob/main/examples/light_tuning/main.rs) puts every setting in a panel that says what it does and where in its world to look for the change. Use the example to test out values interactiely to better understand the config options.
+Use `LightPropagation::rendering` to adjust `LightRenderSettings` such as brightness and glow without relighting chunks. See [`LightPropagation`](https://docs.rs/bevy_voxel_world/latest/bevy_voxel_world/prelude/struct.LightPropagation.html) for all settings and limitations. Try them interactively in the [`light_tuning` example](https://github.com/splashdust/bevy_voxel_world/blob/main/examples/light_tuning/main.rs).
 
 ```bash
 $ cargo run -r --example light_tuning --features light_propagation,sub_grids
@@ -268,6 +301,18 @@ The [`light_mountain_house` example](https://github.com/splashdust/bevy_voxel_wo
 
 ```bash
 $ cargo run -r --example light_mountain_house --features light_propagation,sub_grids,dislodged_fragments
+```
+
+## World files
+
+With the opt-in `world_file` feature, you can return a `WorldFileGenerator` from `VoxelWorldConfig::generator` to stream authored voxels from a world file. Use `with_fallback` to generate terrain wherever the file leaves voxels unset.
+
+To use the textures, colours, translucency and emission from the file, call `world.adopt_materials(path, FallbackMaterial::default())` with the same path you gave the generator. The world follows changes to these materials on reload.
+
+The [`world_file` example](https://github.com/splashdust/bevy_voxel_world/blob/main/examples/world_file.rs) streams an island over a noise terrain and saves the edits you make to it. See the [world file format](https://github.com/splashdust/bevy_voxel_world/blob/main/docs/world-file-format/README.md) for what the directory holds.
+
+```bash
+$ cargo run -r --example world_file --features world_file,serde
 ```
 
 ## Syncing and saving voxel edits
@@ -294,7 +339,7 @@ fn receive(mut voxel_world: VoxelWorld<MyWorld>) {
 }
 ```
 
-A save is the `full_delta` of each chunk in `edited_chunks`, and a load is `forget_edits` followed by `apply_delta` for each saved delta. `clear_voxels_in` and `clear_edits` remove edits and reach other worlds as full deltas, and `regenerate_chunks` makes chunks look up their voxels again after the world's generator changes, for example to a new seed.
+The `full_delta` of each chunk in `edited_chunks` holds every edit of the world. Calling `forget_edits`, then `apply_delta` with each of those deltas, gives a world the same edits, so a game can store the deltas and restore them later. `clear_voxels_in` and `clear_edits` remove edits and reach other worlds as full deltas, and `set_generator` hands the world a new generator, for example for a new seed, regenerating every chunk while the edits stay.
 
 The opt-in `serde` feature serialises voxels and deltas in any format. The [`edits` module docs](https://docs.rs/bevy_voxel_world/latest/bevy_voxel_world/edits/index.html) describe the rule a delta is applied by, the channel it assumes, the join, gap and heartbeat flows, and the serialised layout.
 
@@ -354,9 +399,7 @@ $ cargo run -r --example light_mountain_house --features light_propagation,sub_g
 
 From version 0.19.0 of `bevy_voxel_world`, AI has been used to implement new features, optimize existing ones and write some documentation (such as release notes). On prior versions, AI was used only sparingly for some of the upgrade work to keep up with Bevy versions.
 
-Increased use of AI makes it possible for me to keep working on this crate, despite having very limited time to do so.
-
-This note is here so that those who wish can steer clear of AI. Use versions prior to the one mentioned above, and feel free to fork or copy an earlier version if you wish to have a version of this crate untouched by AI.
+This note is here so that those who wish can steer clear of AI. Use versions prior to the one mentioned above, and feel free to fork or copy an earlier version if you wish to have a version of this crate (mostly) untouched by AI.
 
 ## Contribution policy
 
@@ -372,7 +415,7 @@ It may sometimes take up to a month or so before I have a chance to process new 
 
 | bevy | bevy_voxel_world |
 | ---- | ---------------- |
-| 0.20 | ^0.18.0          |
+| 0.20 | 0.18.0–0.21.0    |
 | 0.19 | 0.17.0           |
 | 0.18 | 0.15.0           |
 | 0.17 | 0.13.0           |

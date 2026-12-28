@@ -143,14 +143,11 @@
 //! shifted and scaled so that level 15 weighs 1 and level 1 weighs 0. For
 //! example, red at level 14 and blue at level 10 mix to `(1, 0, 0.23)`.
 //!
-//! The mix uses this curve whatever voxel falloff the look of the world uses.
-//! The default voxel falloff is the same curve, and under it the mix matches
-//! the look exactly: each component of the brightness at a voxel is the
-//! largest, over the colours, of colour times brightness. A light colour is
-//! part of the light, not of the look. So changing the falloff never relights,
-//! and `light_at` reads the same colour under any look. Under another falloff,
-//! overlaps still mix in the proportions of the default curve, which looks
-//! plausible.
+//! The mix always uses the default voxel falloff. With this curve, each
+//! component of the brightness at a voxel is the largest product of colour
+//! and brightness among the incoming colours. Changing the falloff in the
+//! render settings keeps these proportions. The world needs no relighting,
+//! and `light_at` keeps returning the same colour.
 //!
 //! The weight falls to 0 at level 1, so a pool fades out of the pool of
 //! another colour instead of ending in a step of hue. Where every colour at a
@@ -880,7 +877,7 @@ mod tests {
 
     #[test]
     fn colours_mix_by_the_fixed_curve_whatever_the_voxel_falloff() {
-        use crate::prelude::{LevelCurve, LightLook};
+        use crate::prelude::{LevelCurve, LightRenderSettings};
         let lights = [
             (LinearRgba::rgb(1.0, 0.2, 0.0), 13.0),
             (LinearRgba::rgb(0.0, 0.4, 1.0), 9.0),
@@ -902,7 +899,7 @@ mod tests {
             LinearRgba::rgb(red / brightest, green / brightest, blue / brightest)
         };
         let expected = max_by(&weight);
-        let default_falloff = LightLook::default().voxel_falloff;
+        let default_falloff = LightRenderSettings::default().voxel_falloff;
         for falloff in [
             default_falloff.clone(),
             LevelCurve::default(),
@@ -911,9 +908,9 @@ mod tests {
         ] {
             let mixed = mix(lights);
             assert!(close(mixed, expected, 1e-6), "under {falloff:?}: {mixed:?}");
-            let look = max_by(&|level| falloff.at(level));
+            let rendering = max_by(&|level| falloff.at(level));
             if falloff != default_falloff {
-                assert!(!close(look, expected, 0.01), "{falloff:?} mixes alike");
+                assert!(!close(rendering, expected, 0.01), "{falloff:?} mixes alike");
             }
         }
     }

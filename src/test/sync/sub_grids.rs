@@ -10,7 +10,7 @@ use bevy::ecs::system::RunSystemOnce;
 use bevy::prelude::*;
 
 use super::super::{
-    floor_voxel, record_chunk_messages, recorded, spawn_camera, test_plugins,
+    floor_generator, record_chunk_messages, recorded, spawn_camera, test_plugins,
     update_until, FloorWorld,
 };
 use crate::chunk::CHUNK_SIZE_I;
@@ -53,8 +53,8 @@ impl VoxelWorldConfig for Receiver {
         }
     }
 
-    fn voxel_lookup_delegate(&self) -> VoxelLookupDelegate<Self::MaterialIndex> {
-        Box::new(|_, _, _| Box::new(|pos, _| floor_voxel(pos)))
+    fn generator(&self) -> impl VoxelWorldGenerator<Self::MaterialIndex> {
+        floor_generator()
     }
 }
 

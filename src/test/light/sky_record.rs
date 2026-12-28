@@ -11,13 +11,13 @@ use std::time::{Duration, Instant};
 use bevy::ecs::system::RunSystemOnce;
 use bevy::prelude::*;
 
-use super::super::{chunk_status, move_cameras, update_until};
+use super::super::{chunk_status, move_cameras, update_until, LiveValue};
 use super::reference::Reference;
 use super::sky_light::{
     around_origin, chunk_light, levels, light_is_settled, settled, settled_but,
     sky_light, spawned,
 };
-use super::voxel_light::{app, light_at, Hold, LampWorld, Scene, STONE};
+use super::voxel_light::{app, light_at, live_scene, Hold, LampWorld, Scene, STONE};
 use crate::light::LightSettings;
 use crate::prelude::*;
 
@@ -579,18 +579,18 @@ fn an_edit_made_while_a_walk_is_running_over_its_position_never_leaves_a_stale_a
 }
 
 #[test]
-fn reset_light_after_changing_what_lookups_return_makes_light_follow_the_new_voxels() {
-    let mut app = settled(world(roof_with_hole));
+fn a_new_generator_makes_light_follow_its_voxels() {
+    let scene = LiveValue::new(Arc::new(roof_with_hole) as Scene);
+    let mut app = settled(LampWorld {
+        scene: live_scene(&scene),
+        ..world(roof_with_hole)
+    });
     assert!(!levels(&mut app, UNDER_ROOF).direct_sky());
 
     // The roof is gone from the lookups. Every loaded chunk is below it, so
     // they keep the same voxels.
-    app.world_mut().resource_mut::<LampWorld>().scene = Arc::new(open_sky);
-    app.world_mut()
-        .run_system_once(|mut voxel_world: VoxelWorld<LampWorld>| {
-            voxel_world.reset_light()
-        })
-        .unwrap();
+    scene.set(Arc::new(open_sky));
+    crate::test::regenerate_from_config::<LampWorld>(&mut app);
     assert!(!light_is_settled(&mut app));
     update_until(&mut app, "the world to settle", |app| {
         settled_but(app, None)

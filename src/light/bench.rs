@@ -696,6 +696,30 @@ pub fn light_stats<C: VoxelWorldConfig>(world: &World) -> Option<LightStats> {
     })
 }
 
+/// Starts recording the chunks world `C`'s light solves, from now on and
+/// until the next call, which forgets those recorded. Does nothing in a world
+/// with no light. See [`solved_keys`].
+pub fn record_solved_keys<C: VoxelWorldConfig>(world: &World) {
+    if let Some(settings) = world.get_resource::<LightSettings<C>>() {
+        *settings.counters().solved_keys.lock().unwrap() = Some(Vec::new());
+    }
+}
+
+/// The keys of the world's chunks whose light was solved since
+/// [`record_solved_keys`], one for each solve. Empty if nothing was
+/// recorded.
+pub fn solved_keys<C: VoxelWorldConfig>(world: &World) -> Vec<crate::chunk::ChunkKey> {
+    let Some(settings) = world.get_resource::<LightSettings<C>>() else {
+        return Vec::new();
+    };
+    let keys = settings.counters().solved_keys.lock().unwrap();
+    keys.iter()
+        .flatten()
+        .filter(|key| key.is_world())
+        .map(|key| key.key())
+        .collect()
+}
+
 /// What [`fresh_solve_check`] found.
 #[derive(Clone, Debug, Default)]
 pub struct FreshSolve {

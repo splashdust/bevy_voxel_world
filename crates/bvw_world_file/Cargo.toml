@@ -1,0 +1,51 @@
+[package]
+name = "bvw_world_file"
+description = "The world file format of bevy_voxel_world: reading and checking world files"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.97.1"
+authors = ["Joacim Magnusson <joacim@isogram.se>"]
+license = "MIT OR Apache-2.0"
+homepage = "https://github.com/splashdust/bevy_voxel_world"
+repository = "https://github.com/splashdust/bevy_voxel_world"
+keywords = ["bevy", "gamedev", "voxels"]
+categories = ["game-development", "parser-implementations"]
+
+[package.metadata.docs.rs]
+all-features = true
+
+[features]
+# The from-scratch builder and the fixtures, for the tests of the crate's users.
+test_support = ["directory"]
+# `directory`: reading and writing a world file's directory over `std::fs`,
+# by the editors' rules, for editors and the writers of tests.
+directory = []
+# `serde`: `Serialize` and `Deserialize` on `ObjectHash`, and the namespaced
+# fields of a material entry read as any type.
+serde = ["dep:serde"]
+
+[[test]]
+name = "directory"
+required-features = ["test_support"]
+
+[dependencies]
+# The versions in Bevy's tree, so that in a Bevy build they are Bevy's own
+# types and add no copy of a crate.
+blake3 = { version = "1.8.7", default-features = false }
+glam = "0.33.12"
+# `png` decodes the images of `bvw:images`. It is the version under Bevy's
+# `image`, so it adds no crate to a Bevy build.
+png = "0.18.1"
+# The minimums of these two are the locked versions. The encoders promise the
+# same bytes from the same build only, since a later version may compress or
+# write a float differently.
+miniz_oxide = "0.8.9"
+# `float_roundtrip` reads every number as exactly the value its text names,
+# so a record written back holds the value it was read with.
+serde = { version = "1.0.228", default-features = false, features = ["std"], optional = true }
+serde_json = { version = "1.0.154", default-features = false, features = ["std", "float_roundtrip"] }
+uuid = { version = "1.28.0", default-features = false, features = ["std"] }
+
+[dev-dependencies]
+# The fixtures, for the tests of the records.
+bvw_world_file = { path = ".", features = ["test_support", "serde"] }

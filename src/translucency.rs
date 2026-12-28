@@ -1,11 +1,8 @@
 //! Translucent materials
 //!
-//! This module holds the types a world declares its translucent materials
-//! with: [`Translucency`] says how the voxels of one material draw and what
-//! they do to light, [`LightFilter`] says what light loses passing through
-//! them, and [`TranslucentLook`] holds the settings shared by every
-//! translucent material of a world. The crate reads them into its internal
-//! material table, in `material_table`.
+//! This module defines how [`Translucency`] affects the faces of a material
+//! and how [`LightFilter`] changes the light passing through it. The world
+//! applies [`MaterialRenderSettings`](crate::materials::MaterialRenderSettings) to all its materials.
 //!
 //! These types compile in every build, with or without the
 //! `light_propagation` feature. An unlit world draws translucent faces too,
@@ -19,7 +16,7 @@ use bevy::reflect::Reflect;
 /// How the voxels of a translucent material draw, and what they do to the
 /// light passing through them.
 ///
-/// Build one with the constructor for its kind, then change its defaults:
+/// Build one with the constructor for how it draws, then change its defaults:
 ///
 /// ```
 /// # use bevy::prelude::*;
@@ -77,7 +74,7 @@ use bevy::reflect::Reflect;
 /// | Casts shadows | yes, with its holes | no | no |
 ///
 /// Shadows from blended and multiplied faces are a setting of the world,
-/// [`TranslucentLook::blended_shadows`].
+/// [`MaterialRenderSettings::blended_shadows`](crate::materials::MaterialRenderSettings::blended_shadows).
 #[derive(Clone, Copy, PartialEq, Debug, Reflect)]
 pub struct Translucency {
     pub(crate) kind: TranslucentKind,
@@ -121,7 +118,7 @@ impl Translucency {
     /// them show through, by their alpha, such as glass, ice or still water.
     ///
     /// Blended faces draw after the opaque and cutout faces, in the order that
-    /// [`TranslucentLook::blended_order`] sets. Inner faces are hidden, so a
+    /// [`MaterialRenderSettings::blended_order`](crate::materials::MaterialRenderSettings::blended_order) sets. Inner faces are hidden, so a
     /// wall of glass reads as one pane, and a lake as one layer of water
     /// however deep it is. Back faces show, so a lone block of glass shows its
     /// far sides through its near ones. Its voxels cast no ambient occlusion,
@@ -473,66 +470,6 @@ pub(crate) fn scaled(color: LinearRgba) -> (LinearRgba, bool) {
     )
 }
 
-/// How the translucent faces of a world draw: the settings shared by all its
-/// translucent materials.
-///
-/// A world returns it from
-/// [`translucent_look`](crate::prelude::VoxelWorldConfig::translucent_look).
-/// The crate reads it again each time the config changes, and the doc of
-/// each field says what a change redoes. None of these settings touches
-/// light.
-#[derive(Clone, PartialEq, Debug, Reflect, Default)]
-pub struct TranslucentLook {
-    /// Mip levels for the texture array of the default material, the one
-    /// [`voxel_texture`](crate::prelude::VoxelWorldConfig::voxel_texture)
-    /// names, or `None` for no mips, the default.
-    ///
-    /// Without mips, a far cutout face samples its texture sparsely, so
-    /// distant leaves shimmer as the camera moves. With mips, every layer of
-    /// the texture gets mip levels. The variant picks how the layers that
-    /// cutout materials use shrink, and every other layer averages its
-    /// texels.
-    ///
-    /// The crate builds the levels on the CPU, once when the texture loads.
-    /// It builds them again, as a new texture, when this setting changes, and
-    /// when the texture layers of the cutout materials change. That work grows
-    /// with the size of the texture, and the levels take a third more GPU
-    /// memory than the texture alone. The texture needs 8-bit RGBA texels, as
-    /// a PNG file gives. A texture in another format draws without mips, and
-    /// the world logs a warning once.
-    ///
-    /// A custom material brings its own textures and mips, and ignores this.
-    pub mips: Option<Mips>,
-
-    /// Whether cutout faces draw with alpha to coverage, which smooths the
-    /// edges of their holes, rather than with a cutoff at alpha 0.5. `false`
-    /// by default.
-    ///
-    /// Alpha to coverage needs MSAA on the camera. With every camera at
-    /// `Msaa::Off`, cutout faces draw as with the cutoff, and the world logs a
-    /// warning once. A custom material gets `AlphaMode::AlphaToCoverage` from
-    /// its [`with_translucent_variants`](crate::prelude::VoxelWorldPlugin::with_translucent_variants)
-    /// closure. A change makes new material instances for cutout faces, with
-    /// no remesh.
-    pub alpha_to_coverage: bool,
-
-    /// The order in which blended faces draw, so that a pane behind another
-    /// shows through it. [`BlendedOrder::Sorted`] by default.
-    ///
-    /// A change meshes every chunk that holds a solid voxel again, from the
-    /// voxels and light it has, nearest the camera first. Multiplied faces
-    /// give the same result in any order, and ignore it.
-    pub blended_order: BlendedOrder,
-
-    /// Whether blended and multiplied faces cast shadows from the lights of
-    /// Bevy. `false` by default.
-    ///
-    /// A shadow map holds only depth, so glass that casts a shadow casts a
-    /// full one, as stone does. Cutout faces always cast shadows, with the
-    /// holes of their texture. A change shows on the next frame.
-    pub blended_shadows: bool,
-}
-
 /// How the layers of a texture that cutout materials use shrink in its mip
 /// levels.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Reflect)]
@@ -560,7 +497,8 @@ pub enum Mips {
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Reflect, Default)]
 pub enum BlendedOrder {
     /// The blended faces of each chunk draw back to front, by distance from
-    /// the camera. Right in every scene.
+    /// the camera. Right in every scene, for every camera that counts: each
+    /// camera that is active and carries `VoxelWorldCamera`.
     ///
     /// A chunk whose blended faces all face one way, or two opposite ways,
     /// such as a window in a wall or the surface of a lake, has one order that
@@ -568,6 +506,18 @@ pub enum BlendedOrder {
     /// blended faces again in a task whenever its voxel nearest the camera
     /// changes, and shows its old order until then. That cost grows with the
     /// blended faces of such chunks near the camera.
+    ///
+    /// With several cameras, each such chunk keeps a copy of its blended
+    /// faces for each counted camera, sorted for that camera and drawn by it
+    /// alone. Each copy costs the memory of the faces again, and its own
+    /// sorts as its camera moves. A chunk whose order holds from everywhere
+    /// needs no copies. A camera that doesn't count sees the order of one
+    /// that does.
+    ///
+    /// An orthographic camera, told from its projection matrix, sorts by depth
+    /// along its view direction instead, since it sees along parallel lines.
+    /// Such a chunk then sorts again only when that direction changes, so
+    /// panning or zooming the camera sorts nothing again.
     #[default]
     Sorted,
     /// Each blended material of a chunk draws as an entity of its own, back
@@ -598,6 +548,41 @@ pub enum BlendedOrder {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The defaults of each `draw` of the `translucency` of a material entry,
+    /// as the normative table of
+    /// `docs/world-file-format/kinds/bvw-materials.md` gives them:
+    /// `inner_faces`, `back_faces`, `casts_ao` and `takes_ao`, with every light
+    /// filter clear. A world file means these whatever the constructors give,
+    /// so a constructor that changes its defaults fails here first.
+    #[test]
+    fn each_constructor_gives_the_defaults_the_materials_page_fixes() {
+        let page = [
+            ("cutout", Translucency::cutout(), [true, false, true, true]),
+            (
+                "blended",
+                Translucency::blended(),
+                [false, true, false, true],
+            ),
+            (
+                "multiplied",
+                Translucency::multiplied(),
+                [false, false, false, true],
+            ),
+        ];
+        for (draw, translucency, [inner_faces, back_faces, casts_ao, takes_ao]) in page {
+            let shown = |shown| match shown {
+                true => (InnerFaces::Shown, BackFaces::Shown),
+                false => (InnerFaces::Hidden, BackFaces::Hidden),
+            };
+            assert_eq!(translucency.inner_faces, shown(inner_faces).0, "{draw}");
+            assert_eq!(translucency.back_faces, shown(back_faces).1, "{draw}");
+            assert_eq!(translucency.casts_ao, casts_ao, "{draw}");
+            assert_eq!(translucency.takes_ao, takes_ao, "{draw}");
+            let clear = LightFilter::dim(0.0).with_color(LinearRgba::WHITE);
+            assert_eq!(translucency.light_filter, clear, "{draw}");
+        }
+    }
 
     #[test]
     fn each_kind_starts_from_its_defaults() {
@@ -706,19 +691,6 @@ mod tests {
         assert_eq!(
             LightFilter::default().with_color(Color::linear_rgb(1.0, -0.5, 0.49)),
             LightFilter::default().with_color(Color::linear_rgb(1.0, 0.0, 0.49))
-        );
-    }
-
-    #[test]
-    fn the_look_starts_unmipped_sorted_and_without_shadows() {
-        assert_eq!(
-            TranslucentLook::default(),
-            TranslucentLook {
-                mips: None,
-                alpha_to_coverage: false,
-                blended_order: BlendedOrder::Sorted,
-                blended_shadows: false,
-            }
         );
     }
 }

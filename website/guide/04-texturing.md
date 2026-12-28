@@ -2,7 +2,10 @@
 title: Texturing
 api:
   - VoxelWorldConfig
-  - VoxelLookupDelegate
+  - VoxelMaterial
+  - MaterialSet
+  - MaterialImage
+  - MaterialRenderSettings
 ---
 
 ## Texturing your world
@@ -109,7 +112,7 @@ impl VoxelWorldConfig for MyWorld {
         // ...
     }
 
-    fn voxel_lookup_delegate(&self) -> VoxelLookupDelegate<Self::MaterialIndex> {
+    fn generator(&self) -> impl VoxelWorldGenerator<Self::MaterialIndex> {
         // ...
     }
 }
@@ -143,4 +146,6 @@ Behold, sine hills with snowy peaks!
 
 <img alt="Snowy sine hills" src="img/snow_sine_hills.png" />
 
-That's it! Now you know the basics of materials and texturing with `bevy_voxel_world`. Beyond these basics, it's also possible to configure your own custom Bevy materials to use, which enables custom shaders. But that's a topic for a later chapter!
+## Changing textures at runtime
+
+Since BVW 0.21 it is possible to generate textures at runtime and set them using the `MaterialSet` API. We'll cover that as well here, or in a separate chapter in the future! In the meantime, you can take a look at the [materials example](https://github.com/splashdust/bevy_voxel_world/blob/main/examples/materials.rs).

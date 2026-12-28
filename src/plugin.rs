@@ -15,13 +15,14 @@ use crate::{
     chunk_lifecycle::ChunkLifecycle,
     configuration::{DefaultWorld, VoxelWorldConfig},
     edits::EditsCommitted,
-    material_table::WorldMaterials,
+    generator::WorldGenerator,
+    material_table::{MaterialRenderer, UntexturedImages, WorldMaterials},
+    materials::MaterialRenderSettings,
     meshing::FaceGroup,
-    translucency::TranslucentLook,
     voxel_material::{
-        add_shaders, default_material, follow_mips, prepare_texture,
-        DefaultVoxelMaterial, LoadingTexture, VoxelTextureMaterial,
-        VOXEL_TEXTURE_SHADER_HANDLE,
+        add_shaders, default_material, follow_material_colors, follow_mips,
+        prepare_texture, write_material_colors, DefaultVoxelMaterial, LoadingTexture,
+        MaterialColors, VoxelTextureMaterial, VOXEL_TEXTURE_SHADER_HANDLE,
     },
     voxel_world::*,
     voxel_world_internal::{GroupChildren, Internals, SpawnMeshes},
@@ -60,9 +61,9 @@ fn variant_alpha_modes(cutout: AlphaMode) -> [AlphaMode; 3] {
     [cutout, AlphaMode::Blend, AlphaMode::Multiply]
 }
 
-/// Returns the alpha mode cutout faces draw with under `look`.
-fn cutout_alpha_mode(look: &TranslucentLook) -> AlphaMode {
-    if look.alpha_to_coverage {
+/// Returns the alpha mode cutout faces draw with under `rendering`.
+fn cutout_alpha_mode(rendering: &MaterialRenderSettings) -> AlphaMode {
+    if rendering.alpha_to_coverage {
         AlphaMode::AlphaToCoverage
     } else {
         AlphaMode::Mask(0.5)
@@ -102,8 +103,7 @@ pub(crate) struct WorldMaterial<C, M: Material> {
     /// They are made the first time a chunk shows translucent faces, so a
     /// world without them holds only its opaque material.
     variants: Option<(AssetId<M>, [Handle<M>; 3])>,
-    /// The alpha mode cutout faces draw with, which the translucent look of
-    /// the world sets.
+    /// The alpha mode of cutout faces under the current render settings.
     cutout_mode: AlphaMode,
     /// Whether the world has warned that its translucent faces draw with the
     /// opaque material, for want of `make_variant`.
@@ -243,7 +243,7 @@ impl<C, M: Material> WorldMaterial<C, M> {
     ) where
         C: VoxelWorldConfig,
     {
-        let mode = cutout_alpha_mode(&world_materials.look);
+        let mode = cutout_alpha_mode(&world_materials.rendering);
         if world_material.cutout_mode == mode {
             return;
         }
@@ -333,11 +333,11 @@ pub(crate) fn add_material_path<C: VoxelWorldConfig, M: Material>(
             WorldMaterial::<C, M>::follow_alpha_to_coverage.run_if(
                 |materials: Res<WorldMaterials<C>>,
                  world_material: Res<WorldMaterial<C, M>>| {
-                    world_material.cutout_mode != cutout_alpha_mode(&materials.look)
+                    world_material.cutout_mode != cutout_alpha_mode(&materials.rendering)
                 },
             ),
             warn_of_alpha_to_coverage_without_msaa::<C>.run_if(
-                |materials: Res<WorldMaterials<C>>| materials.look.alpha_to_coverage,
+                |materials: Res<WorldMaterials<C>>| materials.rendering.alpha_to_coverage,
             ),
         )
             .before(assign_material),
@@ -354,6 +354,15 @@ pub(crate) fn add_material_path<C: VoxelWorldConfig, M: Material>(
     app.add_systems(
         Last,
         Internals::<C>::mirror_mesh_tags.run_if(any_with_component::<GroupChildren>),
+    );
+    // Before transforms propagate, so a copy made for a camera has its
+    // transform and visibility in the frame it appears, and before the
+    // resorts start, which read the camera of each mesh.
+    app.add_systems(
+        PostUpdate,
+        crate::blended_order::follow_sort_cameras::<C, M>
+            .run_if(crate::blended_order::sorts_blended_meshes::<C>)
+            .before(TransformSystems::Propagate),
     );
 }
 
@@ -378,7 +387,7 @@ fn warn_of_alpha_to_coverage_without_msaa<C: VoxelWorldConfig>(
         "World {} draws cutout faces with alpha to coverage, which needs MSAA, \
          but every camera has `Msaa::Off`. Cutout faces draw with a cutoff at \
          alpha 0.5 instead. Give a camera MSAA, or turn off \
-         `TranslucentLook::alpha_to_coverage`.",
+         `MaterialRenderSettings::alpha_to_coverage`.",
         std::any::type_name::<C>(),
     );
 }
@@ -411,6 +420,10 @@ fn add_default_material_path<C: VoxelWorldConfig>(app: &mut App, config: &C) {
         add_mips::<C, crate::light::material::VoxelWorldMaterial<DefaultVoxelMaterial>>(
             app,
         );
+        add_material_colors::<
+            C,
+            crate::light::material::VoxelWorldMaterial<DefaultVoxelMaterial>,
+        >(app);
         return;
     }
     if app
@@ -430,6 +443,25 @@ fn add_default_material_path<C: VoxelWorldConfig>(app: &mut App, config: &C) {
         false,
     );
     add_mips::<C, DefaultVoxelMaterial>(app);
+    add_material_colors::<C, DefaultVoxelMaterial>(app);
+}
+
+/// Sets up writing the material colours of world `C`, whose default material
+/// has type `M`, into its colour table whenever they change.
+///
+/// The colours follow the material set of the world, so a change of
+/// colour reaches the table in the frame the world takes the set.
+fn add_material_colors<C: VoxelWorldConfig, M: VoxelTextureMaterial>(app: &mut App) {
+    app.insert_resource(MaterialRenderer::<C>::new(false));
+    app.add_systems(
+        Update,
+        (
+            follow_material_colors::<C>.run_if(resource_changed::<WorldMaterials<C>>),
+            write_material_colors::<C, M>.run_if(resource_changed::<MaterialColors<C>>),
+        )
+            .chain()
+            .before(Internals::<C>::assign_material::<M>),
+    );
 }
 
 /// Sets up the mips of the voxel texture of world `C`, whose default
@@ -438,10 +470,9 @@ fn add_default_material_path<C: VoxelWorldConfig>(app: &mut App, config: &C) {
 /// The mips land in the frame the texture loads, before chunks first get
 /// their material, so a world with mips on never draws without them.
 ///
-/// The system runs when the config, the look or the texture changes. The
-/// look lives in `WorldMaterials<C>`, which follows a config that a system
-/// changed in `Update` only in `PostUpdate`. So a change of the config alone
-/// would run the system while it still reads the old look.
+/// A config change in `Update` reaches `WorldMaterials<C>` in `PostUpdate`.
+/// Watch both resources so that the texture also updates when the new render
+/// settings reach the material.
 fn add_mips<C: VoxelWorldConfig, M: VoxelTextureMaterial>(app: &mut App) {
     app.add_systems(
         Update,
@@ -480,6 +511,7 @@ fn add_custom_material_path<C: VoxelWorldConfig, M: Material>(
     });
     let make_variant = make_variant.or_else(standard_material_variant);
     add_material_path::<C, M>(app, handle, make_variant, true);
+    app.insert_resource(MaterialRenderer::<C>::new(true));
 }
 
 /// [`add_custom_material_path`], wrapping the material in the crate's light
@@ -498,6 +530,7 @@ fn add_custom_material_path_or_lit<C: VoxelWorldConfig, M: Material>(
         add_custom_material_path(app, config, material, make_variant);
         return;
     };
+    app.insert_resource(MaterialRenderer::<C>::new(true));
     let base = config.init_custom_materials().then(|| material.clone());
     let handle = crate::light::material::add_lit_material_path::<C, M>(
         app,
@@ -587,13 +620,13 @@ where
     /// in an alpha mode, so that translucent faces draw with your shader.
     ///
     /// The faces of cutout, blended and multiplied materials draw from meshes
-    /// of their own, and each kind needs a material in its own alpha mode. The
-    /// closure gets the material of [`with_material`](Self::with_material)
-    /// and one of these modes:
+    /// of their own, and each way of drawing needs a material in its own alpha
+    /// mode. The closure gets the material of
+    /// [`with_material`](Self::with_material) and one of these modes:
     ///
     /// - `AlphaMode::Mask(0.5)` for cutout faces, or
     ///   `AlphaMode::AlphaToCoverage` when the
-    ///   [`TranslucentLook`](crate::prelude::TranslucentLook) of the world
+    ///   [`MaterialRenderSettings`](crate::prelude::MaterialRenderSettings) of the world
     ///   turns on `alpha_to_coverage`;
     /// - `AlphaMode::Blend` for blended faces;
     /// - `AlphaMode::Multiply` for multiplied faces.
@@ -702,6 +735,7 @@ where
         app.init_resource::<C>()
             .insert_resource(ConfigCopy(Arc::new(self.config.clone())))
             .insert_resource(WorldMaterials::new(&self.config))
+            .init_resource::<UntexturedImages<C>>()
             .add_systems(
                 First,
                 (ConfigCopy::<C>::follow, WorldMaterials::<C>::follow)
@@ -722,17 +756,26 @@ where
                 PreStartup,
                 (
                     ConfigCopy::<C>::follow,
+                    WorldGenerator::<C>::install,
                     WorldMaterials::<C>::follow,
                     WorldMaterials::<C>::find_oit_support,
                     Internals::<C>::setup,
-                ),
+                )
+                    .chain(),
             )
             .insert_resource(SpawnMeshes::<C>::new(self.spawn_meshes))
             .add_systems(
                 PreUpdate,
                 (
+                    // A material set is taken before finished tasks
+                    // are collected, which catches those that meshed before
+                    // a material got its slot.
+                    WorldMaterials::<C>::take_materials,
                     ChunkLifecycle::<C>::forget_despawned_chunks,
                     Internals::<C>::commit_voxel_edits,
+                    WorldGenerator::<C>::switch
+                        .run_if(|generator: Res<WorldGenerator<C>>| generator.has_next()),
+                    WorldGenerator::<C>::take_invalidations,
                     // Finished tasks are published before the chunks are streamed, so
                     // spawning rays see this frame's results, and before tasks start,
                     // so a chunk whose task finished gets its follow-up task, and the
@@ -758,6 +801,12 @@ where
                         .chain(),
                 )
                     .chain_ignore_deferred()
+                    .in_set(VoxelWorldSet::<C>::default()),
+            )
+            .add_systems(
+                PreUpdate,
+                WorldGenerator::<C>::hand_over_wanted_and_reach
+                    .after(ChunkLifecycle::<C>::start_chunk_tasks)
                     .in_set(VoxelWorldSet::<C>::default()),
             )
             .add_message::<ChunkWillSpawn<C>>()
@@ -841,6 +890,14 @@ where
                         .after(TransformSystems::Propagate),
                 )
                 .add_systems(
+                    PostUpdate,
+                    crate::blended_order::keep_sort_copies_to_their_cameras::<C>
+                        .run_if(any_with_component::<crate::blended_order::SortCopy<C>>)
+                        .after(
+                            bevy::camera::visibility::VisibilitySystems::CheckVisibility,
+                        ),
+                )
+                .add_systems(
                     Update,
                     warn_of_blended_order::<C>.run_if(blended_order_may_warn::<C>),
                 );
@@ -879,6 +936,9 @@ where
 
         #[cfg(feature = "dislodged_fragments")]
         crate::dislodged_fragments::build(app, &self.config);
+
+        #[cfg(feature = "world_file")]
+        crate::world_file::build::<C>(app);
 
         app.insert_resource(self.config.clone());
     }

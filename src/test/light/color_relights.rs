@@ -348,16 +348,12 @@ fn digging_in_a_dark_cave_beside_coloured_light_starts_no_relight() {
 }
 
 #[test]
-fn after_reset_light_coloured_light_settles_on_the_reference() {
+fn after_a_new_generator_coloured_light_settles_on_the_reference() {
     let scene = lamps_of_three_colours();
     let (reach, shape, precision) = reach_14();
     let mut app = settled(scene.world(reach, shape, precision));
-    app.world_mut()
-        .run_system_once(|mut voxel_world: VoxelWorld<LampWorld>| {
-            voxel_world.reset_light()
-        })
-        .unwrap();
-    settle_but(&mut app, None, "light to settle after reset_light");
+    crate::test::regenerate_from_config::<LampWorld>(&mut app);
+    settle_but(&mut app, None, "light to settle after the new generator");
     assert_on_the_reference(&mut app, &scene, reach, shape, precision);
 }
 

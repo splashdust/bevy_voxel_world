@@ -71,12 +71,12 @@ impl VoxelWorldConfig for FloorLampWorld {
         ChunkSpawnStrategy::Close
     }
 
-    fn voxel_lookup_delegate(&self) -> VoxelLookupDelegate<Self::MaterialIndex> {
+    fn generator(&self) -> impl VoxelWorldGenerator<Self::MaterialIndex> {
         let release = self.release.clone();
         let edge_lamp = self.edge_lamp;
-        Box::new(move |chunk, _, _| {
-            let release = release.clone().filter(|_| chunk == HELD);
-            Box::new(move |position, _| {
+        generator_fn(move |key: ChunkKey| {
+            let release = release.clone().filter(|_| key.position == HELD);
+            move |position: IVec3| {
                 if let Some(release) = &release {
                     let deadline = Instant::now() + Duration::from_secs(20);
                     while !release.load(Ordering::Acquire) && Instant::now() < deadline {
@@ -92,7 +92,7 @@ impl VoxelWorldConfig for FloorLampWorld {
                 } else {
                     WorldVoxel::Air
                 }
-            })
+            }
         })
     }
 
@@ -111,6 +111,17 @@ impl VoxelWorldConfig for FloorLampWorld {
 /// The chunks beside the origin along x and z, which hold only floor.
 const FLOOR_ONLY: [IVec3; 4] = [IVec3::X, IVec3::NEG_X, IVec3::Z, IVec3::NEG_Z];
 
+/// The chunks of [`FLOOR_ONLY`] with no chunk spawned below them. These chunks
+/// see one sky light level, so they take no slot.
+///
+/// The camera of `spawn_camera` has no render target, so its projection stays
+/// the identity. No plane of that view frustum separates chunks (−1, −1, 0) and
+/// (0, −1, −1) from it, so the streaming policy counts them as in view and
+/// spawns them. They lie below the other two chunks of `FLOOR_ONLY`. The floor
+/// in those two chunks then sees no sky light from below, beside the sky light
+/// from above, so those two chunks take a slot.
+const FLOOR_ONLY_WITH_NOTHING_BELOW: [IVec3; 2] = [IVec3::X, IVec3::Z];
+
 /// An app of `world`, run until the floor chunks at and around the origin
 /// show their meshes.
 fn floor_shown(world: FloorLampWorld) -> App {
@@ -121,14 +132,18 @@ fn floor_shown(world: FloorLampWorld) -> App {
     app
 }
 
-/// Runs `app` until the chunks at `positions` show their meshes.
+/// A mesh can appear with a full-sky tag before the chunk's light lands.
+/// Wait for the meshes and their lighting before reading tags or slots.
 fn run_until_shown(app: &mut App, positions: impl Iterator<Item = IVec3> + Clone) {
-    update_until(app, "the floor chunks to be shown", |app| {
+    update_until(app, "the floor meshes and their light to settle", |app| {
         positions.clone().all(|position| {
             chunk_status::<FloorLampWorld>(app, position) == Some(ChunkStatus::Ready)
                 && chunk_entity(app, position)
                     .is_some_and(|entity| app.world().get::<Mesh3d>(entity).is_some())
-        })
+        }) && app
+            .world_mut()
+            .run_system_once(|world: VoxelWorld<FloorLampWorld>| world.light_is_settled())
+            .unwrap()
     });
 }
 
@@ -305,9 +320,10 @@ fn a_chunks_tag_names_its_slot_or_its_levels_when_it_has_none() {
         "a solid voxel holds no light"
     );
 
-    // Each floor chunk beside the one at the origin sees one sky light level and
-    // one voxel light level. Its tag carries both.
-    for position in FLOOR_ONLY {
+    // Each floor chunk beside the one at the origin, with no chunk spawned below
+    // it, sees one sky light level and one voxel light level. Its tag carries
+    // both.
+    for position in FLOOR_ONLY_WITH_NOTHING_BELOW {
         let tag = tag_of(&mut app, position);
         let levels = light_at(&mut app, position * 32 + IVec3::new(5, 1, 5));
         assert_eq!(
@@ -480,9 +496,10 @@ fn a_lit_world_at_256_levels_makes_its_texture_rg8uint_and_a_no_slot_chunks_tag_
         );
     }
 
-    // Each floor chunk beside the one at the origin sees one sky light level and
-    // one voxel light level. Its tag carries both, in 8 bits each.
-    for position in FLOOR_ONLY {
+    // Each floor chunk beside the one at the origin, with no chunk spawned below
+    // it, sees one sky light level and one voxel light level. Its tag carries
+    // both, in 8 bits each.
+    for position in FLOOR_ONLY_WITH_NOTHING_BELOW {
         let tag = tag_of(&mut app, position);
         let levels = light_at(&mut app, position * 32 + IVec3::new(5, 1, 5));
         assert_eq!(levels.sky, 15.0);

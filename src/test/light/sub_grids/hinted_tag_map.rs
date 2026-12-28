@@ -16,6 +16,7 @@ use crate::test::light::edits::settle;
 use crate::test::light::mixing::{emissive, RED_LAMP};
 use crate::test::light::sky_light::sky_light;
 use crate::test::light::voxel_light::{app, light_at, LampWorld, STONE};
+use crate::test::scripted_generator::ScriptedGenerator;
 use crate::test::update_until;
 
 /// The chunk position of an island 16 voxels thick, two chunk positions
@@ -390,4 +391,83 @@ fn a_world_without_a_coloured_filter_holds_white_in_every_entry() {
     for position in [BELOW_ISLAND, UNDER] {
         assert_eq!(sky_color_answer(&app, position), Some(WHITE), "{position}");
     }
+}
+
+/// The chunk position right above [`ISLAND`], which the generator of
+/// [`held_above_red_glass`] holds back.
+const ABOVE_ISLAND: IVec3 = IVec3::new(2, 3, 0);
+
+/// Returns [`red_glass_island`] with [`ABOVE_ISLAND`] filled with stone.
+fn stone_above_red_glass(p: IVec3) -> WorldVoxel {
+    if p.div_euclid(IVec3::splat(32)) == ABOVE_ISLAND {
+        WorldVoxel::Solid(STONE)
+    } else {
+        red_glass_island(p)
+    }
+}
+
+/// An app of [`stone_above_red_glass`] whose generator holds back
+/// [`ABOVE_ISLAND`], with a sub-grid in [`UNDER`]. The fill hints say air
+/// everywhere but the island and the chunk position above it, so the walk
+/// under the island looks up the glass, then reaches voxels the generator
+/// doesn't have yet.
+fn held_above_red_glass() -> (App, ScriptedGenerator) {
+    let script = ScriptedGenerator::default();
+    script.hold(ChunkKey::new(ABOVE_ISLAND, 0));
+    let mut app = app(LampWorld {
+        scene: Arc::new(stone_above_red_glass),
+        translucent: vec![(
+            PURE_RED_GLASS,
+            Translucency::blended().with_light_filter(
+                LightFilter::dim(0.0).with_color(Color::linear_rgb(1.0, 0.0, 0.0)),
+            ),
+        )],
+        hints: Some(Arc::new(|position: IVec3| {
+            if [ISLAND, FAR_ISLAND, ABOVE_ISLAND].contains(&position) {
+                FillHint::Unknown
+            } else {
+                FillHint::Uniform(WorldVoxel::Air)
+            }
+        })),
+        scripted: Some(script.clone()),
+        ..island_world()
+    });
+    app.update();
+    spawn_body(&mut app, UNDER);
+    (app, script)
+}
+
+/// Runs `app` until `done`, for at most 300 frames.
+fn within_frames(app: &mut App, what: &str, mut done: impl FnMut(&App) -> bool) {
+    for _ in 0..300 {
+        app.update();
+        if done(app) {
+            return;
+        }
+    }
+    panic!("not within 300 frames: {what}");
+}
+
+#[test]
+fn hinted_air_under_red_glass_below_held_back_voxels_shows_the_red_of_the_glass() {
+    let (mut app, _script) = held_above_red_glass();
+    let red = pack(LinearRgba::RED);
+    within_frames(&mut app, "the walk under the island", |app| {
+        sky_color_answer(app, UNDER) == Some(red)
+    });
+    // Unsettled, the column shows direct sky through the rows walked so far.
+    assert_eq!(answer(&app, UNDER), Some(OPEN_SKY));
+}
+
+#[test]
+fn hinted_air_below_held_back_voxels_walks_again_once_they_arrive() {
+    let (mut app, script) = held_above_red_glass();
+    let red = pack(LinearRgba::RED);
+    within_frames(&mut app, "the walk under the island", |app| {
+        sky_color_answer(app, UNDER) == Some(red)
+    });
+    script.release(ChunkKey::new(ABOVE_ISLAND, 0));
+    within_frames(&mut app, "the walk to find the stone above", |app| {
+        answer(app, UNDER) == Some(tag_of(LightLevels::new(0, 0)))
+    });
 }

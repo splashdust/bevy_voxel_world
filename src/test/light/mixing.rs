@@ -424,7 +424,7 @@ fn a_mixed_chunk_holds_a_packed_light_colour_per_voxel_and_unlit_voxels_read_whi
     );
 }
 
-/// Returns the counts of relights, solves and colour runs, which a look change
+/// Returns the counts of relights, solves and colour runs, which a falloff change
 /// must leave alone.
 fn work_done(app: &App) -> [u64; 3] {
     let stats = light_stats::<LampWorld>(app.world()).unwrap();
@@ -442,7 +442,7 @@ fn changing_the_voxel_falloff_changes_no_light_colour_and_starts_no_relight() {
         let work = work_done(&app);
         app.world_mut()
             .run_system_once(move |mut world: ResMut<LampWorld>| {
-                world.light.as_mut().unwrap().look.voxel_falloff = falloff.clone();
+                world.light.as_mut().unwrap().rendering.voxel_falloff = falloff.clone();
             })
             .unwrap();
         for _ in 0..5 {

@@ -1,0 +1,1 @@
+{"materials":[{"id":0,"name":"stone"},{"id":7,"name":"lamp","emission":12,"light_color":[1.0,0.6,0.2],"mygame:flicker":true}]}

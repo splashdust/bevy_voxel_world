@@ -59,8 +59,8 @@ impl VoxelWorldConfig for MyMainWorld {
         })
     }
 
-    fn voxel_lookup_delegate(&self) -> VoxelLookupDelegate<Self::MaterialIndex> {
-        Box::new(move |_chunk_pos, _lod, _previous| create_voxel_floor())
+    fn generator(&self) -> impl VoxelWorldGenerator<Self::MaterialIndex> {
+        generator_fn(|_key| create_voxel_floor())
     }
 
     fn chunk_meshing_delegate(
@@ -255,9 +255,8 @@ fn create_voxel_scene(mut voxel_world: VoxelWorld<MyMainWorld>) {
     voxel_world.set_voxel(IVec3::new(16, 2, 16), WorldVoxel::Solid(SNOWY_BRICK));
 }
 
-fn create_voxel_floor(
-) -> Box<dyn FnMut(IVec3, Option<WorldVoxel>) -> WorldVoxel + Send + Sync> {
-    Box::new(move |pos: IVec3, _previous| {
+fn create_voxel_floor() -> impl FnMut(IVec3) -> WorldVoxel + Send {
+    move |pos: IVec3| {
         if pos.x > 0
             && pos.z > 0
             && pos.x < FLOOR_SIZE as i32
@@ -271,7 +270,7 @@ fn create_voxel_floor(
         } else {
             WorldVoxel::Unset
         }
-    })
+    }
 }
 
 fn update_cursor_cube(

@@ -1,4 +1,7 @@
-//! Dislodged fragments: the voxels an edit cuts off from the rest of a grid.
+//! Dislodged fragments
+//!
+//! This module finds dislodged fragments: the voxels an edit cuts off from
+//! the rest of a grid.
 //!
 //! An edit that clears a voxel, or sets it to a material that doesn't carry,
 //! can leave the solids around it with nothing holding them to the rest of
@@ -17,6 +20,12 @@
 //! chunks and the world's voxel lookup, and reads its
 //! [`FragmentDetection`] settings as it starts. Applied edit deltas, forgets
 //! and regenerating chunks start no check.
+//!
+//! A voxel the check can't read, because the generator of the world has no
+//! data for it yet and no chunk is published there, counts as carrying. So a
+//! piece held up through such voxels never falls for want of data. The check
+//! reruns only when edit stamps move, not when the data arrives, so such a
+//! piece stays up until a later edit beside it reruns the check.
 //!
 //! With `sub_grids`, a check runs in each grid a commit cut, the world and
 //! each sub-grid apart. Only connections within one grid count, so a
@@ -181,8 +190,12 @@ pub struct FragmentDislodged<C: VoxelWorldConfig> {
     /// `voxel_world.lift(f.grid, f.min, f.max, |p, _| f.contains(p))`, whose
     /// [`Lifted`](crate::prelude::Lifted) follows when its handover lands.
     ///
-    /// `None` with `auto_lift` off, and where the lift found no solid voxel
-    /// left to lift.
+    /// `None` in these cases:
+    ///
+    /// - `auto_lift` is off.
+    /// - The lift found no solid voxel left to lift.
+    /// - The box around the fragment takes in a voxel that isn't loaded, so
+    ///   the lift refused with [`LiftError::NotLoaded`](crate::prelude::LiftError::NotLoaded).
     #[cfg(feature = "sub_grids")]
     pub lifted: Option<Entity>,
     /// The fragment's voxel positions, sorted by `check::position_order`.

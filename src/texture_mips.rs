@@ -109,6 +109,29 @@ pub(crate) fn with_mips(
     Ok(image)
 }
 
+/// Returns the 8-bit sRGB RGBA `texels` of a square image `side` texels
+/// wide, scaled down to `to` texels wide, which divides `side`. Each texel
+/// averages the block of texels it covers, colours weighted by alpha, as
+/// mips average.
+pub(crate) fn scaled_down(texels: &[u8], side: usize, to: usize) -> Vec<u8> {
+    let block = side / to;
+    let mut out = Vec::with_capacity(to * to * 4);
+    for y in 0..to {
+        for x in 0..to {
+            let covered = (0..block).flat_map(|dy| {
+                let row = (y * block + dy) * side + x * block;
+                texels[row * 4..(row + block) * 4]
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|texel| decode(texel, true))
+            });
+            out.extend_from_slice(&encode(average(covered), true));
+        }
+    }
+    out
+}
+
 /// Returns the level below `level`, half as wide and half as high, by the
 /// kind of a cutout layer, or by averages for any other layer.
 ///

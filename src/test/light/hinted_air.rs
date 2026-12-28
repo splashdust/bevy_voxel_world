@@ -3,6 +3,7 @@
 
 use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 
 use bevy::ecs::system::RunSystemOnce;
 use bevy::prelude::*;
@@ -11,6 +12,7 @@ use super::edits::{set_voxels, settle};
 use super::reference::Reference;
 use super::sky_light::sky_light;
 use super::voxel_light::{app, light_at, Hints, Hold, LampWorld, LAMP, STONE};
+use crate::light::LightSettings;
 use crate::prelude::*;
 
 /// Where a world's fill hints say a chunk position is air.
@@ -27,7 +29,7 @@ const HINTINGS: [Hinting; 2] = [Hinting::AboveHighestSolid, Hinting::EveryAllAir
 /// Stone below y = 0, and an island of stone filling the chunk position
 /// (2, 1, 0) from y = 32 to 40, so its underside lies on a chunk boundary
 /// over a chunk position of air.
-fn island(p: IVec3) -> WorldVoxel {
+pub(super) fn island(p: IVec3) -> WorldVoxel {
     let island =
         (64..96).contains(&p.x) && (32..40).contains(&p.y) && (0..32).contains(&p.z);
     if p.y < 0 || island {
@@ -71,7 +73,7 @@ fn island_world(hinting: Hinting) -> LampWorld {
 
 /// The reference light, sky and voxel, of [`island`] around the chunk
 /// positions it's checked in.
-fn island_reference() -> &'static (Reference, Reference) {
+pub(super) fn island_reference() -> &'static (Reference, Reference) {
     static REFERENCE: OnceLock<(Reference, Reference)> = OnceLock::new();
     REFERENCE.get_or_init(|| {
         let margin = IVec3::splat(31);
@@ -132,7 +134,7 @@ fn assert_no_brighter(
 
 /// Fails unless every voxel of the chunk positions `chunks` reads the light of
 /// `reference` through `light_at`.
-fn assert_light_matches(
+pub(super) fn assert_light_matches(
     app: &mut App,
     chunks: &[IVec3],
     reference: &(Reference, Reference),
@@ -155,7 +157,7 @@ fn assert_light_matches(
 }
 
 /// Under the island, beside it and in the hinted air around it.
-const AROUND_ISLAND: [IVec3; 4] = [
+pub(super) const AROUND_ISLAND: [IVec3; 4] = [
     IVec3::new(2, 0, 0),
     IVec3::new(1, 1, 0),
     IVec3::new(2, 1, 0),
@@ -555,16 +557,7 @@ fn a_ripple_into_hinted_air_passes_on_to_the_chunks_beyond_it() {
     // Stone around the lamp, which relights the lamp's chunk alone. Its
     // ripple into the air beside it is the only way the change reaches the
     // chunk past that air.
-    let walled: Vec<(IVec3, WorldVoxel)> = [
-        IVec3::X,
-        IVec3::NEG_X,
-        IVec3::Y,
-        IVec3::NEG_Y,
-        IVec3::Z,
-        IVec3::NEG_Z,
-    ]
-    .map(|step| (LAMP_PAST_AIR + step, WorldVoxel::Solid(STONE)))
-    .to_vec();
+    let walled = walled_lamp();
     let dark = past_air_reference(&walled);
     assert!(
         wrong_past_air(&mut app, &dark) > 0,
@@ -583,6 +576,62 @@ fn a_ripple_into_hinted_air_passes_on_to_the_chunks_beyond_it() {
     set_voxels(&mut app, &open);
     settle(&mut app, "light to settle with the wall gone");
     assert_eq!(wrong_past_air(&mut app, &lit), 0, "with the wall gone");
+}
+
+#[test]
+fn a_chunk_arriving_in_hinted_air_before_a_ripple_through_it_passes_the_ripple_on() {
+    let mut app = app(past_air_world());
+    // Relights run on the main thread, where a relight budget of zero holds
+    // back every relight while chunk tasks go on.
+    app.world_mut()
+        .resource_mut::<LightSettings<LampWorld>>()
+        .main_thread = true;
+    settle(&mut app, "the world to stream in");
+    let beside = [LAMP_CHUNK + IVec3::X, LAMP_CHUNK + IVec3::Y];
+    assert!(!beside.iter().any(|chunk| spawned_at(&mut app, *chunk)));
+    let budget = relight_budget(&mut app, Duration::ZERO);
+
+    // An edit makes the fill hints around its chunk untrusted, so the hinted
+    // air beside the chunk of the lamp spawns. Those chunks arrive with the
+    // light of the walled lamp before the relight of the lamp chunk starts.
+    let walled = walled_lamp();
+    set_voxels(&mut app, &walled);
+    super::super::update_until(&mut app, "the air beside the lamp to arrive", |app| {
+        beside.iter().all(|chunk| {
+            super::super::chunk_status::<LampWorld>(app, *chunk)
+                == Some(ChunkStatus::Ready)
+        })
+    });
+
+    relight_budget(&mut app, budget);
+    settle(&mut app, "light to settle with the lamp walled in");
+    assert_eq!(
+        wrong_past_air(&mut app, &past_air_reference(&walled)),
+        0,
+        "with the lamp walled in"
+    );
+}
+
+/// Returns stone on the six sides of the lamp of [`lamp_past_air`], which
+/// keeps the light of the lamp inside [`LAMP_CHUNK`].
+fn walled_lamp() -> Vec<(IVec3, WorldVoxel)> {
+    [
+        IVec3::X,
+        IVec3::NEG_X,
+        IVec3::Y,
+        IVec3::NEG_Y,
+        IVec3::Z,
+        IVec3::NEG_Z,
+    ]
+    .map(|step| (LAMP_PAST_AIR + step, WorldVoxel::Solid(STONE)))
+    .to_vec()
+}
+
+/// Sets how long relights on the main thread may take each frame, and
+/// returns the budget it replaces.
+fn relight_budget(app: &mut App, budget: Duration) -> Duration {
+    let mut settings = app.world_mut().resource_mut::<LightSettings<LampWorld>>();
+    std::mem::replace(&mut settings.config.wasm_relight_budget, budget)
 }
 
 #[test]

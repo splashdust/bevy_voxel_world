@@ -87,8 +87,9 @@ const FLOOR: f64 = 16.0;
 
 /// The voxel world, whose terrain comes from `seed`.
 ///
-/// The voxel lookup delegate is fetched from this config each time a chunk
-/// task starts, so a new seed reaches every chunk generated after it changes.
+/// The world builds its generator from the config once, when it starts. So
+/// a new seed reaches the world through `set_generator`, with a generator
+/// built from the config again after the seed changes.
 #[derive(Resource, Clone)]
 struct SaveLoadWorld {
     seed: u32,
@@ -108,20 +109,18 @@ impl VoxelWorldConfig for SaveLoadWorld {
         32
     }
 
-    fn voxel_lookup_delegate(&self) -> VoxelLookupDelegate<Self::MaterialIndex> {
-        let seed = self.seed;
-        Box::new(move |_chunk_pos, _lod, _previous| terrain(seed))
-    }
-
     // Below y = 0 everything is solid, and the hills end below y = 64.
-    fn chunk_fill_hint(&self, key: ChunkKey) -> FillHint {
-        if key.position.y + key.extent() <= 0 {
-            FillHint::Uniform(WorldVoxel::Solid(GRASS))
-        } else if key.position.y >= 2 {
-            FillHint::Uniform(WorldVoxel::Air)
-        } else {
-            FillHint::Unknown
-        }
+    fn generator(&self) -> impl VoxelWorldGenerator<Self::MaterialIndex> {
+        let seed = self.seed;
+        generator_fn(move |_key| terrain(seed)).with_fill_hint(|key| {
+            if key.position.y + key.extent() <= 0 {
+                FillHint::Uniform(WorldVoxel::Solid(GRASS))
+            } else if key.position.y >= 2 {
+                FillHint::Uniform(WorldVoxel::Air)
+            } else {
+                FillHint::Unknown
+            }
+        })
     }
 
     fn texture_index_mapper(&self) -> Arc<dyn Fn(u8) -> [u32; 3] + Send + Sync> {
@@ -428,8 +427,8 @@ fn load_at_startup(
 }
 
 /// Reads the save and loads it into the world in the order the module docs
-/// give. It regenerates the chunks only when the seed changes; forgetting
-/// already regenerates the chunks that showed an edit.
+/// give. It hands the world a new generator only when the seed changes;
+/// forgetting already regenerates the chunks that showed an edit.
 ///
 /// A piece lifted from another piece moves under it with commands that
 /// replace the root parent `spawn_sub_grid` gives it. The commands of a
@@ -508,7 +507,7 @@ fn load(
     pieces.next_id.0 = loaded.keys().max().map_or(0, |id| id + 1);
 
     if seed_changed {
-        voxel_world.regenerate_chunks();
+        voxel_world.set_generator(config.generator());
     }
     state.report(format!(
         "Loaded {world_chunks} chunks and {piece_count} pieces, seed {}",
@@ -649,7 +648,7 @@ fn keys(
         config.seed = rand::random();
         voxel_world.forget_edits();
         pieces.despawn_all();
-        voxel_world.regenerate_chunks();
+        voxel_world.set_generator(config.generator());
         state.saved.clear();
         state.unsaved.clear();
         state.new_world = true;
@@ -895,10 +894,9 @@ fn setup(mut commands: Commands) {
     ));
 }
 
-/// Low hills from `seed` on flat ground, grass with snow on the tops.
-fn terrain(
-    seed: u32,
-) -> Box<dyn FnMut(IVec3, Option<WorldVoxel>) -> WorldVoxel + Send + Sync> {
+/// Returns low hills from `seed` on flat ground, grass with snow on the
+/// tops.
+fn terrain(seed: u32) -> impl FnMut(IVec3) -> WorldVoxel + Send {
     let mut noise = HybridMulti::<Perlin>::new(seed);
     noise.octaves = 4;
     noise.frequency = 1.1;
@@ -908,7 +906,7 @@ fn terrain(
     // The height only depends on x and z, so cache it per column.
     let mut heights = HashMap::<(i32, i32), f64>::new();
 
-    Box::new(move |pos: IVec3, _previous| {
+    move |pos: IVec3| {
         if pos.y < 0 {
             return WorldVoxel::Solid(GRASS);
         }
@@ -927,5 +925,5 @@ fn terrain(
         } else {
             WorldVoxel::Solid(GRASS)
         }
-    })
+    }
 }

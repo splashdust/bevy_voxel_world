@@ -36,7 +36,7 @@ fn ground(position: IVec3) -> WorldVoxel {
 struct HullWorld {
     voxels: fn(IVec3) -> WorldVoxel,
     glass: Option<Translucency>,
-    look: TranslucentLook,
+    rendering: MaterialRenderSettings,
     slow: bool,
 }
 
@@ -45,7 +45,7 @@ impl Default for HullWorld {
         Self {
             voxels: ground,
             glass: Some(Translucency::blended()),
-            look: TranslucentLook::default(),
+            rendering: MaterialRenderSettings::default(),
             slow: false,
         }
     }
@@ -75,9 +75,9 @@ impl VoxelWorldConfig for HullWorld {
         }
     }
 
-    fn voxel_lookup_delegate(&self) -> VoxelLookupDelegate<Self::MaterialIndex> {
+    fn generator(&self) -> impl VoxelWorldGenerator<Self::MaterialIndex> {
         let voxels = self.voxels;
-        Box::new(move |_, _, _| Box::new(move |position, _| voxels(position)))
+        generator_fn(move |_key| voxels)
     }
 
     fn translucent_materials(&self) -> Vec<(u8, Translucency)> {
@@ -89,8 +89,8 @@ impl VoxelWorldConfig for HullWorld {
         materials
     }
 
-    fn translucent_look(&self) -> TranslucentLook {
-        self.look.clone()
+    fn material_render_settings(&self) -> MaterialRenderSettings {
+        self.rendering.clone()
     }
 }
 
@@ -379,7 +379,7 @@ fn a_moving_sub_grid_marks_mesh_changed_on_its_blended_children_only() {
 #[test]
 fn a_moving_sub_grid_marks_nothing_under_the_fixed_order() {
     let (mut app, sub_grid) = moving_windscreen(HullWorld {
-        look: TranslucentLook {
+        rendering: MaterialRenderSettings {
             blended_order: BlendedOrder::Fixed,
             ..default()
         },
@@ -406,7 +406,7 @@ fn a_moving_sub_grid_marks_nothing_under_the_fixed_order() {
 fn a_moving_sub_grid_marks_its_blended_children_under_oit_on_a_device_that_cant_run_it() {
     // A headless app has no render device, so blended faces sort.
     let (mut app, sub_grid) = moving_windscreen(HullWorld {
-        look: TranslucentLook {
+        rendering: MaterialRenderSettings {
             blended_order: BlendedOrder::OrderIndependent,
             ..default()
         },

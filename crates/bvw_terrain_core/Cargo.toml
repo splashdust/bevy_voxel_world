@@ -1,0 +1,54 @@
+[package]
+name = "bvw_terrain_core"
+description = "The terrain of bevy_voxel_world: its settings and everything that decides its voxels, with no Bevy dependency"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.97.1"
+authors = ["Joacim Magnusson <joacim@isogram.se>"]
+license = "MIT OR Apache-2.0"
+homepage = "https://github.com/splashdust/bevy_voxel_world"
+repository = "https://github.com/splashdust/bevy_voxel_world"
+keywords = ["bevy", "gamedev", "voxels", "terrain"]
+categories = ["game-development"]
+
+[package.metadata.docs.rs]
+all-features = true
+
+[features]
+# `precompute`: the terrain precompute, which turns settings and painted maps
+# into precomputed columns. A game that only reads world files leaves it off.
+precompute = ["dep:blake3"]
+
+[dependencies]
+# The terrain precompute hashes what each of its stages reads, so a run
+# from a previous result can tell what changed. `no_neon` keeps it to Rust
+# on aarch64-unknown-linux-musl, as the dev-dependency below says.
+blake3 = { version = "1.8.7", default-features = false, features = ["no_neon"], optional = true }
+# The material table the settings name materials from, and the JSON part
+# encoder their part is written with.
+bvw_world_file = { version = "0.1.0", path = "../bvw_world_file" }
+# The vectors of `bvw_world_file`'s keys and planes, which the terrain
+# precompute's parts are made of: the version `bvw_world_file` uses.
+glam = "0.33.12"
+# `float_roundtrip` reads every number as exactly the value its text names,
+# so settings written back hold the bits they were read with.
+serde_json = { version = "1.0.154", default-features = false, features = ["std", "float_roundtrip"] }
+uuid = { version = "1.28.0", default-features = false, features = ["std"] }
+
+[dev-dependencies]
+# The golden fixtures hash the bits of values with blake3. Its NEON code is
+# C, which test-targets.sh can't build for aarch64-unknown-linux-musl, where
+# it links with rust-lld alone, so `no_neon` keeps blake3 to Rust there. It
+# changes no hash, and nothing on any other target.
+blake3 = { version = "1.8.7", default-features = false, features = ["no_neon"] }
+
+# libtest's #[test] doesn't run on wasm32-unknown-unknown: there the tests
+# run in Node through wasm-bindgen-test, as test-targets.sh does it.
+[target.'cfg(target_arch = "wasm32")'.dev-dependencies]
+js-sys = "0.3"
+wasm-bindgen-test = "0.3.79"
+
+[[bench]]
+name = "precompute"
+harness = false
+required-features = ["precompute"]

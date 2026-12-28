@@ -168,6 +168,7 @@ use crate::chunk::{ChunkData, ChunkKey, CHUNK_SIZE_U};
 use crate::chunk_lifecycle::{ChunkState, ChunkStateOf};
 use crate::chunk_map::ChunkMap;
 use crate::configuration::VoxelWorldConfig;
+use crate::generator::{ChunkAnswer, SharedGenerator, WorldGenerator};
 use crate::grid::GridKey;
 use crate::pool_budget::{first_in_start_order, JobKind, PoolBudget};
 use crate::voxel_edits::VoxelEdits;
@@ -360,13 +361,19 @@ pub(crate) struct LightWork<C: VoxelWorldConfig> {
     coarse_landing: Vec<(ChunkKey, Entity, CoarseSolved<C::MaterialIndex>)>,
     /// Each coarse chunk whose light has landed.
     coarse: HashMap<Entity, LandedCoarse<C::MaterialIndex>>,
-    /// Coarse chunks whose light landed under other settings than those of
-    /// the world, waiting to be solved again: see
+    /// Coarse chunks waiting to be solved again: those whose light landed
+    /// under other settings than those of the world, see
     /// [`solve_coarse_again`](Self::solve_coarse_again) and
-    /// [`solve_coarse_holding`](Self::solve_coarse_holding).
+    /// [`solve_coarse_holding`](Self::solve_coarse_holding), and those that
+    /// [`wake_coarse`](Self::wake_coarse) woke.
     coarse_queue: Vec<(ChunkKey, Entity)>,
     /// Coarse chunks being solved again on the task pool.
     coarse_running: Vec<CoarseRunning<C::MaterialIndex>>,
+    /// Coarse chunks whose walk met keys the generator had no voxels for,
+    /// with the positions of those keys. The keys are at the LOD level of the
+    /// chunk. Each chunk solves again once the generator has them all: see
+    /// [`wake_coarse`](Self::wake_coarse).
+    coarse_waiting: Vec<(ChunkKey, Entity, Vec<IVec3>)>,
     /// The version the next light to land gets.
     clock: u64,
     /// Main-thread time spent this frame, in nanoseconds.
@@ -420,6 +427,7 @@ impl<C: VoxelWorldConfig> Default for LightWork<C> {
             coarse: HashMap::new(),
             coarse_queue: Vec::new(),
             coarse_running: Vec::new(),
+            coarse_waiting: Vec::new(),
             clock: 0,
             frame_nanos: 0,
             edit_nanos: 0,
@@ -558,9 +566,59 @@ impl<C: VoxelWorldConfig> LightWork<C> {
         }
     }
 
-    /// Drops the light waiting to land for the coarse chunk `entity`, and
-    /// its solve queued or running.
+    /// Returns whether a coarse chunk waits for the generator to have the
+    /// voxels its walk couldn't read.
+    pub fn coarse_waits_for_data(&self) -> bool {
+        !self.coarse_waiting.is_empty()
+    }
+
+    /// Returns the keys that coarse chunks wait for the voxels of, in the
+    /// order the chunks started waiting. Each key is at the LOD level of the
+    /// chunk waiting for it.
+    pub fn coarse_wanted(&self) -> impl Iterator<Item = ChunkKey> + '_ {
+        self.coarse_waiting.iter().flat_map(|(key, _, missing)| {
+            missing
+                .iter()
+                .map(move |position| ChunkKey::new(*position, key.lod_level))
+        })
+    }
+
+    /// Queues each waiting coarse chunk to solve again once `generator` has
+    /// the voxels of every key its walk couldn't read.
+    ///
+    /// It asks `generator` about the keys of each chunk in turn, at the LOD
+    /// level of the chunk, and stops at the first one still answered
+    /// `NotYet`. So it costs at most one `NotYet` answer for each waiting
+    /// chunk each frame.
+    fn wake_coarse(&mut self, generator: &SharedGenerator<C::MaterialIndex>) {
+        let mut woken = Vec::new();
+        self.coarse_waiting.retain_mut(|(key, entity, missing)| {
+            while let Some(&position) = missing.last() {
+                let wanted = ChunkKey::new(position, key.lod_level);
+                if matches!(generator.chunk(wanted), ChunkAnswer::NotYet) {
+                    return true;
+                }
+                missing.pop();
+            }
+            woken.push((*key, *entity));
+            false
+        });
+        for (key, entity) in woken {
+            if !self
+                .coarse_queue
+                .iter()
+                .any(|(_, queued)| *queued == entity)
+            {
+                self.coarse_queue.push((key, entity));
+            }
+        }
+    }
+
+    /// Drops the light waiting to land for the coarse chunk `entity`, its
+    /// solve queued or running, and its wait for data.
     fn drop_coarse_work(&mut self, entity: Entity) {
+        self.coarse_waiting
+            .retain(|(_, waiting, _)| *waiting != entity);
         self.coarse_landing.retain(|(_, held, _)| *held != entity);
         self.coarse_queue.retain(|(_, queued)| *queued != entity);
         self.coarse_running
@@ -576,7 +634,7 @@ impl<C: VoxelWorldConfig> LightWork<C> {
         cap: usize,
         chunk_map: &ChunkMap<C, C::MaterialIndex>,
         edits: &VoxelEdits<C, C::MaterialIndex>,
-        world: &C,
+        generator: &SharedGenerator<C::MaterialIndex>,
     ) {
         let count = budget
             .slots(JobKind::Relight, cap)
@@ -586,14 +644,12 @@ impl<C: VoxelWorldConfig> LightWork<C> {
             let Some(data) = chunk_map.get_read_lock().get(&key).cloned() else {
                 continue;
             };
-            let delegate = world.voxel_lookup_delegate();
             let Some(TaskLight::Coarse(task)) = settings.task_for(
                 GridKey::world(key),
                 entity,
                 data.data_shape,
-                world,
                 edits,
-                Some(delegate),
+                Some(generator.clone()),
                 false,
             ) else {
                 continue;
@@ -1233,7 +1289,10 @@ impl<C: VoxelWorldConfig> LightWork<C> {
                             None => arrived = true,
                         }
                     }
-                    view.air.remove(&key);
+                    // A chunk arriving in hinted air may already hold the light
+                    // of a change whose ripple through the air hasn't landed,
+                    // so it ripples to every face: see the `hinted` module.
+                    let in_air = view.air.remove(&key).is_some();
                     if changed_across_air(&view, key, &solved.read)
                         || inputs_replaced(&view, key, &solved.read)
                     {
@@ -1242,11 +1301,13 @@ impl<C: VoxelWorldConfig> LightWork<C> {
                     for face in Face::ALL.into_iter().filter(|_| passes_light_on(key)) {
                         let beside = key + face.offset();
                         if view.is_air(beside) {
-                            if passes_into_air(
-                                &solved.light,
-                                &view.air[&beside].inputs,
-                                face,
-                            ) {
+                            if in_air
+                                || passes_into_air(
+                                    &solved.light,
+                                    &view.air[&beside].inputs,
+                                    face,
+                                )
+                            {
                                 passes.push(beside);
                             }
                             continue;
@@ -1283,7 +1344,7 @@ impl<C: VoxelWorldConfig> LightWork<C> {
                         let rippled = old
                             .as_ref()
                             .is_some_and(|old| old.faces.differs_at(&solved.faces, face));
-                        if reaches || rippled {
+                        if reaches || rippled || in_air {
                             triggers.push(key + face.offset());
                         }
                     }
@@ -1769,13 +1830,13 @@ impl<C: VoxelWorldConfig> Relights<C> {
         mut removed: RemovedComponents<ChunkStateOf<C>>,
         mut work: ResMut<LightWork<C>>,
         settings: Res<LightSettings<C>>,
-        world: Res<C>,
+        generator: Res<WorldGenerator<C>>,
         mut route: Option<ResMut<LightRoute<C>>>,
         mut probes: Option<ResMut<SkyProbes<C>>>,
     ) {
         for entity in removed.read() {
             let left = work.forget(entity, &settings.view, |position| {
-                hinted::is_hinted_air(world.as_ref(), position)
+                hinted::is_hinted_air(generator.generator.as_ref(), position)
             });
             if let Some(route) = route.as_mut() {
                 route.forget(entity);
@@ -1861,7 +1922,7 @@ impl<C: VoxelWorldConfig> Relights<C> {
         device: Option<Res<RenderDevice>>,
         mut probes: Option<ResMut<SkyProbes<C>>>,
         edits: Res<VoxelEdits<C, C::MaterialIndex>>,
-        configuration: Res<C>,
+        generator: Res<WorldGenerator<C>>,
         chunk_map: Res<ChunkMap<C, C::MaterialIndex>>,
         #[cfg(feature = "sub_grids")] sub_grids: Option<
             Res<crate::sub_grid::SubGrids<C>>,
@@ -1896,9 +1957,17 @@ impl<C: VoxelWorldConfig> Relights<C> {
         }
         // Coarse chunks' light lands whole every frame: it relights nothing
         // and costs a few map writes.
-        for (key, entity, solved) in std::mem::take(&mut work.coarse_landing) {
+        for (key, entity, mut solved) in std::mem::take(&mut work.coarse_landing) {
             if chunks.get(entity).is_err() {
                 continue;
+            }
+            // The light that lands replaces the light the chunk waited to
+            // solve again.
+            work.coarse_waiting
+                .retain(|(_, waiting, _)| *waiting != entity);
+            let missing = std::mem::take(&mut solved.missing);
+            if !missing.is_empty() {
+                work.coarse_waiting.push((key, entity, missing));
             }
             let (sky, voxel) = solved.levels;
             let levels = LightLevels::of_steps(sky, voxel, solved.precision)
@@ -2051,7 +2120,7 @@ impl<C: VoxelWorldConfig> Relights<C> {
                                 padding,
                                 record,
                                 &edits,
-                                &configuration,
+                                &generator.generator,
                             )
                         }
                         _ => ColumnAnswer::none(),
@@ -2080,7 +2149,7 @@ impl<C: VoxelWorldConfig> Relights<C> {
                         &mut landing.solved,
                         record,
                         &edits,
-                        &configuration,
+                        &generator.generator,
                         &settings.view,
                     );
                 }
@@ -2253,9 +2322,12 @@ impl<C: VoxelWorldConfig> Relights<C> {
     }
 
     /// Starts relights for the chunks a settings change marked, nearest a
-    /// camera first, then solves of the coarse chunks it queued, with the
-    /// room in the world's [`PoolBudget`] that chunk tasks leave. Then counts
-    /// this frame's main-thread time.
+    /// camera first, then solves of the coarse chunks queued to solve again,
+    /// with the room that chunk tasks leave in the [`PoolBudget`] of the
+    /// world. Then counts the main-thread time of this frame.
+    ///
+    /// A coarse chunk is queued to solve again after a change of settings,
+    /// or once the generator has the voxels its walk waited for.
     #[allow(clippy::too_many_arguments)]
     pub fn start_settings(
         mut work: ResMut<LightWork<C>>,
@@ -2264,6 +2336,7 @@ impl<C: VoxelWorldConfig> Relights<C> {
         states: Query<&ChunkStateOf<C>>,
         cameras: Query<&GlobalTransform, With<VoxelWorldCamera<C>>>,
         configuration: Res<C>,
+        generator: Res<WorldGenerator<C>>,
         chunk_map: Res<ChunkMap<C, C::MaterialIndex>>,
         edits: Res<VoxelEdits<C, C::MaterialIndex>>,
         #[cfg(feature = "sub_grids")] sub_grids: Option<
@@ -2295,6 +2368,11 @@ impl<C: VoxelWorldConfig> Relights<C> {
             );
             work.add_frame_time(started);
         }
+        if !work.coarse_waiting.is_empty() {
+            let started = Instant::now();
+            work.wake_coarse(&generator.generator);
+            work.add_frame_time(started);
+        }
         if !work.coarse_queue.is_empty() {
             let started = Instant::now();
             let cap = configuration.max_active_chunk_threads();
@@ -2304,7 +2382,7 @@ impl<C: VoxelWorldConfig> Relights<C> {
                 cap,
                 &chunk_map,
                 &edits,
-                &configuration,
+                &generator.generator,
             );
             work.add_frame_time(started);
         }

@@ -1,8 +1,9 @@
 [package]
 name = "bevy_voxel_world"
 description = "A voxel world plugin for Bevy"
-version = "0.20.0"
+version = "0.21.0"
 edition = "2021"
+rust-version = "1.97.1"
 authors = ["Joacim Magnusson <joacim@isogram.se>"]
 license = "MIT OR Apache-2.0"
 homepage = "https://github.com/splashdust/bevy_voxel_world"
@@ -12,6 +13,9 @@ readme = "README.md"
 exclude = ["/.github/", "/assets/", "/examples/", "/website/"]
 keywords = ["bevy", "gamedev", "voxelengine", "voxels"]
 categories = ["game-development", "graphics"]
+
+[workspace]
+members = ["crates/*"]
 
 [package.metadata.docs.rs]
 all-features = true
@@ -31,6 +35,8 @@ serde = ["dep:serde"]
 sub_grids = []
 # Dislodged fragments: finding the voxels an edit cuts off from the rest of a grid.
 dislodged_fragments = []
+# World files: authored voxels, materials and markers, read from a directory and streamed by region.
+world_file = ["dep:bvw_world_file", "bvw_world_file/serde", "dep:serde", "dep:serde_json"]
 
 [[example]]
 name = "fast_traversal_ray"
@@ -109,8 +115,14 @@ required-features = ["sub_grids", "dislodged_fragments", "light_propagation"]
 name = "save_load"
 path = "examples/save_load.rs"
 required-features = ["serde", "sub_grids"]
-# Its tests check the save file's envelope and its sub-grid records.
+# `cargo test` builds it too, so that it keeps compiling. It has no tests of
+# its own.
 test = true
+
+[[example]]
+name = "world_file"
+path = "examples/world_file.rs"
+required-features = ["world_file", "serde"]
 
 # Pixel checks that need a GPU, run by hand: see the file's docs.
 [[test]]
@@ -119,13 +131,27 @@ harness = false
 test = false
 required-features = ["light_propagation"]
 
+# A world file loaded through Bevy's file asset source.
+[[test]]
+name = "world_file"
+required-features = ["world_file"]
+
 [[test]]
 name = "translucency_render"
 harness = false
 test = false
 
+[[test]]
+name = "blended_order_render"
+harness = false
+test = false
+
 [[bench]]
 name = "chunk_lifecycle"
+harness = false
+
+[[bench]]
+name = "streaming_policy"
 harness = false
 
 [[bench]]
@@ -143,11 +169,16 @@ bevy = { version = "0.20", default-features = false, features = [
   "bevy_gizmos",
   "png",
 ] }
+# The world file format, read under `world_file`.
+bvw_world_file = { version = "0.1.0", path = "crates/bvw_world_file", optional = true }
 futures-lite = "2.6.1"
 hashbrown = "0.17.1"
 ndshape = "0.3.0"
 rand = "0.10.1"
 serde = { version = "1.0.228", features = ["derive"], optional = true }
+serde_json = { version = "1.0.140", default-features = false, features = [
+  "std",
+], optional = true }
 weak-table = { version = "0.4.0", features = ["ahash"] }
 
 # The browser needs a getrandom backend enabled for each version in use: rand
@@ -178,6 +209,10 @@ bevy = { version = "0.20", default-features = false, features = [
 ] }
 bevy_panorbit_camera = { version = "0.36.0" }
 libc = "0.2"
+# The from-scratch builder and the fixtures, for the world-file tests.
+bvw_world_file = { version = "0.1.0", path = "crates/bvw_world_file", features = [
+  "test_support",
+] }
 # Formats for edit deltas in tests and examples: the crate imposes none.
 lz4_flex = "0.14"
 noise = { version = "0.9.0" }

@@ -9,10 +9,14 @@
 //! one at a time. A position with no answer yet reads as open sky meanwhile.
 //!
 //! An answer stays while its position stays in the tag map, and goes once
-//! the position leaves. Answers are stale whenever `light_at`'s walk cache
-//! empties, at any voxel edit of the world, a `reset_light` or a change of
-//! light settings: each position walks again, and keeps showing its old
-//! answer until the new one lands.
+//! the position leaves. Answers are stale whenever the walk cache of
+//! `light_at` empties, at any voxel edit of the world, a light reset or a
+//! change of light settings: each position walks again, and keeps showing
+//! its old answer until the new one lands.
+//!
+//! A walk that reaches voxels the generator doesn't have yet answers with
+//! the direct sky the rows below them leave, and its position walks again,
+//! once a frame at most, until a walk reads the whole column.
 
 use bevy::platform::collections::{HashMap, HashSet};
 use bevy::prelude::*;
@@ -29,6 +33,10 @@ pub(crate) struct ColumnSky {
     pub sky: u8,
     pub color: u16,
     pub precision: LightPrecision,
+    /// Whether the walk read the whole column. A walk that reached voxels
+    /// the generator doesn't have yet leaves its position unsettled, and the
+    /// position walks again until a walk settles it.
+    pub settled: bool,
 }
 
 /// The voxel whose column the walk of the chunk position `position` reads:
@@ -113,10 +121,16 @@ impl HintedColumns {
     }
 
     /// Takes the answers of finished walks of the positions `holds` accepts,
-    /// pushing each position whose answer changed onto `changed`. A walk
-    /// started before the walk cache's generation moved still gives its
-    /// answer, and its position walks again. Returns how many walks
-    /// finished.
+    /// pushing each position whose answer changed onto `changed`. Returns
+    /// how many walks finished.
+    ///
+    /// Two kinds of answer still land, and their position walks again:
+    ///
+    /// - the answer of a walk started before the generation of the walk
+    ///   cache moved;
+    /// - an unsettled answer, which waits for voxels the generator doesn't
+    ///   have yet. No change of the walk cache tells when they arrive, so
+    ///   the position walks again until the generator has them.
     pub fn collect(
         &mut self,
         holds: impl Fn(IVec3) -> bool,
@@ -137,7 +151,7 @@ impl HintedColumns {
             if !holds(walk.position) {
                 continue;
             }
-            if walk.generation != self.generation {
+            if walk.generation != self.generation || !sky.settled {
                 self.wanted.insert(walk.position);
             }
             if self.answers.insert(walk.position, sky) != Some(sky) {

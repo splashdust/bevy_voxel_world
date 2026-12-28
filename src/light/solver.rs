@@ -127,7 +127,8 @@ use super::fill::{FillCells, CELL};
 use super::filter::{hand_off_rounds, FilterTable, Pass};
 use super::inputs::{EmissiveVoxel, LightInputs, Occupancy, Rescan};
 use super::kernel::{
-    LightBox, Plane, Row, Seed, TwoWords, Waiting, HAND_OFF, MAX_ONE_WORD_REACH,
+    hash_direct_faces, LightBox, Plane, Row, Seed, TwoWords, Waiting, HAND_OFF,
+    MAX_ONE_WORD_REACH,
 };
 use super::levels::{LevelScale, LightLevels};
 use super::sky::{ColumnAnswer, SkyFound, SkyWalk, WalkCounters};
@@ -313,6 +314,9 @@ pub(crate) struct LightTaskSettings<I> {
 /// Counts of light work in a world, for tests and benchmarks.
 #[derive(Default)]
 pub(crate) struct LightCounters {
+    /// The chunks solved since a benchmark or test asked to record them, or
+    /// `None` while nothing asks.
+    pub solved_keys: std::sync::Mutex<Option<Vec<GridKey>>>,
     /// Chunks whose voxels were scanned for emissive voxels.
     pub emissive_scans: AtomicU64,
     pub solves: AtomicU64,
@@ -585,7 +589,7 @@ pub(crate) struct LightTask<I> {
     pub edit_frame: u64,
 }
 
-impl<I: Copy + PartialEq> LightTask<I> {
+impl<I: Copy + PartialEq + 'static> LightTask<I> {
     /// Works out the chunk's column answer, scans its voxels and solves its
     /// light, reading the chunks around it from the world view. `chunk` must be
     /// a level-0 chunk with the default data shape.
@@ -818,11 +822,7 @@ fn solve<I>(
             seeding.as_ref(),
             &settings.counters,
         ),
-        None => (
-            ChunkLevels::Uniform(0),
-            FaceHashes::uniform(0),
-            ChunkColor::White,
-        ),
+        None => (ChunkLevels::Uniform(0), [0; 6], ChunkColor::White),
     };
     let colors = settings.emission.is_colored().then_some(&settings.emission);
     let (voxel, voxel_faces, color, borders) = if colors.is_some() {
@@ -856,6 +856,9 @@ fn solve<I>(
     };
     let counters = &settings.counters;
     counters.solves.fetch_add(1, Ordering::Relaxed);
+    if let Some(keys) = counters.solved_keys.lock().unwrap().as_mut() {
+        keys.push(key);
+    }
     counters
         .solve_nanos
         .fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
@@ -956,7 +959,7 @@ pub(crate) fn solve_voxel(
     counters: &LightCounters,
 ) -> (ChunkLevels, [u64; 6]) {
     let centre = centre(neighbours);
-    let unlit = (ChunkLevels::Uniform(0), FaceHashes::uniform(0));
+    let unlit = (ChunkLevels::Uniform(0), [0; 6]);
     if !centre.opaque().has_open_voxel() {
         return unlit;
     }
@@ -1038,7 +1041,7 @@ pub(crate) fn solve_voxel_colors<I>(
     }
     let unlit = (
         ChunkLevels::Uniform(0),
-        FaceHashes::uniform(0),
+        [0; 6],
         ChunkColor::White,
         BorderLevels::default(),
     );
@@ -1292,11 +1295,7 @@ pub(crate) fn solve_sky(
 ) -> (ChunkLevels, [u64; 6], ChunkColor) {
     let centre = centre(neighbours);
     if !centre.opaque().has_open_voxel() {
-        return (
-            ChunkLevels::Uniform(0),
-            FaceHashes::uniform(0),
-            ChunkColor::White,
-        );
+        return (ChunkLevels::Uniform(0), [0; 6], ChunkColor::White);
     }
     let colored = direct.takes_colored_cells()
         || neighbours.iter().flatten().any(|inputs| {
@@ -1404,13 +1403,16 @@ fn sky_run(
             own[column] == !centre.opaque().column(column % CHUNK, column / CHUNK)
         });
         if all_direct {
-            let top = scale.precision().top();
-            return (ChunkLevels::Uniform(top), FaceHashes::uniform(top));
+            // The open voxels all have the same level, but a regenerated
+            // chunk can block different parts of a face at that level.
+            let mut faces = [0; 6];
+            hash_direct_faces(own, &mut faces);
+            return (ChunkLevels::Uniform(scale.precision().top()), faces);
         }
     }
     let seeds = fill.and_then(|seeding| Some((seeding.seeds.as_ref()?, seeding.took)));
     if direct.iter().all(Option::is_none) && later.is_empty() && seeds.is_none() {
-        return (ChunkLevels::Uniform(0), FaceHashes::uniform(0));
+        return (ChunkLevels::Uniform(0), [0; 6]);
     }
     let pass = |filter: &LightFilter| match component {
         Some(component) => Pass::of_component(filter, component, reach),
@@ -2138,6 +2140,34 @@ mod tests {
             sky: [!0; CHUNK],
             provisional: [0; CHUNK],
             filtered: None,
+        }
+    }
+
+    #[test]
+    fn blocking_direct_sky_on_a_face_changes_only_that_faces_hash() {
+        let solve = |occupancy| {
+            let centre = inputs(occupancy, Vec::new(), sky_columns());
+            let (levels, faces, _) = solve_sky(
+                &around(&[(IVec3::ZERO, centre)]),
+                Missing::Solid,
+                DirectSky::Columns,
+                &scale(),
+                LightShape::Round,
+                None,
+                &LightCounters::default(),
+            );
+            assert_eq!(levels, ChunkLevels::Uniform(15));
+            faces
+        };
+        let air = solve(Occupancy::Open);
+        // Every open voxel still gets direct sky, but light can no longer
+        // cross the bottom face at the new solid.
+        let mut floor = Occupancy::Open;
+        floor.set(3, 0, 3, true);
+        let blocked = solve(floor);
+        for face in Face::ALL {
+            let i = face as usize;
+            assert_eq!(air[i] != blocked[i], face == Face::NegY, "{face:?}");
         }
     }
 

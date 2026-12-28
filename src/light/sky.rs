@@ -1,10 +1,11 @@
-//! Direct sky: which columns of a chunk sky light falls into from above
+//! Direct sky
 //!
 //! This module works out the column answer of a chunk: the columns sky light
 //! enters at its top, and how much the light filters above the chunk drop it
 //! in each. A chunk task works its answer out with a [`SkyWalk`], from the
-//! fill hints, the [sky record](super::record) and the lookups of the world.
-//! [Sky probes](super::probe) settle what the task leaves open.
+//! fill hints, the [sky record](super::record) and the lookups of the
+//! generator of the world. [Sky probes](super::probe) settle what the task
+//! leaves open.
 //!
 //! A world picks its sky rule with [`Sky`](super::config::Sky). With a sky
 //! clearance of N chunks, sky light enters the top of a chunk in a column
@@ -60,12 +61,14 @@
 //!    holding voxel edits.
 //! 3. The sky record: what it holds for the positions above the chunk the
 //!    world has already seen, read when the task starts.
-//! 4. A walk upward a row at a time through the lookups of the world, over
-//!    the positions the hints and the record leave unknown, if the walk
+//! 4. A walk upward a row at a time through the lookups of the generator,
+//!    over the positions the hints and the record leave unknown, if the walk
 //!    budget can carry every open column through at least the height of one
 //!    chunk. Otherwise the task skips it. A walk can't count the filters of a
 //!    position the way the record does, so a position where it meets a
-//!    filter stays unknown.
+//!    filter stays unknown. The walk skips a position whose voxels the
+//!    generator doesn't have yet, so the columns it could block stay
+//!    unsettled.
 //!
 //! When the chunk lands, its answer is checked against the record again,
 //! which may have learned more meanwhile. Columns still unsettled then wait
@@ -77,9 +80,10 @@
 //! by the filters of the positions known so far. The answer of a chunk
 //! decides its direct sky, whatever the chunk above it shows.
 //!
-//! Sky light reads columns from the lookups of the world as well as from
-//! loaded chunks, so it needs a lookup to return the same voxel for a
-//! position every time it is asked.
+//! Sky light reads columns from the lookups of the generator of the world,
+//! as well as from loaded chunks, and remembers what it found in the sky
+//! record. So it relies on the generator following the determinism rule of
+//! `VoxelWorldGenerator`.
 //!
 //! # References
 //!
@@ -98,9 +102,11 @@ use bevy::prelude::*;
 
 use super::config::Sky;
 use super::filter::FilterTable;
+use super::lookups::level_0_lookup;
 use super::record::{ColumnFilters, Recorded};
 use crate::chunk::{ChunkData, FillType, CHUNK_SIZE_I, CHUNK_SIZE_U, PADDED_CHUNK_SIZE};
-use crate::configuration::{FillHint, VoxelLookupDelegate};
+use crate::configuration::FillHint;
+use crate::generator::SharedGenerator;
 
 const CHUNK: usize = CHUNK_SIZE_U as usize;
 const PADDED: usize = PADDED_CHUNK_SIZE as usize;
@@ -113,10 +119,6 @@ const PADDED: usize = PADDED_CHUNK_SIZE as usize;
 /// provisionally, which is right for them. Chunks under solid ground have
 /// only their padding row's gaps open, and a walk through the chunks above
 /// settles those.
-///
-/// Chosen at 11,000: streaming the sine terrain of the `chunk_lifecycle`
-/// benchmark in, 69 of 4,169 chunk tasks walked, at about 9,400 lookups and
-/// 84 µs each, about 1.4 µs per chunk task overall.
 pub(crate) const WALK_BUDGET: u32 = 11_000;
 
 /// One bit per column of a chunk, bit `z` of word `x`: 128 B.
@@ -369,7 +371,8 @@ pub(crate) struct SkyWalk<I> {
     /// The lowest positions of the window, those a walk can reach within its
     /// budget, lowest first.
     pub above: Vec<Above<I>>,
-    pub delegate: VoxelLookupDelegate<I>,
+    /// The generator of the world, whose lookups the walk reads.
+    pub generator: SharedGenerator<I>,
     /// What the main thread needs to check the answer when the chunk lands.
     pub found: SkyFound,
 }
@@ -391,6 +394,9 @@ pub(crate) struct SkyFound {
     pub own_edits: u64,
     /// The sky record's generation when the task started.
     pub generation: u64,
+    /// The positions above the chunk the walk found the generator doesn't
+    /// have the voxels of yet, lowest first.
+    pub missing: Vec<IVec3>,
 }
 
 /// How many positions above a chunk a walk can reach within its budget.
@@ -407,7 +413,7 @@ pub(crate) struct WalkCounters {
     pub lookups: AtomicU64,
 }
 
-impl<I: Copy + PartialEq> SkyWalk<I> {
+impl<I: Copy + PartialEq + 'static> SkyWalk<I> {
     /// The column answer of `chunk`, the level-0 chunk the walk is for, under
     /// the light filters `filters`, and what was found on the way.
     pub fn answer(
@@ -458,8 +464,12 @@ impl<I: Copy + PartialEq> SkyWalk<I> {
         }
         counters.walks.fetch_add(1, Ordering::Relaxed);
         let padding_filtered = padding_holds_filter(chunk, filters);
-        let (blocked, lookups) =
-            self.walk(&mut open, &mut found.known, (filters, padding_filtered));
+        let (blocked, lookups) = self.walk(
+            &mut open,
+            &mut found.known,
+            &mut found.missing,
+            (filters, padding_filtered),
+        );
         counters
             .lookups
             .fetch_add(lookups as u64, Ordering::Relaxed);
@@ -486,12 +496,17 @@ impl<I: Copy + PartialEq> SkyWalk<I> {
     /// says whether the padding row of the chunk, the lowest row of the
     /// position above, holds a light filter.
     ///
+    /// A position whose voxels the generator doesn't have yet is skipped and
+    /// pushed onto `missing`. It stays unknown, so the columns it could block
+    /// stay provisional, and the positions above it can still block them.
+    ///
     /// Returns whether every column was blocked, and how many lookups it
     /// made.
     fn walk(
         &self,
         open: &mut Columns,
         known: &mut [bool],
+        missing: &mut Vec<IVec3>,
         (filters, padding_filtered): (&FilterTable<I>, bool),
     ) -> (bool, u32) {
         let mut budget = WALK_BUDGET;
@@ -501,7 +516,10 @@ impl<I: Copy + PartialEq> SkyWalk<I> {
                 continue;
             }
             let position = self.position + IVec3::new(0, index as i32 + 1, 0);
-            let mut lookup = (self.delegate)(position, 0, None);
+            let Some(mut lookup) = level_0_lookup(&self.generator, position) else {
+                missing.push(position);
+                continue;
+            };
             let min = position * CHUNK_SIZE_I;
             let mut filtered = false;
             // The chunk's padding row is the first row of the position above.
@@ -522,7 +540,7 @@ impl<I: Copy + PartialEq> SkyWalk<I> {
                             .edits
                             .as_ref()
                             .and_then(|edits| edits.get(at))
-                            .unwrap_or_else(|| lookup(at, None));
+                            .unwrap_or_else(|| lookup(at));
                         if filters.is_opaque(&voxel) {
                             *open &= !(1 << z);
                         } else if filters.filter_of(&voxel).is_some() {

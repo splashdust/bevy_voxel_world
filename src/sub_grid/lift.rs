@@ -1,13 +1,13 @@
 //! Lift: moving the voxels a game picks out of a grid into a new sub-grid.
 
 use std::marker::PhantomData;
-use std::sync::Arc;
 
 use bevy::prelude::*;
 
 use super::{world, Grid, SubGrids};
 use crate::chunk_map::ChunkMap;
 use crate::configuration::VoxelWorldConfig;
+use crate::generator::SharedGenerator;
 use crate::level_0_reader::Level0Reader;
 use crate::sub_grid::handover::Handovers;
 use crate::voxel::WorldVoxel;
@@ -18,7 +18,7 @@ pub(crate) struct LiftParts<'a, 'w, 's, C: VoxelWorldConfig> {
     pub sub_grids: &'a SubGrids<C>,
     pub edits: &'a VoxelEdits<C, C::MaterialIndex>,
     pub chunk_map: &'a ChunkMap<C, C::MaterialIndex>,
-    pub configuration: &'a Arc<C>,
+    pub generator: &'a SharedGenerator<C::MaterialIndex>,
     pub handovers: &'a Handovers<C>,
     pub commands: &'a mut Commands<'w, 's>,
 }
@@ -28,8 +28,9 @@ pub(crate) struct LiftParts<'a, 'w, 's, C: VoxelWorldConfig> {
 /// sub-grid: see [`VoxelWorld::lift`](crate::prelude::VoxelWorld::lift).
 ///
 /// It reads the whole box first, keeping each voxel `pick` chose, then sets
-/// those voxels in the new sub-grid and air over them in `source`. Its
-/// memory grows with the voxels lifted, not with the box.
+/// those voxels in the new sub-grid and air over them in `source`. So a
+/// voxel the reader gives as not loaded refuses the lift before anything is
+/// edited. Its memory grows with the voxels lifted, not with the box.
 pub(crate) fn lift<C: VoxelWorldConfig>(
     parts: LiftParts<C>,
     source: Grid,
@@ -43,13 +44,13 @@ pub(crate) fn lift<C: VoxelWorldConfig>(
     let (mut lowest, mut highest) = (IVec3::MAX, IVec3::MIN);
     {
         let chunk_map = parts.chunk_map.get_map();
-        let configuration = parts.configuration.clone();
+        let generator = parts.generator.clone();
         let mut reader = match source {
             Grid::World => {
-                Level0Reader::new(configuration, parts.edits.reader(), chunk_map)
+                Level0Reader::<C>::new(generator, parts.edits.reader(), chunk_map)
             }
-            Grid::SubGrid(_) => Level0Reader::for_sub_grid(
-                configuration,
+            Grid::SubGrid(_) => Level0Reader::<C>::for_sub_grid(
+                generator,
                 parts.edits.reader_in(grid),
                 chunk_map,
             ),
@@ -58,7 +59,8 @@ pub(crate) fn lift<C: VoxelWorldConfig>(
             for y in min.y..max.y {
                 for x in min.x..max.x {
                     let position = IVec3::new(x, y, z);
-                    let voxel = reader.read(position);
+                    let voxel =
+                        reader.read(position).map_err(|_| LiftError::NotLoaded)?;
                     if pick(position, voxel) && voxel.is_solid() {
                         lowest = lowest.min(position);
                         highest = highest.max(position);
@@ -104,6 +106,10 @@ pub enum LiftError {
     NoSolid,
     /// The source names an entity that isn't a live sub-grid of this world.
     NoSuchGrid,
+    /// The box takes in a voxel the generator of the world has no data for
+    /// yet, where no chunk is published. No sub-grid was spawned and no edit
+    /// was made, so the lift never splits what the game built there.
+    NotLoaded,
 }
 
 impl std::fmt::Display for LiftError {
@@ -111,6 +117,7 @@ impl std::fmt::Display for LiftError {
         match self {
             Self::NoSolid => write!(f, "the lift chose no solid voxel"),
             Self::NoSuchGrid => write!(f, "the lift's source is not a live grid"),
+            Self::NotLoaded => write!(f, "the lift's box holds voxels not loaded yet"),
         }
     }
 }
