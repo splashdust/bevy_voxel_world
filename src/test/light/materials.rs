@@ -176,11 +176,10 @@ fn run_until_floor_shown<C: VoxelWorldConfig>(app: &mut App) {
     });
 }
 
-fn light_at<C: VoxelWorldConfig>(app: &mut App, position: IVec3) -> LightLevels {
+fn light_at<C: VoxelWorldConfig>(app: &mut App, position: IVec3) -> Option<LightLevels> {
     app.world_mut()
         .run_system_once(move |voxel_world: VoxelWorld<C>| voxel_world.light_at(position))
         .unwrap()
-        .unwrap_or_else(|| panic!("no light at {position}"))
 }
 
 /// Asserts that every shown chunk of world `C` carries the crate's tag and
@@ -451,8 +450,14 @@ fn a_chunk_whose_mesh_has_no_cube_face_still_gets_light() {
     )
     .add_systems(Startup, spawn_camera::<LampFloor>);
     run_until_floor_shown::<LampFloor>(&mut app);
-    update_until(&mut app, "the lamp's light to land", |app| {
-        light_at::<LampFloor>(app, LAMP_AT + IVec3::Y).voxel > 0.0
+    // The neighbouring chunks can receive their light after the lamp chunk.
+    let sample = |chunk: IVec3| chunk * 32 + IVec3::new(5, 1, 5);
+    update_until(&mut app, "light in the lamp and floor chunks", |app| {
+        light_at::<LampFloor>(app, LAMP_AT + IVec3::Y)
+            .is_some_and(|levels| levels.voxel > 0.0)
+            && FLOOR_ONLY_WITH_NOTHING_BELOW
+                .iter()
+                .all(|&chunk| light_at::<LampFloor>(app, sample(chunk)).is_some())
     });
     app.update();
 
@@ -471,7 +476,8 @@ fn a_chunk_whose_mesh_has_no_cube_face_still_gets_light() {
     // it, sees one sky light level and one voxel light level. Its tag carries
     // both.
     for position in FLOOR_ONLY_WITH_NOTHING_BELOW {
-        let levels = light_at::<LampFloor>(&mut app, position * 32 + IVec3::new(5, 1, 5));
+        let levels = light_at::<LampFloor>(&mut app, sample(position))
+            .unwrap_or_else(|| panic!("no light in the chunk at {position}"));
         assert_eq!(
             tag_of(&mut app, position),
             levels.sky as u32 | (levels.voxel as u32) << 4,
