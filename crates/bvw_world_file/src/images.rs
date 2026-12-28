@@ -39,7 +39,7 @@ pub fn used_section(
     let sections: Vec<&SectionEntry> = manifest
         .sections()
         .iter()
-        .filter(|entry| entry.kind() == KIND && entry.sources().is_empty())
+        .filter(|entry| entry.kind() == KIND && !entry.is_derived())
         .collect();
     match sections[..] {
         [] => Ok(None),

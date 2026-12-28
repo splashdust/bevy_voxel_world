@@ -1176,3 +1176,28 @@ mod with_serde {
         assert!(lamp.field::<String>("texture").is_none());
     }
 }
+
+#[test]
+fn an_explicit_empty_sources_list_keeps_a_section_optional() {
+    let bytes = json!({
+        "format_version": 1, "hash_algorithm": "blake3", "region_edge": 64,
+        "sections": [{
+            "id": 1, "kind": "bvw:markers", "encoding": "application/json",
+            "compression": "none", "required": true, "sources": [],
+            "part": { "hash": HASH, "size": 9 }
+        }]
+    });
+    let manifest = Manifest::parse(&serde_json::to_vec(&bytes).unwrap()).unwrap();
+    let section = &manifest.sections()[0];
+    assert!(section.is_derived());
+    assert!(!section.is_required());
+}
+
+#[test]
+fn a_manifest_at_format_version_zero_is_refused() {
+    let bytes = json!({
+        "format_version": 0, "hash_algorithm": "blake3", "region_edge": 64,
+        "sections": []
+    });
+    assert!(Manifest::parse(&serde_json::to_vec(&bytes).unwrap()).is_err());
+}

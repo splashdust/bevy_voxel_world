@@ -22,7 +22,8 @@ use super::materials::MaterialTableProblem;
 use super::part_index::{COLUMNS_KEYS, FLAT, NAME_KEYS, PartIndexProblem, REGION_KEYS};
 use super::{COARSE_VOXELS_KIND, FILL_HINTS_KIND, TERRAIN_KIND, VOXELS_KIND};
 use super::{
-    Compression, is_bvw_kind, markers, materials, painted_maps, precomputed_terrain,
+    Compression, images, is_bvw_kind, markers, materials, painted_maps,
+    precomputed_terrain,
 };
 
 /// The widest region whose chunk offsets fit in a `bvw:paletted` part.
@@ -288,6 +289,8 @@ impl fmt::Display for SectionBlocker {
 enum Keys {
     Unkeyed,
     Region,
+    /// One part per name.
+    Name,
     /// A part per region of columns.
     Columns,
     /// One part, or a part per region.
@@ -302,6 +305,7 @@ impl Keys {
             Self::Unkeyed => false,
             Self::Region | Self::Either => keys == REGION_KEYS,
             Self::Columns => keys == COLUMNS_KEYS,
+            Self::Name => keys == NAME_KEYS,
         }
     }
 }
@@ -310,6 +314,7 @@ impl Keys {
 fn kind_form(kind: &str) -> Option<(&'static str, Keys)> {
     match kind {
         materials::KIND => Some(("application/json", Keys::Unkeyed)),
+        images::KIND => Some((images::PNG_ENCODING, Keys::Name)),
         VOXELS_KIND | COARSE_VOXELS_KIND => Some(("bvw:paletted", Keys::Region)),
         FILL_HINTS_KIND => Some(("bvw:hint-table", Keys::Unkeyed)),
         markers::KIND => Some(("application/json", Keys::Either)),
@@ -335,7 +340,7 @@ impl SectionEntry {
     /// Returns whether the section is derived from others, so always
     /// optional.
     pub fn is_derived(&self) -> bool {
-        !self.sources().is_empty()
+        self.sources.is_some()
     }
 
     /// Returns whether a reader must use the section to read the file. Only
@@ -376,7 +381,7 @@ impl SectionEntry {
         }
         match (&self.content, keys) {
             (SectionContent::Unkeyed(_), Keys::Unkeyed | Keys::Either) => {}
-            (SectionContent::Unkeyed(_), Keys::Region | Keys::Columns) => {
+            (SectionContent::Unkeyed(_), Keys::Region | Keys::Columns | Keys::Name) => {
                 blockers.push(SectionBlocker::KeyType("none".into()));
             }
             (SectionContent::Keyed { keys, layout, .. }, expected) => {

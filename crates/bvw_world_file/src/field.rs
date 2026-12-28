@@ -80,6 +80,8 @@ pub enum Expected {
     String,
     /// An integer of 0 or more that fits a `u64`.
     NonNegativeInteger,
+    /// An integer of 1 or more that fits a `u64`.
+    PositiveInteger,
     /// A section ID or object size from 0 to 2^53 − 1.
     IdOrSize,
     /// `true` or `false`.
@@ -118,6 +120,7 @@ impl fmt::Display for Expected {
         f.write_str(match self {
             Self::String => "a string",
             Self::NonNegativeInteger => "a non-negative integer",
+            Self::PositiveInteger => "a positive integer",
             Self::IdOrSize => "an integer from 0 to 9007199254740991",
             Self::Boolean => "true or false",
             Self::Object => "a JSON object",

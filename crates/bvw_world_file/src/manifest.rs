@@ -387,25 +387,23 @@ impl Manifest {
         let writer = top.get("writer").and_then(Value::as_str).map(str::to_owned);
 
         let mut problems = Vec::new();
-        let format_version = match read(
-            top,
-            "format_version",
-            Expected::NonNegativeInteger,
-            Value::as_u64,
-        ) {
-            Err(field) => {
-                problems.push(ManifestProblem::Field(field));
-                None
-            }
-            Ok(version) if version > FORMAT_VERSION => {
-                let newer = RefusalReason::NewerFormat {
-                    needs: version,
-                    reads: FORMAT_VERSION,
-                };
-                return Err(Refusal::new(vec![newer], writer));
-            }
-            Ok(version) => Some(version),
-        };
+        let format_version =
+            match read(top, "format_version", Expected::PositiveInteger, |value| {
+                value.as_u64().filter(|&version| version > 0)
+            }) {
+                Err(field) => {
+                    problems.push(ManifestProblem::Field(field));
+                    None
+                }
+                Ok(version) if version > FORMAT_VERSION => {
+                    let newer = RefusalReason::NewerFormat {
+                        needs: version,
+                        reads: FORMAT_VERSION,
+                    };
+                    return Err(Refusal::new(vec![newer], writer));
+                }
+                Ok(version) => Some(version),
+            };
         let mut reasons = Vec::new();
         match string(top, "hash_algorithm") {
             Err(field) => problems.push(ManifestProblem::Field(field)),

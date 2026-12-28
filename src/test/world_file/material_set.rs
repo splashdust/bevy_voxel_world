@@ -315,6 +315,29 @@ fn only_the_world_that_adopts_materials_takes_them_and_each_image_is_read_once()
 }
 
 #[test]
+fn an_unknown_image_encoding_skips_the_images_even_when_the_bytes_are_png() {
+    let mut files = read_fixture("material-looks");
+    let parts = image_parts(&files);
+    edit_manifest(&mut files, |manifest| {
+        let images = sections(manifest)
+            .iter_mut()
+            .find(|entry| entry["kind"] == format::images::KIND)
+            .unwrap();
+        images["encoding"] = Value::from("image/unknown");
+    });
+    let (mut app, source) = material_app(files, true);
+    until_taken::<FileMaterialWorld>(&mut app, "the file materials", |_| true);
+    let prepared = taken::<FileMaterialWorld>(&app).unwrap();
+    assert_eq!(
+        prepared.set.get(GRASS_INDEX).unwrap().texture,
+        FaceImages::NONE
+    );
+    for part in parts {
+        assert_eq!(source.reads(&part), 0);
+    }
+}
+
+#[test]
 fn the_world_keeps_its_materials_until_every_image_is_in() {
     let files = read_fixture("material-looks");
     let parts = image_parts(&files);

@@ -1823,7 +1823,7 @@ fn a_manifest_without_format_version_or_sections_is_refused() {
     for (manifest, field) in [
         (
             r#"{ "hash_algorithm": "blake3", "region_edge": 128, "sections": [] }"#,
-            BadField::missing("format_version", Expected::NonNegativeInteger),
+            BadField::missing("format_version", Expected::PositiveInteger),
         ),
         (
             r#"{ "format_version": 1, "hash_algorithm": "blake3", "region_edge": 128 }"#,
@@ -1837,7 +1837,7 @@ fn a_manifest_without_format_version_or_sections_is_refused() {
             r#"{ "format_version": -1, "hash_algorithm": "blake3", "region_edge": 128, "sections": [] }"#,
             BadField::new(
                 "format_version",
-                Expected::NonNegativeInteger,
+                Expected::PositiveInteger,
                 Some(&json!(-1)),
             ),
         ),

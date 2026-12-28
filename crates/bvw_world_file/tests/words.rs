@@ -69,6 +69,7 @@ fn each_expected_value_has_its_words() {
     assert_words([
         (Expected::String, "a string"),
         (Expected::NonNegativeInteger, "a non-negative integer"),
+        (Expected::PositiveInteger, "a positive integer"),
         (Expected::IdOrSize, "an integer from 0 to 9007199254740991"),
         (Expected::Boolean, "true or false"),
         (Expected::Object, "a JSON object"),

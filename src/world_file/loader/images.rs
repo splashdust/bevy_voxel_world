@@ -36,12 +36,7 @@ pub(super) fn images_section(
     manifest: &Manifest,
 ) -> (Option<&SectionEntry>, Option<String>) {
     match images::used_section(manifest) {
-        Ok(section) => (
-            section.filter(|entry| {
-                entry.content().is_name_keyed() && entry.read_blockers().is_empty()
-            }),
-            None,
-        ),
+        Ok(section) => (section.filter(|entry| entry.blockers().is_empty()), None),
         Err(clash) => (None, Some(clash.to_string())),
     }
 }
