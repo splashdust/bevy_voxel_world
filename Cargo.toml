@@ -214,7 +214,7 @@ bvw_world_file = { version = "0.1.0", path = "crates/bvw_world_file", features =
   "test_support",
 ] }
 # Formats for edit deltas in tests and examples: the crate imposes none.
-lz4_flex = "0.14"
+lz4_flex = "1.0"
 noise = { version = "0.9.0" }
 postcard = { version = "1.1", default-features = false, features = ["alloc"] }
 transvoxel = "2.0.0"
