@@ -23,7 +23,10 @@
 //!
 //! Collecting [`list`]s every object and temporary, and the caller hands
 //! back those to [`collect`], which keeps any modified within the grace
-//! period it's given.
+//! period it's given. Writers and collectors coordinate through exclusive
+//! file locks. While a writer refreshes an object, a collector leaves it
+//! alone. An editor sharing a directory with other processes needs a file
+//! system that supports these locks.
 //!
 //! Every file is named by its path relative to the directory of the world
 //! file, as [`ObjectRef::part_path`](crate::ObjectRef::part_path) and
@@ -46,7 +49,7 @@
 
 use std::collections::HashSet;
 use std::fmt;
-use std::fs::{self, File};
+use std::fs::{self, File, TryLockError};
 use std::hash::{BuildHasher, Hasher, RandomState};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -136,8 +139,7 @@ pub struct Collected {
     pub deleted: usize,
     /// How many bytes the deleted files held.
     pub bytes: u64,
-    /// The paths of the files it kept, since they were modified within the
-    /// grace period.
+    /// The paths kept because they were recently modified or locked for a write.
     pub kept: Vec<String>,
     /// The files it couldn't delete. A file already gone is neither deleted
     /// nor failed.
@@ -330,12 +332,21 @@ impl WorldFileDirectory {
             if replaced.contains(path) {
                 return Ok(ObjectWrite::Skipped);
             }
-            File::options()
-                .write(true)
-                .open(&full)
-                .and_then(|file| file.set_modified(SystemTime::now()))
-                .map_err(|error| failure(Step::Refresh, &full, error))?;
-            return Ok(ObjectWrite::Refreshed);
+            // A collector may have removed the name before we opened the
+            // object or while we waited for its lock. In either case write
+            // the object again. Touching an unlinked file wouldn't save it.
+            let refresh = |error| failure(Step::Refresh, &full, error);
+            match File::options().write(true).open(&full) {
+                Ok(file) => {
+                    file.lock().map_err(refresh)?;
+                    if full.try_exists().map_err(refresh)? {
+                        file.set_modified(SystemTime::now()).map_err(refresh)?;
+                        return Ok(ObjectWrite::Refreshed);
+                    }
+                }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(refresh(error)),
+            }
         }
         let objects = self.root.join(OBJECTS);
         fs::create_dir_all(&objects)
@@ -374,8 +385,9 @@ impl WorldFileDirectory {
 
     /// Deletes the files at `paths`, each an object or a temporary as
     /// [`list`](Self::list) gives it, except any the file system says was
-    /// modified within `grace` of now, checked again just before each delete,
-    /// by rule 3 for editors. The format pages ask a collector of a world file
+    /// modified within `grace` of now. It skips locked files and holds an
+    /// exclusive lock from the age check until each deletion. The format
+    /// pages ask a collector of a world file
     /// others may write for a grace period of an hour at least.
     ///
     /// A path that is neither an object nor a temporary fails, so
@@ -391,6 +403,27 @@ impl WorldFileDirectory {
                 Ok(full) => full,
                 Err(failed) => {
                     collected.failed.push(failed);
+                    continue;
+                }
+            };
+            // Hold the same lock as write_object from the age check until
+            // unlink. Read the metadata by path under the lock, since an
+            // earlier collection may have removed the file we opened.
+            let _guard = match File::open(&full) {
+                Ok(file) => match file.try_lock() {
+                    Ok(()) => file,
+                    Err(TryLockError::WouldBlock) => {
+                        collected.kept.push(path.to_owned());
+                        continue;
+                    }
+                    Err(TryLockError::Error(error)) => {
+                        collected.failed.push(failure(Step::Delete, &full, error));
+                        continue;
+                    }
+                },
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(error) => {
+                    collected.failed.push(failure(Step::Delete, &full, error));
                     continue;
                 }
             };

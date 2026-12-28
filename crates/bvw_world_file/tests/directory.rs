@@ -378,3 +378,27 @@ fn a_manifest_that_fails_before_its_rename_leaves_the_old_one() {
             .all(|stored| stored.kind == StoredKind::Object)
     );
 }
+
+#[test]
+fn collecting_leaves_an_old_object_locked_for_refresh() {
+    let root = scratch_dir("locked");
+    let dir = WorldFileDirectory::new(&root);
+    let bytes = b"orphan";
+    let object = ObjectRef {
+        hash: ObjectHash::of(bytes),
+        size: bytes.len() as u64,
+    };
+    let path = object.part_path();
+    dir.write_object(&path, bytes, &HashSet::new()).unwrap();
+    age_file(&root.join(&path), 2 * HOUR);
+
+    let writer = File::options().write(true).open(root.join(&path)).unwrap();
+    writer.lock().unwrap();
+    let collected = dir.collect([path.as_str()], HOUR);
+    assert_eq!(collected.kept, std::slice::from_ref(&path));
+    assert_eq!(collected.deleted, 0);
+    writer.set_modified(SystemTime::now()).unwrap();
+    drop(writer);
+    assert_eq!(dir.collect([path.as_str()], HOUR).deleted, 0);
+    assert_eq!(dir.read_object(&path, &object).unwrap(), bytes);
+}
