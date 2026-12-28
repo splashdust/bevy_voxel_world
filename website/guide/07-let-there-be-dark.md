@@ -188,10 +188,10 @@ App::new()
     // ...
 ```
 
-And behold, now you should be able to place glowing lava voxels with the left mouse button!
+And behold, now you should be able to place glowing blocks of lava with the left mouse button!
 
 <img alt="Glowing lava" src="img/lava.png" />
 
-Now you can go explore the caves and place lava voxels to see where you go!
+Now you can go explore the caves and place lava blocks to see where you go!
 
 Try adding some `Bloom` to the camera to put a nice glow around the emissive voxels :)

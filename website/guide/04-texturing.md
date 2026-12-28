@@ -148,8 +148,4 @@ Behold, sine hills with snowy peaks!
 
 ## Changing textures at runtime
 
-For textures you generate in memory, use `MaterialImage::from_rgba8` with a square, power-of-two image. Add it to a `MaterialSet` and use the returned ID in a `VoxelMaterial`. You can assign images to individual faces or use `FaceImages::all` for the whole voxel.
-
-Pass the set to `world.set_materials(Some(materials))`. The set replaces the textures, translucency and emission from your config. Pass `None` to restore them. In either case, `VoxelWorldConfig::material_render_settings` controls filtering and mipmaps for the whole world.
-
-Try the [materials example](https://github.com/splashdust/bevy_voxel_world/blob/main/examples/materials.rs) to swap textures at runtime. To use your own shader, see the [custom Bevy material example](https://github.com/splashdust/bevy_voxel_world/blob/main/examples/custom_material.rs).
+Since BVW 0.21 it is possible to generate textures at runtime and set them using the `MaterialSet` API. We'll cover that as well here, or in a separate chapter in the future! In the meantime, you can take a look at the [materials example](https://github.com/splashdust/bevy_voxel_world/blob/main/examples/materials.rs).

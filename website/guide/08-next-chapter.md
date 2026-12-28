@@ -3,8 +3,6 @@ title: Next chapter
 api:
 ---
 
-## Where to go next
+## More chapters are in progress!
 
-Try replacing the generated terrain with a mix of saved and procedural voxels. The [world file example](https://github.com/splashdust/bevy_voxel_world/blob/main/examples/world_file.rs) loads an island from disk and uses a noise generator beyond its shores.
-
-To experiment with different textures, colours and light sources, start with the [materials example](https://github.com/splashdust/bevy_voxel_world/blob/main/examples/materials.rs). Change a material while the world is running and watch how it affects the surrounding chunks.
+I plan to cover all the features `bevy_voxel_world` has to offer in this guide, but writing all the chapters will take some time. They will be available here as they are completed.

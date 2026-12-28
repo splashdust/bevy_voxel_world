@@ -102,16 +102,4 @@ As you can imagine, in an infinitely large world there are a lot of voxel locati
 
 `bevy_voxel_world` handles this by only asking about the locations that are currently relevant. The streaming engine figures it out by continuosly casting detection rays out from the camera, discovering chunks the ray passes through. This ensures that only chunks that are in view are generated, and work is not wasted on things the player cannot see.
 
-There are various ways you can configure your world for performance, such as `FillHint`s and `LodLevel`s. As a taste, the sine hills never reach above y = 16, so every chunk from the second row up is left all unset, which the world treats as empty. Telling the generator so with a fill hint lets the detection rays pass straight through those chunks without generating them:
-
-```rust
-generator_fn(|_key| get_voxel_fn()).with_fill_hint(|key| {
-    if key.position.y >= 1 {
-        FillHint::Uniform(WorldVoxel::Unset)
-    } else {
-        FillHint::Unknown
-    }
-})
-```
-
-We'll go deeper into those topics in future chapters!
+There are various ways you can configure your world for performance, such as `FillHint`s and `LodLevel`s. We'll go deeper into those topics in future chapters!
