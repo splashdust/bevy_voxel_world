@@ -138,7 +138,7 @@ impl VoxelWorldConfig for PillarsWorld {
             // column that is open up to there.
             sky: Sky::Ceiling { y: 32 },
             // Brighter lamps than the default, so they show in the evening.
-            look: LightLook {
+            rendering: LightRenderSettings {
                 voxel_brightness: 5000.0,
                 ..default()
             },

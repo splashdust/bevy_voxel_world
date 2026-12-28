@@ -839,12 +839,12 @@ fn edit_systems<C: VoxelWorldConfig>() -> ScheduleConfigs<ScheduleSystem> {
 /// Compares the light config, the emissive list and the light filters of
 /// world `C` with what it last applied, on frames where the config resource
 /// of the world, or its material table, changed, and does the least the
-/// difference needs. A world with a set of material looks takes its emissive
+/// difference needs. A world with a material set takes its emissive
 /// list and its light filters from the set.
 ///
 /// What each change does:
 ///
-/// - A changed look is stored, for the material of the world to write into
+/// - New render settings are stored for the material to write into
 ///   its uniform on the same frame.
 /// - A changed sky record cap applies at once.
 /// - A change of reach, shape, the sky rule, sky fill or the emissive list
@@ -953,8 +953,8 @@ pub(crate) fn follow_config<C: VoxelWorldConfig>(
         || config.shape != applied.shape;
     let cap_changed = config.sky_record_cap != applied.sky_record_cap;
 
-    if config.look != settings.config.look {
-        settings.config.look = config.look.clone();
+    if config.rendering != settings.config.rendering {
+        settings.config.rendering = config.rendering.clone();
     }
     if cap_changed {
         settings.config.sky_record_cap = config.sky_record_cap;

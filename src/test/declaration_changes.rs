@@ -799,7 +799,7 @@ mod lit {
         let start = frame(&app);
 
         change(&mut app, |world| {
-            world.light.as_mut().unwrap().look.tinted_reflections = false;
+            world.light.as_mut().unwrap().rendering.tinted_reflections = false;
         });
         for _ in 0..5 {
             app.update();

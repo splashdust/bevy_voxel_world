@@ -518,12 +518,12 @@ _Avoid_: light index, lookup table
 The layer one voxel deep around a chunk's voxels in its slot, and in its colour slot if it has one, holding copies of its face neighbours' border planes, so a face on the chunk's boundary reads the light in front of it. It's only for display and never feeds back into light.
 _Avoid_: padding (the voxels a chunk's data holds past its faces)
 
-**Light look**:
-How light shows on chunk faces: the falloffs, the sun gate, smoothing, the glow of emissive voxels, ambient occlusion and brightness. A change to it shows on the next frame, with no relight. It's the world's, after `LightLook`, whereas a material look is one material's.
-_Avoid_: look alone, style, light settings (which include what relights)
+**Light render settings**:
+How a world draws propagated light on chunk faces. These settings control falloff, sunlight, smoothing, glow, reflections, ambient occlusion and brightness. Changes show on the next frame without relighting.
+_Avoid_: light settings (which include what relights)
 
 **Material look**:
-Everything a material entry suggests about how its voxels draw and light: its texture, base colour, translucency and emission. A world adopts it or ignores it. It's one material's, whereas the light look is how light shows on every chunk face of the world.
+Everything a material entry suggests about how its voxels draw and light: its texture, base colour, translucency and emission. A world adopts it or ignores it. It's one material's, whereas light render settings control how light shows on every chunk face of the world.
 _Avoid_: look alone, appearance, style, material (Bevy's `Material`)
 
 **Sun gate**:

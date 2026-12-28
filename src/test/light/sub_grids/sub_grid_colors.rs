@@ -86,7 +86,7 @@ fn a_sub_grids_red_lamp_lights_it_red_and_never_the_world() {
 ///
 /// The weight comes from the fixed formula
 /// `(0.7^(15 - level) - 0.7^14) / (1 - 0.7^14)`, not from the voxel falloff
-/// of the look. A weight below 0 reads as 0.
+/// of the render settings. A weight below 0 reads as 0.
 fn weight(level: f32) -> f32 {
     let floor = 0.7f32.powi(14);
     ((0.7f32.powf(15.0 - level) - floor) / (1.0 - floor)).max(0.0)

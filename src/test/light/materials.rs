@@ -343,7 +343,8 @@ fn hand_added_materials_get_a_copy_per_lit_world() {
 }
 
 #[test]
-fn a_look_change_reaches_the_copy_of_a_hand_added_material_in_its_own_world_alone() {
+fn a_render_setting_change_reaches_the_copy_of_a_hand_added_material_in_its_own_world_alone(
+) {
     let tint = TintMaterial {
         tint: LinearRgba::RED,
     };
@@ -379,7 +380,7 @@ fn a_look_change_reaches_the_copy_of_a_hand_added_material_in_its_own_world_alon
             .get(copy)
             .unwrap()
             .extension
-            .look()
+            .rendering()
             .voxel_brightness
     };
     let first = chunk_materials::<LampFloor, VoxelWorldMaterial<TintMaterial>>(&mut app)
@@ -395,7 +396,7 @@ fn a_look_change_reaches_the_copy_of_a_hand_added_material_in_its_own_world_alon
         .light
         .as_mut()
         .unwrap()
-        .look
+        .rendering
         .voxel_brightness = 250.0;
     app.update();
 

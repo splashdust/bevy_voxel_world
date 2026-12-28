@@ -27,7 +27,7 @@
 //!   island height, at overhangs and an arch, into cave mouths and inside a
 //!   building is taken for a person to judge, and each shot of a cave or a
 //!   room sealed from the sky is exactly black.
-//! - Each change of the look shows on the frame after it's made, and the glow
+//! - Each change to the render settings shows on the frame after it's made, and the glow
 //!   still scales with each lamp's declared level.
 //! - A sealed pocket stays exactly black at minimum brightness 0 under every
 //!   kind of level curve, with entry 0 set above 0.
@@ -511,7 +511,7 @@ struct CaveWorld {
     /// How far sky light spreads past where it falls.
     sky_reach: u8,
     /// How light looks. The pixel checks change it while running.
-    look: LightLook,
+    rendering: LightRenderSettings,
     /// How many levels light holds. The pixel checks change it while running.
     precision: LightPrecision,
 }
@@ -526,7 +526,7 @@ impl Default for CaveWorld {
             white_lamps: false,
             check_sub_grid: false,
             sky_reach: sky_reach(),
-            look: LightLook::default(),
+            rendering: LightRenderSettings::default(),
             precision: LightPrecision::default(),
         }
     }
@@ -619,7 +619,7 @@ impl VoxelWorldConfig for CaveWorld {
     fn light_propagation(&self) -> Option<LightPropagation> {
         let light = LightPropagation {
             sky_reach: self.sky_reach,
-            look: self.look.clone(),
+            rendering: self.rendering.clone(),
             precision: self.precision,
             ..default()
         };
@@ -841,9 +841,9 @@ struct Check {
     judge: Judge,
     /// Whether it switches the slot lamps while judging a picture each frame.
     switches_lamps: bool,
-    /// The look the world has for the picture.
-    look: fn() -> LightLook,
-    /// Whether it takes the picture on the frame after setting the look,
+    /// The render settings for this picture.
+    rendering: fn() -> LightRenderSettings,
+    /// Whether it takes the picture on the frame after applying the settings,
     /// without waiting for the world to settle. The camera and the sun must
     /// be as the check before left them.
     next_frame: bool,
@@ -862,7 +862,7 @@ struct Check {
 type Judge =
     fn(&Image, &Camera, &GlobalTransform, Option<&Image>) -> Result<String, String>;
 
-/// A check with the default look that waits for the world to settle.
+/// A check with the default render settings that waits for the world to settle.
 const fn settled_check(
     name: &'static str,
     file: &'static str,
@@ -881,7 +881,7 @@ const fn settled_check(
         earlier,
         judge,
         switches_lamps: false,
-        look: LightLook::default,
+        rendering: LightRenderSettings::default,
         next_frame: false,
         precision: LightPrecision::Steps16,
         first_ready: false,
@@ -889,16 +889,16 @@ const fn settled_check(
     }
 }
 
-/// A check that sets `look`, with the camera and the sun as the check before
+/// A check that sets `rendering`, with the camera and the sun as the check before
 /// left them, and judges the picture of the next frame.
-const fn look_check(
+const fn rendering_check(
     name: &'static str,
     file: &'static str,
     sky: bool,
     camera: &'static FixedCamera,
     earlier: Option<&'static str>,
     judge: Judge,
-    look: fn() -> LightLook,
+    rendering: fn() -> LightRenderSettings,
 ) -> Check {
     Check {
         name,
@@ -909,7 +909,7 @@ const fn look_check(
         earlier,
         judge,
         switches_lamps: false,
-        look,
+        rendering,
         next_frame: true,
         precision: LightPrecision::Steps16,
         first_ready: false,
@@ -917,16 +917,16 @@ const fn look_check(
     }
 }
 
-/// The look with both falloffs and the sun following `curve`, with its entry
+/// The settings with both falloffs and the sun following `curve`, with its entry
 /// for level 0 set to 1, which the crate reads as 0, and minimum brightness 0.
-fn curve_look(curve: LevelCurve) -> LightLook {
+fn curve_rendering(curve: LevelCurve) -> LightRenderSettings {
     let mut table = [0.0; 16];
     for (level, entry) in table.iter_mut().enumerate() {
         *entry = curve.at(level as f32);
     }
     table[0] = 1.0;
     let curve = LevelCurve::from_table(table);
-    LightLook {
+    LightRenderSettings {
         sky_falloff: curve.clone(),
         voxel_falloff: curve.clone(),
         sun: SunGate::ByLevel(curve),
@@ -945,62 +945,62 @@ const CHECKS: [Check; 25] = [
         None,
         dim_lamp_glows,
     ),
-    look_check(
+    rendering_check(
         "a change of voxel brightness shows on the next frame",
         "look_voxel_brightness.png",
         false,
         &LAMP_ROOM_CAMERA,
         Some("lamp_room.png"),
         differs_from_earlier,
-        || LightLook {
+        || LightRenderSettings {
             voxel_brightness: 250.0,
             ..default()
         },
     ),
-    look_check(
+    rendering_check(
         "a change of voxel falloff shows on the next frame",
         "look_voxel_falloff.png",
         false,
         &LAMP_ROOM_CAMERA,
         Some("lamp_room.png"),
         differs_from_earlier,
-        || LightLook {
+        || LightRenderSettings {
             voxel_falloff: LevelCurve::linear(),
             ..default()
         },
     ),
-    look_check(
+    rendering_check(
         "stepped light renders the lamp room, on the next frame",
         "look_stepped.png",
         false,
         &LAMP_ROOM_CAMERA,
         Some("lamp_room.png"),
         differs_from_earlier,
-        || LightLook {
+        || LightRenderSettings {
             smoothing: LightSmoothing::Stepped,
             ..default()
         },
     ),
-    look_check(
+    rendering_check(
         "a minimum brightness shows on the next frame",
         "look_minimum_brightness.png",
         false,
         &LAMP_ROOM_CAMERA,
         Some("lamp_room.png"),
         differs_from_earlier,
-        || LightLook {
+        || LightRenderSettings {
             minimum_brightness: 0.05,
             ..default()
         },
     ),
-    look_check(
+    rendering_check(
         "a change of glow shows on the next frame, still scaled by each lamp's level",
         "look_emissive_glow.png",
         false,
         &LAMP_ROOM_CAMERA,
         Some("lamp_room.png"),
         glow_changes_and_scales,
-        || LightLook {
+        || LightRenderSettings {
             emissive_glow: 2.0,
             ..default()
         },
@@ -1023,14 +1023,14 @@ const CHECKS: [Check; 25] = [
         None,
         pool_fades_out,
     ),
-    look_check(
+    rendering_check(
         "under a falloff whose level 1 isn't black, a pool ends in a step",
         "pool_edge_step.png",
         false,
         &POOL_EDGE_CAMERA,
         None,
         pool_ends_in_a_step,
-        || LightLook {
+        || LightRenderSettings {
             voxel_falloff: LevelCurve::exponential(0.7),
             ..default()
         },
@@ -1044,47 +1044,47 @@ const CHECKS: [Check; 25] = [
         None,
         pocket_is_black,
     ),
-    look_check(
+    rendering_check(
         "a sealed pocket stays exactly black under a flat curve",
         "pocket_flat_curve.png",
         true,
         &POCKET_CAMERA,
         None,
         pocket_is_black,
-        || curve_look(LevelCurve::from_fn(|_| 1.0)),
+        || curve_rendering(LevelCurve::from_fn(|_| 1.0)),
     ),
-    look_check(
+    rendering_check(
         "a sealed pocket stays exactly black under the linear curve",
         "pocket_linear_curve.png",
         true,
         &POCKET_CAMERA,
         None,
         pocket_is_black,
-        || curve_look(LevelCurve::linear()),
+        || curve_rendering(LevelCurve::linear()),
     ),
-    look_check(
+    rendering_check(
         "a sealed pocket stays exactly black under the gamma curve",
         "pocket_gamma_curve.png",
         true,
         &POCKET_CAMERA,
         None,
         pocket_is_black,
-        || curve_look(LevelCurve::gamma(2.2)),
+        || curve_rendering(LevelCurve::gamma(2.2)),
     ),
-    look_check(
+    rendering_check(
         "a sealed pocket stays exactly black under a slow exponential curve, stepped",
         "pocket_exponential_curve.png",
         true,
         &POCKET_CAMERA,
         None,
         pocket_is_black,
-        || LightLook {
+        || LightRenderSettings {
             smoothing: LightSmoothing::Stepped,
             ao: LightAo::BaseColor,
-            ..curve_look(LevelCurve::exponential(0.95))
+            ..curve_rendering(LevelCurve::exponential(0.95))
         },
     ),
-    // After the look checks, which judge the next frame and so can't follow a
+    // After the rendering checks, which judge the next frame and so can't follow a
     // change of precision: chunks show flat light until they relight.
     Check {
         precision: LightPrecision::Steps256,
@@ -1107,7 +1107,7 @@ const CHECKS: [Check; 25] = [
         earlier: None,
         judge: pocket_is_black,
         switches_lamps: true,
-        look: LightLook::default,
+        rendering: LightRenderSettings::default,
         next_frame: false,
         precision: LightPrecision::Steps16,
         first_ready: false,
@@ -1131,38 +1131,38 @@ const CHECKS: [Check; 25] = [
         None,
         renders,
     ),
-    look_check(
+    rendering_check(
         "stepped light renders the overhang, on the next frame",
         "overhang_stepped.png",
         true,
         &OVERHANG_CAMERA,
         Some("overhang.png"),
         renders_and_differs,
-        || LightLook {
+        || LightRenderSettings {
             smoothing: LightSmoothing::Stepped,
             ..default()
         },
     ),
-    look_check(
+    rendering_check(
         "turning ambient occlusion off shows on the next frame",
         "overhang_ao_off.png",
         true,
         &OVERHANG_CAMERA,
         Some("overhang.png"),
         renders_and_differs,
-        || LightLook {
+        || LightRenderSettings {
             ao: LightAo::Off,
             ..default()
         },
     ),
-    look_check(
+    rendering_check(
         "a change of sky falloff shows on the next frame",
         "overhang_sky_falloff.png",
         true,
         &OVERHANG_CAMERA,
         Some("overhang.png"),
         renders_and_differs,
-        || LightLook {
+        || LightRenderSettings {
             sky_falloff: LevelCurve::gamma(2.2),
             ..default()
         },
@@ -1176,14 +1176,14 @@ const CHECKS: [Check; 25] = [
         None,
         renders,
     ),
-    look_check(
+    rendering_check(
         "ambient occlusion on the base colour shows on the next frame",
         "sunlit_face_ao_base_color.png",
         true,
         &SUNLIT_FACE_CAMERA,
         Some("sunlit_face.png"),
         renders_and_differs,
-        || LightLook {
+        || LightRenderSettings {
             ao: LightAo::BaseColor,
             ..default()
         },
@@ -1197,14 +1197,14 @@ const CHECKS: [Check; 25] = [
         None,
         renders,
     ),
-    look_check(
+    rendering_check(
         "a sun following sky light by level shows on the next frame",
         "drip_line_sun_by_level.png",
         true,
         &DRIP_LINE_CAMERA,
         Some("drip_line.png"),
         renders_and_differs,
-        || LightLook {
+        || LightRenderSettings {
             sun: SunGate::ByLevel(LevelCurve::linear()),
             ..default()
         },
@@ -1262,14 +1262,14 @@ const COLOR_CHECKS: [Check; 10] = [
         None,
         green_lamp_untinted,
     ),
-    look_check(
+    rendering_check(
         "tinted glow tints a green lamp's own faces on the next frame",
         "color_green_glow_tinted.png",
         false,
         &GREEN_LAMP_CAMERA,
         Some("color_green_glow.png"),
         green_lamp_tinted,
-        || LightLook {
+        || LightRenderSettings {
             tinted_glow: true,
             ..default()
         },
@@ -1283,14 +1283,14 @@ const COLOR_CHECKS: [Check; 10] = [
         None,
         renders,
     ),
-    look_check(
+    rendering_check(
         "tinted glow leaves a white lamp's glow as it was",
         "color_white_glow_tinted.png",
         false,
         &WHITE_LAMP_CAMERA,
         Some("color_white_glow.png"),
         matches_earlier,
-        || LightLook {
+        || LightRenderSettings {
             tinted_glow: true,
             ..default()
         },
@@ -1510,14 +1510,14 @@ struct CheckPlan {
     shots_out: u32,
     shots_failed: u32,
     /// Whether the check of the first flip has given the colour rooms' lamps
-    /// their colours, which `follow_plan_look` gives the world.
+    /// their colours, which `follow_plan_settings` gives the world.
     lamps_colored: bool,
     /// Where to save the pictures, if anywhere.
     directory: Option<std::path::PathBuf>,
-    /// The look the current check wants, which `follow_plan_look` gives the
+    /// The light settings for this check, which `follow_plan_settings` gives the
     /// world.
-    look: LightLook,
-    /// The precision the current check wants, which `follow_plan_look` gives
+    rendering: LightRenderSettings,
+    /// The precision the current check wants, which `follow_plan_settings` gives
     /// the world.
     precision: LightPrecision,
 }
@@ -1680,7 +1680,7 @@ fn run_check_app(world: CaveWorld, checks: Vec<&'static Check>) {
                 setup_check(commands, images, checks.clone())
             },
         )
-        .add_systems(Update, (run_checks, follow_plan_look).chain());
+        .add_systems(Update, (run_checks, follow_plan_settings).chain());
     let renderer_ready = RendererReady::default();
     app.insert_resource(renderer_ready.clone());
     app.sub_app_mut(RenderApp)
@@ -1808,13 +1808,13 @@ fn lit_share(
     ))
 }
 
-/// Gives the world the look the current check wants.
-fn follow_plan_look(plan: Res<CheckPlan>, mut world: ResMut<CaveWorld>) {
+/// Gives the world the render settings the current check wants.
+fn follow_plan_settings(plan: Res<CheckPlan>, mut world: ResMut<CaveWorld>) {
     if plan.lamps_colored && world.white_lamps {
         world.white_lamps = false;
     }
-    if world.look != plan.look {
-        world.look = plan.look.clone();
+    if world.rendering != plan.rendering {
+        world.rendering = plan.rendering.clone();
     }
     if world.precision != plan.precision {
         world.precision = plan.precision;
@@ -1857,7 +1857,7 @@ fn setup_check(
             .get(1)
             .filter(|argument| !argument.contains('='))
             .map(Into::into),
-        look: LightLook::default(),
+        rendering: LightRenderSettings::default(),
         precision: LightPrecision::Steps16,
     });
 }
@@ -1910,14 +1910,14 @@ fn run_checks(
     let shadow_maps_wrong = suns
         .iter()
         .any(|sun| sun.shadow_maps_enabled != check.shadow_maps);
-    let look = (check.look)();
+    let rendering = (check.rendering)();
     if *transform != wanted
         || shadow_maps_wrong
-        || plan.look != look
+        || plan.rendering != rendering
         || plan.precision != check.precision
     {
         *transform = wanted;
-        plan.look = look;
+        plan.rendering = rendering;
         plan.precision = check.precision;
         for mut sun in &mut suns {
             sun.shadow_maps_enabled = check.shadow_maps;
@@ -1939,7 +1939,7 @@ fn run_checks(
     }
     let waited = frame - plan.moved_at_frame;
     let quiet = frame - plan.last_busy_frame.max(plan.moved_at_frame);
-    // A look change shows on the next frame, with no waiting, and a check of
+    // A change in rendering shows on the next frame, with no waiting, and a check of
     // the first frame every chunk is ready waits for nothing more.
     let ready = check.first_ready && plan.last_unready_frame < frame;
     if !check.next_frame && !ready && !(quiet >= 60 && waited >= 120) {

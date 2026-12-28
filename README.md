@@ -268,7 +268,7 @@ By default, the `light_propagation` method returns `None`, which means no light 
 
 When Some config is returned, the light calculations are performed in the chunk tasks, and chunk computation will be slightly slower as a result.
 
-Every setting is documented in [`LightPropagation`](https://docs.rs/bevy_voxel_world/latest/bevy_voxel_world/prelude/struct.LightPropagation.html), along with what light can't do. The [`light_tuning` example](https://github.com/splashdust/bevy_voxel_world/blob/main/examples/light_tuning/main.rs) puts every setting in a panel that says what it does and where in its world to look for the change. Use the example to test out values interactiely to better understand the config options.
+Use `LightPropagation::rendering` to adjust `LightRenderSettings` such as brightness and glow without relighting chunks. See [`LightPropagation`](https://docs.rs/bevy_voxel_world/latest/bevy_voxel_world/prelude/struct.LightPropagation.html) for all settings and limitations. Try them interactively in the [`light_tuning` example](https://github.com/splashdust/bevy_voxel_world/blob/main/examples/light_tuning/main.rs).
 
 ```bash
 $ cargo run -r --example light_tuning --features light_propagation,sub_grids

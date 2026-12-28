@@ -70,8 +70,9 @@ pub mod prelude {
     pub use crate::light::config::SubGridSky;
     #[cfg(feature = "light_propagation")]
     pub use crate::light::config::{
-        Emission, LevelCurve, LightAo, LightLook, LightPrecision, LightPropagation,
-        LightShape, LightSmoothing, OpenFill, PathFill, Sky, SkyFill, SunGate,
+        Emission, LevelCurve, LightAo, LightPrecision, LightPropagation,
+        LightRenderSettings, LightShape, LightSmoothing, OpenFill, PathFill, Sky,
+        SkyFill, SunGate,
     };
     #[cfg(feature = "light_propagation")]
     pub use crate::light::LightLevels;

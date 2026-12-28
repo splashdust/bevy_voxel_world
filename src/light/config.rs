@@ -251,8 +251,8 @@ use bevy::reflect::Reflect;
 /// lighting, so a character walking into a dark cave stays fully lit unless
 /// the game dims it. To dim it, read the light at its position with
 /// [`VoxelWorld::light_at`](crate::prelude::VoxelWorld::light_at), and scale
-/// its colour by the curves of the look, as [`LevelCurve::at`] describes. The
-/// `light_tuning` example does this.
+/// its colour by the curves in [`rendering`](Self::rendering). See
+/// [`LevelCurve::at`] and the `light_tuning` example.
 ///
 /// # Limits
 ///
@@ -459,10 +459,10 @@ pub struct LightPropagation {
     /// Defaults to 1,024.
     pub slot_capacity: u32,
 
-    /// How light looks on chunk faces.
+    /// How the world renders propagated light on chunk faces.
     ///
-    /// Shows on the next frame. See [`LightLook`] for its defaults.
-    pub look: LightLook,
+    /// Shows on the next frame. See [`LightRenderSettings`] for its defaults.
+    pub rendering: LightRenderSettings,
 
     /// The most memory, in bytes, the world keeps in its sky record: which
     /// columns of each chunk position it has seen hold a solid voxel.
@@ -540,7 +540,7 @@ impl Default for LightPropagation {
             sky_fill: Some(SkyFill::default()),
             precision: LightPrecision::default(),
             slot_capacity: 1024,
-            look: LightLook::default(),
+            rendering: LightRenderSettings::default(),
             sky_record_cap: 16 * 1024 * 1024,
             wasm_relight_budget: Duration::from_millis(4),
             skip_unreached_colors: true,
@@ -581,7 +581,7 @@ impl LightPropagation {
             SkyFill::Paths(paths) => SkyFill::Paths(paths.clamped()),
             SkyFill::Openness(open) => SkyFill::Openness(open.clamped()),
         });
-        config.look = config.look.clamped();
+        config.rendering = config.rendering.clamped();
         config
     }
 
@@ -846,8 +846,8 @@ impl PathFill {
 /// Each open 8-voxel cell that isn't direct sky casts rays over the sky above
 /// it and is lit by the share that reaches open sky: a cell whose columns are
 /// all proved clear, met before a cell holding a solid. Under the default
-/// [`sky_falloff`](LightLook::sky_falloff), a cell's brightness is that share
-/// × [`gain`](Self::gain). A cell seeing at least [`sun_at`](Self::sun_at) of
+/// [`sky_falloff`](LightRenderSettings::sky_falloff), the brightness of a cell
+/// is that share × [`gain`](Self::gain). A cell seeing at least [`sun_at`](Self::sun_at) of
 /// the sky counts as direct sky: it reads 15 and gets the sun. So the ground
 /// under a high floating island loses its straight-down shade and keeps only
 /// the sun's shadow, and a cave is black past what its opening shows of the
@@ -927,14 +927,13 @@ pub enum LightPrecision {
     Steps256,
 }
 
-/// How light looks on chunk faces.
+/// How the world renders propagated light on chunk faces.
 ///
-/// Every field shows on the next frame: a change to any of them costs one
-/// write of the world's look uniform, with no relight and no work per chunk.
-/// The crate notices a change on frames where the world's config resource
-/// changed, so a system can tune the look by writing to that resource.
+/// Set these fields in [`LightPropagation::rendering`]. When a system changes
+/// the config resource, the new settings take effect on the next frame.
+/// Only the shader uniform changes. Chunks need no relighting or remeshing.
 #[derive(Reflect, Clone, PartialEq, Debug)]
-pub struct LightLook {
+pub struct LightRenderSettings {
     /// Whether light blends between neighbouring voxels on a face, or shows
     /// each voxel's level as a flat step for a blocky style.
     ///
@@ -1011,7 +1010,7 @@ pub struct LightLook {
     pub minimum_brightness: f32,
 }
 
-impl Default for LightLook {
+impl Default for LightRenderSettings {
     fn default() -> Self {
         Self {
             smoothing: LightSmoothing::default(),
@@ -1028,8 +1027,8 @@ impl Default for LightLook {
     }
 }
 
-impl LightLook {
-    /// This look with every out-of-range value clamped, logging a warning
+impl LightRenderSettings {
+    /// Returns the settings with out-of-range values clamped. Logs a warning
     /// once for each kind of value clamped.
     pub(crate) fn clamped(self) -> Self {
         Self {
@@ -1092,8 +1091,8 @@ pub struct LevelCurve {
 
 impl Default for LevelCurve {
     /// Returns `0.7^(15 - level)`, so each level is 70% as bright as the one
-    /// above it. This is the default [`sky_falloff`](LightLook::sky_falloff).
-    /// The default [`voxel_falloff`](LightLook::voxel_falloff) is
+    /// above it. This is the default [`sky_falloff`](LightRenderSettings::sky_falloff).
+    /// The default [`voxel_falloff`](LightRenderSettings::voxel_falloff) is
     /// [`exponential_to_black(0.7)`](Self::exponential_to_black) instead,
     /// which also makes level 1 black.
     fn default() -> Self {
@@ -1169,7 +1168,7 @@ impl LevelCurve {
     /// Gameplay code can dim its own entities the way voxels dim. Read the
     /// light at the voxel of the entity with
     /// [`VoxelWorld::light_at`](crate::prelude::VoxelWorld::light_at), and use
-    /// the [`LightLook`] of the world. Scale the colour of the entity by
+    /// the [`LightRenderSettings`] of the world. Scale the colour of the entity by
     /// `sky_falloff.at(levels.sky)` for the ambient light it gets. For voxel
     /// light, scale it by `voxel_falloff.at(levels.voxel)` times
     /// `voxel_brightness` times `levels.voxel_color`.

@@ -100,7 +100,7 @@ impl<const TEXTURED: bool> VoxelWorldConfig for RoomWorld<TEXTURED> {
     fn light_propagation(&self) -> Option<LightPropagation> {
         Some(LightPropagation {
             sky_fill: None,
-            look: LightLook {
+            rendering: LightRenderSettings {
                 tinted_reflections: self.tinted,
                 ..default()
             },
@@ -309,7 +309,7 @@ fn run_reflection_check(
         Step::Clear | Step::Red => {
             frame - check.last_busy_frame >= 60 && frame - check.step_since > 60
         }
-        // A change of the look relights nothing, so the world stays settled.
+        // A change of render settings relights nothing, so the world stays settled.
         Step::Off | Step::On => frame - check.step_since >= 3 && !busy,
     };
     if !ready {

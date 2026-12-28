@@ -35,12 +35,10 @@
 //! the hovered setting shows best from. The right mouse button orbits the
 //! camera, the middle button pans it, and the wheel zooms. H hides the panel.
 //!
-//! The ball walking in and out of the cave isn't a chunk, so propagated light
-//! doesn't shade it. Instead, the ball dims itself from `VoxelWorld::light_at`
-//! at its position, through the `LevelCurve::at` of the look. So the ball goes
-//! dark in the cave as the rock around it does, instead of standing out fully
-//! lit. It also takes on the light colour of the lanterns as it passes them,
-//! once the Lantern colour setting gives them one.
+//! Propagated light only shades chunks. The ball reads `VoxelWorld::light_at`
+//! at its position and uses the curves in `LightRenderSettings` to adjust
+//! its colour. It goes dark in the cave and picks up the colour of the
+//! lanterns as it passes them.
 //!
 //! Run with `cargo run --release --example light_tuning --features light_propagation,sub_grids`.
 //! On WASM the world starts with a sky reach of 16, as a WASM application
@@ -358,20 +356,16 @@ fn walk(
 /// Dims and colours the ball from the light at its position, the way the
 /// faces of chunks are dimmed and coloured.
 ///
-/// Bevy lights the base colour of the ball with its ambient light and sun.
-/// The base colour is scaled by the sky falloff at the sky light level there,
-/// and never falls below the minimum brightness of the look. Voxel light goes
-/// in through the emissive colour: the voxel falloff at the voxel light level,
-/// times the voxel brightness, in the light colour there. So the ball goes
-/// dark where the rock around it does, and takes on the colour of the light
-/// it stands in.
+/// Sky light scales the base colour down to the minimum brightness in
+/// the render settings. Voxel light adds an emissive colour scaled by the
+/// voxel falloff and brightness.
 fn dim_walker(
     voxel_world: VoxelWorld<TuningWorld>,
     world: Res<TuningWorld>,
     walker: Query<(&Transform, &MeshMaterial3d<StandardMaterial>), With<Walker>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
 ) {
-    let look = &world.tuning.light.look;
+    let rendering = &world.tuning.light.rendering;
     for (transform, material) in &walker {
         let Some(levels) = voxel_world.light_at(transform.translation.floor().as_ivec3())
         else {
@@ -380,8 +374,11 @@ fn dim_walker(
         let Some(mut material) = materials.get_mut(&material.0) else {
             continue;
         };
-        let shade = look.sky_falloff.at(levels.sky).max(look.minimum_brightness);
-        let glow = look.voxel_falloff.at(levels.voxel) * look.voxel_brightness;
+        let shade = rendering
+            .sky_falloff
+            .at(levels.sky)
+            .max(rendering.minimum_brightness);
+        let glow = rendering.voxel_falloff.at(levels.voxel) * rendering.voxel_brightness;
         let light = levels.voxel_color * glow;
         material.base_color = (WALKER_COLOUR * shade).into();
         material.emissive = LinearRgba::rgb(

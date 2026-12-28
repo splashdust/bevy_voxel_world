@@ -478,9 +478,9 @@ fn apply(world: &mut TuningWorld, panel: &mut Panel, index: usize, value: Value)
     }
 }
 
-/// Applies a slider's value at once if it only changes the look, and when the
-/// drag ends or the last relight has settled otherwise, so dragging relights
-/// as fast as the world keeps up and no faster.
+/// Applies render settings as the slider moves. Other changes wait until
+/// the drag ends or the last relight settles, so dragging a slider cannot
+/// queue more work than the world can process.
 fn slider_moved(
     change: On<ValueChange<f32>>,
     sliders: Query<&SliderOf>,
