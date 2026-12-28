@@ -117,6 +117,32 @@ impl IndexEntry {
     }
 }
 
+/// Replacing an object preserves both the position and the extra fields
+/// of its entry. Only a new key goes at the end of the index.
+fn insert_object<K: Eq + Hash + ToOwned + ?Sized>(
+    entries: &mut HashMap<K::Owned, IndexEntry>,
+    order: &mut Vec<K::Owned>,
+    key: &K,
+    object: ObjectRef,
+) -> Result<Option<ObjectRef>, EditRefusal>
+where
+    K::Owned: Eq + Hash,
+{
+    object.check_size()?;
+    if let Some(entry) = entries.get_mut(key) {
+        return Ok(Some(std::mem::replace(&mut entry.object, object)));
+    }
+    entries.insert(
+        key.to_owned(),
+        IndexEntry {
+            object,
+            other: Map::new(),
+        },
+    );
+    order.push(key.to_owned());
+    Ok(None)
+}
+
 /// A region-keyed part index, as read: the object of each region a section
 /// lists.
 ///
@@ -207,16 +233,7 @@ impl RegionIndex {
         object: ObjectRef,
     ) -> Result<Option<ObjectRef>, EditRefusal> {
         check_region_key(key)?;
-        object.check_size()?;
-        match self.entries.get_mut(&key) {
-            Some(entry) => Ok(Some(std::mem::replace(&mut entry.object, object))),
-            None => {
-                let other = Map::new();
-                self.entries.insert(key, IndexEntry { object, other });
-                self.order.push(key);
-                Ok(None)
-            }
-        }
+        insert_object(&mut self.entries, &mut self.order, &key, object)
     }
 
     /// Removes the region `key` from the index, returning its object.
@@ -392,16 +409,7 @@ impl ColumnsIndex {
         object: ObjectRef,
     ) -> Result<Option<ObjectRef>, EditRefusal> {
         check_columns_key(key)?;
-        object.check_size()?;
-        match self.entries.get_mut(&key) {
-            Some(entry) => Ok(Some(std::mem::replace(&mut entry.object, object))),
-            None => {
-                let other = Map::new();
-                self.entries.insert(key, IndexEntry { object, other });
-                self.order.push(key);
-                Ok(None)
-            }
-        }
+        insert_object(&mut self.entries, &mut self.order, &key, object)
     }
 
     /// Removes the region of columns `key` from the index, returning its
@@ -568,17 +576,7 @@ impl NameIndex {
             let name = name.to_owned();
             return Err(EditRefusal::InvalidName { name, why });
         }
-        object.check_size()?;
-        match self.entries.get_mut(name) {
-            Some(entry) => Ok(Some(std::mem::replace(&mut entry.object, object))),
-            None => {
-                let other = Map::new();
-                self.entries
-                    .insert(name.to_owned(), IndexEntry { object, other });
-                self.order.push(name.to_owned());
-                Ok(None)
-            }
-        }
+        insert_object(&mut self.entries, &mut self.order, name, object)
     }
 
     /// Removes the part `name` from the index, returning its object.
