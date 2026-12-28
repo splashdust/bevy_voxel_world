@@ -1358,3 +1358,43 @@ mod lit {
         assert!(redone(&app).publishes.is_empty());
     }
 }
+
+#[test]
+fn a_material_set_can_draw_while_the_config_texture_is_missing() {
+    use super::{chunk_materials, MissingTextureWorld};
+    let mut app = meshing_app();
+    app.add_plugins(VoxelWorldPlugin::with_config(MissingTextureWorld))
+        .add_systems(Startup, super::spawn_camera::<MissingTextureWorld>);
+    app.update();
+    let configured = app
+        .world()
+        .resource::<crate::voxel_material::LoadingTexture<MissingTextureWorld>>()
+        .handle
+        .clone();
+    app.world_mut()
+        .run_system_once(|mut vw: VoxelWorld<MissingTextureWorld>| {
+            vw.set_materials(Some(materials()));
+        })
+        .unwrap();
+    update_until(&mut app, "the set to draw a chunk", |app| {
+        !chunk_materials::<MissingTextureWorld, DefaultVoxelMaterial>(app).is_empty()
+    });
+    let chunk =
+        chunk_materials::<MissingTextureWorld, DefaultVoxelMaterial>(&mut app)[0].clone();
+    let drawn = |app: &App| {
+        app.world()
+            .resource::<Assets<DefaultVoxelMaterial>>()
+            .get(&chunk)
+            .unwrap()
+            .extension
+            .voxels_texture
+            .clone()
+    };
+    assert_ne!(drawn(&app), configured);
+    app.world_mut()
+        .run_system_once(|mut vw: VoxelWorld<MissingTextureWorld>| vw.set_materials(None))
+        .unwrap();
+    update_until(&mut app, "the set to release its texture", |app| {
+        drawn(app) == configured
+    });
+}

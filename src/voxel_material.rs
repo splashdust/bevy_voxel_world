@@ -36,11 +36,11 @@ use crate::translucency::Mips;
 /// Only worlds with the default material have one.
 #[derive(Resource)]
 pub(crate) struct LoadingTexture<C> {
-    pub is_loaded: bool,
-    /// The image the default material samples. It is the loaded texture
-    /// until the world first turns mips on or takes a material set,
-    /// and from then on an image the world holds alone, built from `source`
-    /// or from the images of the set.
+    /// Whether the configured texture is ready, independent of the set.
+    is_loaded: bool,
+    /// The image the default material samples. A world that needs mips,
+    /// different filtering or a material set builds its own image from
+    /// the loaded texture or from the images of the set.
     pub handle: Handle<Image>,
     /// The loaded texture, until the world copies it to `source`.
     loaded: Option<Handle<Image>>,
@@ -66,6 +66,11 @@ type Built = (
 );
 
 impl<C> LoadingTexture<C> {
+    /// An active set supplies its own texture even while the config loads.
+    pub fn ready(&self) -> bool {
+        self.is_loaded || self.built.0.is_some()
+    }
+
     /// The texture of `handle`, of `layers` stacked layers, which samples by
     /// `filtering` once it's loaded and prepared.
     pub fn new(
@@ -251,8 +256,22 @@ pub(crate) fn follow_mips<C: VoxelWorldConfig, M: VoxelTextureMaterial>(
     world_material: Res<WorldMaterial<C, M>>,
     mut materials: ResMut<Assets<M>>,
 ) {
+    let mut bind = |handle: &Handle<Image>| {
+        for instance in world_material.instances() {
+            if let Some(mut material) = materials.get_mut(instance) {
+                *material.voxels_texture_mut() = handle.clone();
+            }
+        }
+    };
     let set = world_materials.active_set.as_deref();
     if set.is_none() && !texture.is_loaded {
+        // Clearing a set while the config is still loading must also
+        // detach its array from existing instances.
+        if texture.built.0.is_some() {
+            texture.handle = texture.loaded.clone().expect("the config is loading");
+            texture.built = (None, None, ImageFilterMode::Nearest);
+            bind(&texture.handle);
+        }
         return;
     }
     let mips = world_materials.rendering.mips.map(|kind| {
@@ -308,12 +327,6 @@ pub(crate) fn follow_mips<C: VoxelWorldConfig, M: VoxelTextureMaterial>(
                 Ok(image) => image,
                 Err(err) => {
                     warn_once!("The voxel texture gets no mips: {err}");
-                    // The loaded texture keeps drawing as it is, and a
-                    // array of a set draws without mips.
-                    if set.is_none() {
-                        texture.built = wanted;
-                        return;
-                    }
                     source.clone()
                 }
             }
@@ -322,11 +335,7 @@ pub(crate) fn follow_mips<C: VoxelWorldConfig, M: VoxelTextureMaterial>(
     set_filtering(&mut image, wanted.2);
     texture.built = wanted;
     texture.handle = images.add(image);
-    for instance in world_material.instances() {
-        if let Some(mut material) = materials.get_mut(instance) {
-            *material.voxels_texture_mut() = texture.handle.clone();
-        }
-    }
+    bind(&texture.handle);
 }
 
 /// Builds the array texture of a material set: one layer for each
@@ -642,7 +651,12 @@ pub(crate) fn default_material<C: VoxelWorldConfig>(
     let loading_texture: LoadingTexture<C> = match config.voxel_texture() {
         Some((img_path, layers)) => {
             let asset_server = app.world().resource::<AssetServer>();
-            LoadingTexture::new(false, asset_server.load(img_path), layers, filtering)
+            LoadingTexture::new(
+                false,
+                asset_server.load(img_path),
+                layers,
+                ImageFilterMode::Nearest,
+            )
         }
         None => {
             let mut image = Image::from_buffer(
@@ -684,14 +698,12 @@ pub(crate) fn default_material<C: VoxelWorldConfig>(
     material
 }
 
-/// Makes the loaded voxel texture of world `C` an array texture, once it
-/// has loaded, that samples by the filtering of the world and fits the layer
-/// limit of the render device.
+/// Makes the voxel texture of world `C` an array that fits the layer limit
+/// of the render device once the image has loaded.
 pub(crate) fn prepare_texture<C: VoxelWorldConfig>(
     asset_server: Res<AssetServer>,
     mut loading_texture: ResMut<LoadingTexture<C>>,
     mut images: ResMut<Assets<Image>>,
-    materials: Res<WorldMaterials<C>>,
     device: Option<Res<RenderDevice>>,
 ) {
     if loading_texture.is_loaded
@@ -725,8 +737,9 @@ pub(crate) fn prepare_texture<C: VoxelWorldConfig>(
             warn_once!("Failed to prepare voxel texture as a texture array: {err}");
         }
     }
-    set_filtering(&mut image, materials.rendering.texture_filtering);
-    loading_texture.built.2 = materials.rendering.texture_filtering;
+    // Every world loading this path shares the asset. Keep its sampler
+    // fixed. follow_mips builds a private image for any other filter.
+    set_filtering(&mut image, ImageFilterMode::Nearest);
 
     loading_texture.is_loaded = true;
 }

@@ -420,7 +420,7 @@ where
         let Some(material_handle) = world_material.handle.clone() else {
             return;
         };
-        if loading_texture.is_some_and(|texture| !texture.is_loaded) {
+        if loading_texture.is_some_and(|texture| !texture.ready()) {
             return;
         }
 

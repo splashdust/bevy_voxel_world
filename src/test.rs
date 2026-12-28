@@ -1356,6 +1356,57 @@ fn worlds_with_different_voxel_textures_get_different_materials() {
 }
 
 #[test]
+fn worlds_sharing_a_voxel_texture_can_use_different_filters() {
+    use bevy::image::{ImageFilterMode, ImageSampler};
+
+    #[derive(Resource, Clone, Default)]
+    struct LinearWorld;
+    impl VoxelWorldConfig for LinearWorld {
+        type MaterialIndex = u8;
+        type ChunkUserBundle = ();
+
+        fn voxel_texture(&self) -> Option<(String, u32)> {
+            TexturedWorld.voxel_texture()
+        }
+
+        fn material_render_settings(&self) -> MaterialRenderSettings {
+            MaterialRenderSettings {
+                texture_filtering: ImageFilterMode::Linear,
+                ..default()
+            }
+        }
+    }
+
+    let mut app = meshing_app();
+    app.register_asset_loader(bevy::image::ImageLoader::new(
+        bevy::image::CompressedImageFormats::empty(),
+    ))
+    .add_plugins(VoxelWorldPlugin::with_config(TexturedWorld))
+    .add_plugins(VoxelWorldPlugin::with_config(LinearWorld));
+
+    fn filters<C: VoxelWorldConfig>(
+        app: &App,
+    ) -> Option<(ImageFilterMode, ImageFilterMode)> {
+        let world = app.world();
+        let texture = world.resource::<crate::voxel_material::LoadingTexture<C>>();
+        if !texture.ready() {
+            return None;
+        }
+        let image = world.resource::<Assets<Image>>().get(&texture.handle)?;
+        let ImageSampler::Descriptor(sampler) = &image.sampler else {
+            return None;
+        };
+        Some((sampler.min_filter, sampler.mag_filter))
+    }
+    update_until(&mut app, "the shared texture to load", |app| {
+        filters::<TexturedWorld>(app).is_some() && filters::<LinearWorld>(app).is_some()
+    });
+    use ImageFilterMode::{Linear, Nearest};
+    assert_eq!(filters::<TexturedWorld>(&app), Some((Nearest, Nearest)));
+    assert_eq!(filters::<LinearWorld>(&app), Some((Linear, Linear)));
+}
+
+#[test]
 fn a_world_does_not_wait_for_the_voxel_texture_of_a_world_built_after_it() {
     let mut app = meshing_app();
     app.add_plugins(VoxelWorldPlugin::with_config(FloorWorld))
