@@ -43,7 +43,7 @@ When sub-grids are also enabled, `FragmentDetection::auto_lift` can be set to au
 
 ### Light colour
 
-Voxel light can now take a colour. An emissive material declares it with `Emission::with_color`, and where light of several colours meets, the colours mix. A world whose emissive materials are all white skips colour computation.
+Voxel light can now take a colour. An emissive material declares it with `Emission::with_color`, and where light of several colours meets, the colours mix. A world whose emissive materials are all white does no colour computation, so performance should not be impacted unless colour is used.
 
 The computational cost of coloured light grows mainly with these factors:
 
@@ -209,7 +209,7 @@ Both kinds stop at solid voxels.
 
 Each chunk works out its light in its own chunk task, then works it out again when neighbouring chunks or edits arrive, while chunks above LOD level 0 use a cheaper solve from their own cells. Shaders read the light from a 3D texture with one slot per chunk, so meshes stay shared.
 
-This release supports white voxel light. Regular coloured Bevy lights can add tint and glow.
+For now only white light is supported, but regular colored Bevy lights can be used to add tint and glow. Colored light propagation in bevy_voxel_world may be added in a future update.
 
 ## 0.19.1
 
@@ -257,9 +257,11 @@ This release supports white voxel light. Regular coloured Bevy lights can add ti
 
 - Chunk data no longer waits for the voxel texture to load; only meshes do.
 
-- The default mesher uses binary greedy meshing to join flat faces into larger quads.
+- Default mesher changed to a custom binary greedy mesher, about 1.5x faster than the old one. This also means bevy_voxel_world now uses greedy meshing by default, so flat faces are joined into larger quads.
 
 - Chunks are generated nearest the camera first, and spawning rays stop at chunks that aren't generated yet instead of spawning everything behind them, so hidden chunks are less likely to spawn.
+
+- Plus various minor optimizations here and there. Overall performance improvements of around 2.5x.
 
 ### Bug fixes
 
@@ -726,7 +728,7 @@ The `VoxelWorldRaycast` system param now also requires the same config type para
 ## 0.3.1
 
 - Add lookup map for mesh handles. This allows `bevy_voxel_world` to re-use mesh handles for identical chunks and thereby utilising Bevy's automatic instancing while also avoiding redundant meshing.
-- Use ray casting by default for chunk discovery. Select `ChunkSpawnStrategy::Close` to use flood fill.
+- Change the default chunk discovery algorith to only use ray cating. This uses less CPU than the previous flood fill method, and also works with larger spawn distances. The flood fill method can still be used by setting `ChunkSpawnStrategy::Close`
 - Add various config options for tuning spawning behaviour for different needs.
 
 ## 0.3.0
@@ -740,7 +742,7 @@ The `VoxelWorldRaycast` system param now also requires the same config type para
 
 ## 0.2.1
 
-- Move voxel data into `ChunkMap` so `get_voxel()` can look up a chunk directly.
+- Move voxel data to `ChunkMap` instead of the `Chunk` component. This makes `get_voxel()` much faster, because we don't need to `collect()` all the `Chunk`s to find the correct voxel data.
 
 ## 0.2.0
 
