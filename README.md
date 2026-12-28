@@ -16,19 +16,9 @@ This plugin makes it easy to generate and modify voxel terrains in Bevy. `bevy_v
 $ cargo run -r --example bombs
 ```
 
-The world can be controlled in two main ways: through a generator, and directly by `set_voxel` and `get_voxel` functions. The world has two "layers" of voxel information, one that is procedural and determined by the generator, and one that is controlled by `set_voxel` and persisted in a `HashMap`. The persistent layer always overrides the procedural layer. This way, the world can be infinitely large, but we only need to store information about voxels that are deliberately changed. In the current implementation, the proceduaral layer is cached for spawned chunks, so it may still use a lot of memory if the spawning distance is large.
+The world can be controlled in two main ways: through a generator, and directly by `set_voxel` and `get_voxel` functions. The world has two "layers" of voxel information, one that is procedural and determined by the generator, and one that is controlled by `set_voxel` and persisted in a `HashMap`. The persistent layer always overrides the procedural layer. This way, the world can be infinitely large, but we only need to store information about voxels that are deliberately changed.
 
-For flat ground, add this method to your `VoxelWorldConfig` implementation.
-
-```rust
-fn generator(&self) -> impl VoxelWorldGenerator<u8> {
-    generator_fn(|_key| {
-        |pos| if pos.y < 0 { WorldVoxel::Solid(0) } else { WorldVoxel::Air }
-    })
-}
-```
-
-For hills and valleys, see the [`noise_terrain` example](https://github.com/splashdust/bevy_voxel_world/blob/main/examples/noise_terrain.rs).
+Check out the [getting started guide](https://splashdust.github.io/bevy_voxel_world/docs/guides/?topic=hello-voxel) for a walkthrough on how to use bevy_voxel_world.
 
 ## Basic setup
 
@@ -78,6 +68,20 @@ This will update the voxel value at the given location in the persisting `HashMa
 Voxels are keyed by their XYZ coordinate in the world, specified by an `IVec3`. The type of voxel is specified by the `WorldVoxel` type. A voxel can be `Unset`, `Air` or `Solid`.
 
 <img width="800" height="445" alt="" src="https://raw.githubusercontent.com/splashdust/bevy_voxel_world/main/assets/readme/voxel_animation.webp" />
+
+### Supplying the generated layer
+
+The generated layer is created by a generator function, which BVW calls to figure out the voxel data at each location:
+
+```rust
+fn generator(&self) -> impl VoxelWorldGenerator<u8> {
+    generator_fn(|_key| {
+        |pos| if pos.y < 0 { WorldVoxel::Solid(0) } else { WorldVoxel::Air } // Flat ground everywhere
+    })
+}
+```
+
+For an example of generating with noise, check out the [`noise_terrain` example](https://github.com/splashdust/bevy_voxel_world/blob/main/examples/noise_terrain.rs).
 
 ## Voxel materials
 
