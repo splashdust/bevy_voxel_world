@@ -535,7 +535,7 @@ impl<R: Row> LightBox<R> {
                         }
                     }
                 }
-                self.hash_faces(round, faces);
+                hash_faces(&self.fresh, &self.z_faces, round, faces);
             }
             // The shell lies one voxel outside the chunk, where rounds up to
             // the box's reach minus one still work.
@@ -1052,16 +1052,11 @@ impl<R: Row> LightBox<R> {
         let (reach, side) = (self.reach, self.side);
         for y in 0..CHUNK {
             let row = reach + (y + reach) * side;
-            let (mut near, mut far) = (0u32, 0u32);
             for x in 0..CHUNK {
-                let column = (self.reached[row + x] >> reach).low_u32();
-                self.fresh[x + y * CHUNK] = column;
-                near |= (column & 1) << x;
-                far |= (column >> (CHUNK - 1)) << x;
+                self.fresh[x + y * CHUNK] = (self.reached[row + x] >> reach).low_u32();
             }
-            self.z_faces[y] = [near, far];
         }
-        self.hash_faces(0, faces);
+        hash_direct_faces(&self.fresh, faces);
     }
 
     /// Mixes into the Y faces' hashes the voxels on them that the pass along x
@@ -1106,30 +1101,6 @@ impl<R: Row> LightBox<R> {
             }
             mix_word(&mut faces[Face::NegZ as usize], tag, y, near);
             mix_word(&mut faces[Face::PosZ as usize], tag, y, far);
-        }
-    }
-
-    /// Mixes into `faces` the chunk's face voxels in `fresh`, which `round`
-    /// reached.
-    ///
-    /// Every face is hashed after a whole round. With round spread, the Y
-    /// faces are also hashed after the pass along x, and the Z faces after the
-    /// pass along y: a voxel reached by then sends light across those faces in
-    /// the same round, one reached later only in the next.
-    fn hash_faces(&self, round: usize, faces: &mut [u64; 6]) {
-        let fresh = &self.fresh;
-        let tag = Stage::Round(round).tag();
-        let last = (CHUNK - 1) * CHUNK;
-        for i in 0..CHUNK {
-            let row = &fresh[i * CHUNK..(i + 1) * CHUNK];
-            mix_word(&mut faces[Face::NegX as usize], tag, i, row[0]);
-            mix_word(&mut faces[Face::PosX as usize], tag, i, row[CHUNK - 1]);
-            mix_word(&mut faces[Face::NegY as usize], tag, i, fresh[i]);
-            mix_word(&mut faces[Face::PosY as usize], tag, i, fresh[last + i]);
-        }
-        for (y, [near, far]) in self.z_faces.iter().enumerate() {
-            mix_word(&mut faces[Face::NegZ as usize], tag, y, *near);
-            mix_word(&mut faces[Face::PosZ as usize], tag, y, *far);
         }
     }
 
@@ -1197,6 +1168,47 @@ impl<R: Row> LightBox<R> {
             }
         }
         changed
+    }
+}
+
+/// Hashes the voxels lit at round zero, including when direct sky lights
+/// every open voxel and the solver skips the spread.
+pub(crate) fn hash_direct_faces(lit: &[u32], faces: &mut [u64; 6]) {
+    let mut z_faces = [[0; 2]; CHUNK];
+    for (row, [near, far]) in lit.as_chunks::<CHUNK>().0.iter().zip(&mut z_faces) {
+        for (x, column) in row.iter().enumerate() {
+            *near |= (column & 1) << x;
+            *far |= (column >> (CHUNK - 1)) << x;
+        }
+    }
+    hash_faces(lit, &z_faces, 0, faces);
+}
+
+/// Mixes into `faces` the chunk's face voxels in `fresh`, which `round`
+/// reached.
+///
+/// Every face is hashed after a whole round. With round spread, the Y
+/// faces are also hashed after the pass along x, and the Z faces after the
+/// pass along y: a voxel reached by then sends light across those faces in
+/// the same round, one reached later only in the next.
+fn hash_faces(
+    fresh: &[u32],
+    z_faces: &[[u32; 2]; CHUNK],
+    round: usize,
+    faces: &mut [u64; 6],
+) {
+    let tag = Stage::Round(round).tag();
+    let last = (CHUNK - 1) * CHUNK;
+    for i in 0..CHUNK {
+        let row = &fresh[i * CHUNK..(i + 1) * CHUNK];
+        mix_word(&mut faces[Face::NegX as usize], tag, i, row[0]);
+        mix_word(&mut faces[Face::PosX as usize], tag, i, row[CHUNK - 1]);
+        mix_word(&mut faces[Face::NegY as usize], tag, i, fresh[i]);
+        mix_word(&mut faces[Face::PosY as usize], tag, i, fresh[last + i]);
+    }
+    for (y, [near, far]) in z_faces.iter().enumerate() {
+        mix_word(&mut faces[Face::NegZ as usize], tag, y, *near);
+        mix_word(&mut faces[Face::PosZ as usize], tag, y, *far);
     }
 }
 

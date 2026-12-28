@@ -199,12 +199,6 @@ impl FaceHashes {
         let face = face as usize;
         self.sky[face] != other.sky[face] || self.voxel[face] != other.voxel[face]
     }
-
-    /// Returns the face hashes of sky light or voxel light that holds `level`
-    /// in every open voxel, where no kernel run spread it.
-    pub fn uniform(level: u8) -> [u64; 6] {
-        [if level == 0 { 0 } else { mix(0, level as u64) }; 6]
-    }
 }
 
 /// The voxel light of each run on each face of a chunk where two or more
