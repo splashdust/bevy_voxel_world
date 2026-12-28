@@ -42,16 +42,13 @@ fn material_color(slot: u32) -> vec4<f32> {
     return textureLoad(mat_colors, vec2<u32>(slot % width, slot / width), 0);
 }
 
-// The layer of a face with no image, `UNTEXTURED_LAYER` in Rust.
-const UNTEXTURED_LAYER: u32 = 0xffffffffu;
-
 // The texel of the array texture at `uv` in `layer`, or white for a face
-// with no image. The texture is sampled either way, at a layer it holds, so
+// with no image or a layer dropped at the device limit. Sample a valid layer so
 // the sample stays in uniform control flow.
 fn face_texture(uv: vec2<f32>, layer: u32) -> vec4<f32> {
     let last = textureNumLayers(mat_array_texture) - 1u;
     let texel = textureSample(mat_array_texture, mat_array_texture_sampler, uv, min(layer, last));
-    return select(texel, vec4<f32>(1.0), layer == UNTEXTURED_LAYER);
+    return select(texel, vec4<f32>(1.0), layer > last);
 }
 
 @vertex

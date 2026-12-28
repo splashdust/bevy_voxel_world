@@ -115,13 +115,13 @@ fn mask(in: VertexOutput) {
     } else if in.local_normal.y < 0.0 {
         tex_face = 2;
     }
-    // A face with no image masks by its colour's alpha alone, as the main
+    // A missing or dropped layer masks by its colour's alpha alone, as the main
     // pass draws it.
     let layer = in.tex_idx[tex_face];
     let last = textureNumLayers(mat_array_texture) - 1u;
     let texel = textureSample(
         mat_array_texture, mat_array_texture_sampler, in.uv, min(layer, last)).a;
-    let alpha = select(texel, 1.0, layer == 0xffffffffu)
+    let alpha = select(texel, 1.0, layer > last)
         * material_color(in.material_slot).a;
     if alpha < ALPHA_CUTOFF {
         discard;

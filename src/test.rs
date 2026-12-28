@@ -1747,6 +1747,26 @@ fn a_voxel_texture_past_the_layer_limit_drops_the_layers_past_it() {
 }
 
 #[test]
+fn dropping_layers_respects_the_textures_bytes_per_texel() {
+    use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
+
+    // Four single-channel tiles, each 2 x 2.
+    let mut image = Image::new(
+        Extent3d {
+            width: 2,
+            height: 8,
+            depth_or_array_layers: 1,
+        },
+        TextureDimension::D2,
+        (0..16).collect(),
+        TextureFormat::R8Unorm,
+        bevy::asset::RenderAssetUsages::default(),
+    );
+    assert_eq!(prepare_voxel_texture(&mut image, 4, Some(2)).unwrap(), 2);
+    assert_eq!(image.data.as_deref().unwrap(), &[0, 1, 2, 3, 4, 5, 6, 7]);
+}
+
+#[test]
 fn chunk_will_remesh_event_after_set_voxel() {
     let mut app = _test_setup_app();
 

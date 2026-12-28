@@ -15,7 +15,8 @@
 //! It checks three pictures:
 //!
 //! - By default, the shadow of the leaves has holes, lit as the open floor
-//!   is, and the glass casts no shadow.
+//!   is, and the glass casts no shadow. The half of the stone slab mapped
+//!   past the texture array draws white and casts a full shadow.
 //! - Once the world turns `blended_shadows` on, the glass casts a full
 //!   shadow, as the stone does, two frames after the change.
 //! - Once the world turns `blended_shadows` off again and takes a set of
@@ -53,6 +54,9 @@ use std::sync::Arc;
 const STONE: u8 = 0;
 const LEAVES: u8 = 1;
 const GLASS: u8 = 2;
+/// The left half of the stone slab maps past the three layers. Its cutout
+/// must draw and cast a solid shadow, even though the last layer is glass.
+const DROPPED: u8 = 3;
 
 const WIDTH: u32 = 1280;
 const HEIGHT: u32 = 720;
@@ -84,7 +88,8 @@ fn voxel(position: IVec3) -> WorldVoxel {
     ] {
         let inside = position - corner;
         if inside.y == 0 && (0..8).contains(&inside.x) && (0..8).contains(&inside.z) {
-            return WorldVoxel::Solid(material);
+            let dropped = material == STONE && inside.x < 4;
+            return WorldVoxel::Solid(if dropped { DROPPED } else { material });
         }
     }
     WorldVoxel::Air
@@ -112,6 +117,7 @@ impl VoxelWorldConfig for ShadowWorld {
 
     fn translucent_materials(&self) -> Vec<(u8, Translucency)> {
         vec![
+            (DROPPED, Translucency::cutout()),
             (LEAVES, Translucency::cutout()),
             (GLASS, Translucency::blended()),
         ]
@@ -143,7 +149,7 @@ struct Plan {
     failed: bool,
 }
 
-fn main() {
+fn main() -> AppExit {
     let mut app = App::new();
     app.add_plugins(
         DefaultPlugins
@@ -166,7 +172,7 @@ fn main() {
     app.sub_app_mut(RenderApp)
         .insert_resource(renderer_ready)
         .add_systems(Render, follow_renderer_ready.in_set(RenderSystems::Cleanup));
-    app.run();
+    app.run()
 }
 
 fn setup(mut commands: Commands, mut images: ResMut<Assets<Image>>) {
@@ -326,6 +332,8 @@ struct Shadows {
     /// of the glass.
     open_color: [u8; 3],
     through_glass: [u8; 3],
+    dropped: u8,
+    textured: u8,
     stone: Vec<u8>,
     leaves: Vec<u8>,
     glass: Vec<u8>,
@@ -366,6 +374,8 @@ impl Shadows {
                 global,
                 Vec3::new(GLASS_SLAB.x as f32 + 4.0, top, GLASS_SLAB.z as f32 + 2.0),
             )?,
+            dropped: brightness_at(image, camera, global, Vec3::new(-14., top, 2.))?,
+            textured: brightness_at(image, camera, global, Vec3::new(-10., top, 2.))?,
             stone: shadow(STONE_SLAB)?,
             leaves: shadow(LEAVES_SLAB)?,
             glass: shadow(GLASS_SLAB)?,
@@ -394,6 +404,18 @@ fn lit_share(samples: &[u8], midpoint: u8) -> f32 {
 /// The hole in each voxel of leaves covers a quarter of its face, so about a
 /// quarter of the shadow of the leaves is lit. The glass casts no shadow.
 fn default_shadows(shadows: &Shadows) -> Result<String, String> {
+    // A dropped layer draws white and the neighbouring stone draws grey.
+    // midpoint also checks that the whole slab casts a shadow.
+    if shadows.dropped <= shadows.textured {
+        return Err(format!(
+            "dropped layer {}, grey stone {}",
+            shadows.dropped, shadows.textured
+        ));
+    }
+    leaves_and_glass(shadows)
+}
+
+fn leaves_and_glass(shadows: &Shadows) -> Result<String, String> {
     let midpoint = shadows.midpoint()?;
     let leaves = lit_share(&shadows.leaves, midpoint);
     let glass = lit_share(&shadows.glass, midpoint);
@@ -471,6 +493,7 @@ fn set_materials() -> MaterialSet<u8> {
     let mut materials = MaterialSet::new(FallbackMaterial::default());
     let leaves =
         materials.add_image(MaterialImage::from_rgba8(side, side, texels).unwrap());
+    materials.insert(DROPPED, VoxelMaterial::default());
     materials.insert(
         STONE,
         VoxelMaterial {
@@ -501,7 +524,7 @@ fn set_materials() -> MaterialSet<u8> {
 /// the image of the set, the glass casts no shadow, and the floor shows
 /// through the glass, tinted red.
 fn material_shadows(shadows: &Shadows) -> Result<String, String> {
-    let note = default_shadows(shadows)?;
+    let note = leaves_and_glass(shadows)?;
     let [r, g, b] = shadows.through_glass;
     let open = shadows.open_color;
     let note = format!(

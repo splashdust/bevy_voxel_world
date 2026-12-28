@@ -755,9 +755,9 @@ pub(crate) fn prepare_voxel_texture(
     if !is_array {
         image.reinterpret_stacked_2d_as_array(texture_layers)?;
         if kept < texture_layers {
-            let size = image.texture_descriptor.size;
             if let Some(data) = image.data.as_mut() {
-                data.truncate((size.width * size.height * 4 * kept) as usize);
+                let layer_bytes = data.len() / texture_layers as usize;
+                data.truncate(layer_bytes * kept as usize);
             }
             image.texture_descriptor.size.depth_or_array_layers = kept;
         }
