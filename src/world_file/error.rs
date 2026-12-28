@@ -349,6 +349,8 @@ pub enum ReadPartError {
     FileFailed(WorldFileProblem),
     /// The manifest has no section of this ID.
     NoSection(u64),
+    /// The derived section was built from a source that changed or disappeared.
+    StaleSection(u64),
     /// The section has no part of this key. A part of an unkeyed section has
     /// the key [`PartKey::Unkeyed`], and a part of a keyed section has the key
     /// type of the section.
@@ -384,6 +386,7 @@ impl fmt::Display for ReadPartError {
             Self::NoSection(section) => {
                 write!(f, "the world file has no section {section}")
             }
+            Self::StaleSection(section) => write!(f, "section {section} is stale"),
             Self::NoPart { section, key } => {
                 write!(f, "section {section} has no part at {key}")
             }

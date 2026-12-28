@@ -1140,3 +1140,23 @@ fn a_reload_retries_a_missing_unkeyed_part_and_a_missing_index_of_delivered_kind
         ]
     );
 }
+
+#[test]
+fn a_section_whose_source_is_missing_is_skipped() {
+    let mut files = owned_file(vec![owned(
+        "mygame:chests",
+        OwnedParts::Unkeyed(b"stale".to_vec()),
+    )]);
+    edit_manifest(&mut files, |manifest| {
+        sections(manifest)[0]["sources"] =
+            serde_json::json!([{"section": 99, "hash": "0".repeat(64)}]);
+    });
+    let (mut app, _) = app_serving::<ChestWorld, _>(files);
+    let seen = record_parts(&mut app);
+    update_until(&mut app, "ready", |_| heard(&seen).contains(&Heard::Ready));
+    assert_eq!(heard(&seen), [Heard::Ready]);
+    assert_eq!(
+        read_part(&mut app, 1, PartKey::Unkeyed),
+        Err(ReadPartError::StaleSection(1))
+    );
+}

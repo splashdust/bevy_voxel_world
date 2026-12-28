@@ -206,7 +206,7 @@
 //! The world file reads their bytes, and never what the bytes mean. A game
 //! gets them in two ways:
 //!
-//! - [`WorldFileGenerator::deliver_kind`] delivers every section of a kind on
+//! - [`WorldFileGenerator::deliver_kind`] delivers each source section of a kind on
 //!   the grid of the world by reach, as markers are delivered. The one part
 //!   of an unkeyed section arrives with [`PartArrived`] before
 //!   [`WorldFileReady`]. Each part of a region-keyed section arrives with
@@ -214,8 +214,8 @@
 //!   [`PartLeft`]. Each part of a section keyed by region of columns does
 //!   the same, as the reach first reaches its columns at any height. Worlds
 //!   sharing a file get a kind if any of them asks for it.
-//! - [`WorldFile::read_part`] reads any part of any section, on any grid and
-//!   of any kind, when the game needs it. A name-keyed section, such as one
+//! - [`WorldFile::read_part`] reads parts of source and fresh derived sections
+//!   of any kind on any grid. A name-keyed section, such as one
 //!   holding textures under names like `"textures/stone.png"`, is read only
 //!   this way.
 //!
@@ -474,7 +474,7 @@
 //! - the delivery of [`PartArrived`] and [`PartLeft`].
 //!
 //! [`WorldFile::sections`] lists the sections of every grid, and
-//! [`WorldFile::read_part`] reads a part of any of them.
+//! [`WorldFile::read_part`] reads parts on any grid, unless the section is stale.
 //!
 //! # Multiplayer
 //!

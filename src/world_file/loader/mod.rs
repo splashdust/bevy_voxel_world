@@ -1146,6 +1146,7 @@ pub(super) fn coarse_section(manifest: &Manifest) -> Option<(&SectionEntry, Vec<
 /// this reader reads up front, for the parts it lists.
 fn reads_index_of(entry: &SectionEntry) -> bool {
     !entry.is_bvw()
+        && !entry.is_derived()
         && matches!(entry.content(), SectionContent::Keyed { .. })
         && entry
             .read_blockers()
@@ -1161,7 +1162,16 @@ fn deliverable(entry: &SectionEntry) -> bool {
         SectionContent::Unkeyed(_) => true,
         content => content.is_region_keyed() || content.is_columns_keyed(),
     };
-    !entry.is_bvw() && entry.on_world_grid() && keys && entry.read_blockers().is_empty()
+    keys && game_source(entry)
+}
+
+/// Games receive source sections automatically. A fresh alternative
+/// encoding is available only through an explicit request for its bytes.
+fn game_source(entry: &SectionEntry) -> bool {
+    !entry.is_bvw()
+        && !entry.is_derived()
+        && entry.on_world_grid()
+        && entry.read_blockers().is_empty()
 }
 
 /// What a pull needs next, given what the file knows.

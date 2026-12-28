@@ -466,6 +466,9 @@ pub(super) fn resolve<I>(
     let Some(entry) = section_of(manifest, section) else {
         return Resolution::Fail(ReadPartError::NoSection(section));
     };
+    if entry.derivation().is_some_and(|derived| !derived.fresh) {
+        return Resolution::Fail(ReadPartError::StaleSection(section));
+    }
     let blockers = entry.read_blockers();
     if !blockers.is_empty() {
         return Resolution::Fail(ReadPartError::Unusable { section, blockers });

@@ -215,8 +215,8 @@ impl<I: Copy + Send + Sync + 'static> WorldFileGenerator<I> {
     /// Delivers the sections of kind `kind` to the game, by the streaming
     /// reach of this world, as [`PartArrived`] and [`PartLeft`] messages.
     ///
-    /// `kind` is a kind of the game, such as `"mygame:chests"`. Every section
-    /// of that kind on the grid of the world is delivered by its parts:
+    /// `kind` is a kind of the game, such as `"mygame:chests"`. Each source
+    /// section of that kind on the grid of the world is delivered by its parts:
     ///
     /// - the one part of an unkeyed section arrives before
     ///   [`WorldFileReady`], which waits for it;
@@ -227,9 +227,9 @@ impl<I: Copy + Send + Sync + 'static> WorldFileGenerator<I> {
     ///   leaves in the same way, by the reach of its columns at every height;
     /// - a name-keyed section isn't delivered.
     ///
-    /// The world file keeps nothing of the bytes it delivers. Any part of any
-    /// section, on any grid, can also be read when the game needs it, with
-    /// [`WorldFile::read_part`]. A kind of the crate, under `bvw:`, isn't
+    /// The world file keeps nothing of the bytes it delivers. A game can
+    /// also read parts of source and fresh derived sections on any grid
+    /// with [`WorldFile::read_part`]. A kind of the crate, under `bvw:`, isn't
     /// delivered this way, and is ignored with a warning.
     ///
     /// When several generators open the same world file, a kind is delivered

@@ -194,8 +194,8 @@ impl<I: Copy + Send + Sync + 'static> WorldFile<I> {
     /// Reads the part of section `section` at `key`, and gives its bytes,
     /// checked against the hash of the part and decompressed.
     ///
-    /// It reads any part of any section, on any grid, whatever its kind,
-    /// including a part of a name-keyed section, which is never delivered
+    /// It reads source sections and fresh derived sections on any grid,
+    /// including parts of a name-keyed section, which is never delivered
     /// any other way:
     ///
     /// ```no_run
@@ -229,8 +229,8 @@ impl<I: Copy + Send + Sync + 'static> WorldFile<I> {
     /// A read waits while the world file is still loading what it needs,
     /// and while a fetch fails in passing. It gives an error when the world
     /// file failed, when the section or the key isn't listed, when the
-    /// section stores its parts in a form this reader can't read, or when
-    /// the part or the part index of its section fails for good.
+    /// section is stale or stores its parts in a form this reader can't read,
+    /// or when the part or the part index of its section fails for good.
     pub fn read_part(
         &self,
         section: u64,

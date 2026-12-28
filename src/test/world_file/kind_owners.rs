@@ -449,6 +449,25 @@ fn an_owner_judges_checks_and_installs_its_sections_before_the_file_is_ready() {
 }
 
 #[test]
+fn an_owner_receives_the_source_and_skips_a_fresh_alternative_encoding() {
+    let mut files = owned_file(vec![
+        owned("mygame:chests", OwnedParts::Unkeyed(b"loot".to_vec())),
+        owned("mygame:chests", OwnedParts::Unkeyed(b"other".to_vec())),
+    ]);
+    let manifest = format::manifest::Manifest::parse(&files["manifest.json"]).unwrap();
+    let hash = manifest.sections()[0].hash().to_string();
+    edit_manifest(&mut files, |manifest| {
+        sections(manifest)[1]["sources"] =
+            serde_json::json!([{"section": 1, "hash": hash}]);
+    });
+    let other = part_of(&files, b"other");
+    let (mut app, source, log) = owned_app::<Chests>(files);
+    until_heard_ready(&mut app, &log);
+    assert_eq!(log.installs(), [vec![(1, Some(b"loot".to_vec()))]]);
+    assert_eq!(source.reads(other), 0);
+}
+
+#[test]
 fn a_later_owner_installs_without_an_optional_part_that_failed_for_good() {
     let mut files = chests_file(b"loot table");
     let part = part_of(&files, b"loot table");

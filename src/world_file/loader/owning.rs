@@ -418,11 +418,11 @@ fn handed_over(entry: &SectionEntry, fresh: &HashSet<u64>) -> bool {
     if matches!(entry.kind(), COLUMNS_KIND | HINT_BOUNDS_KIND) {
         return fresh.contains(&entry.id());
     }
-    let usable = match entry.is_bvw() {
-        true => entry.blockers().is_empty(),
-        false => entry.on_world_grid() && entry.read_blockers().is_empty(),
-    };
-    usable && entry.derivation().is_none_or(|derivation| derivation.fresh)
+    if entry.is_bvw() {
+        !entry.is_derived() && entry.blockers().is_empty()
+    } else {
+        game_source(entry)
+    }
 }
 
 /// Returns the one part of `entry` when it is unkeyed, as a section shows its
