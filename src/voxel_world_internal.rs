@@ -99,10 +99,20 @@ impl<C: VoxelWorldConfig> ChunkLookup for Chunks<'_, C> {
     }
 }
 
-#[derive(SystemParam, Deref)]
+#[derive(SystemParam)]
 pub struct CameraInfo<'w, 's, C: VoxelWorldConfig>(
     Query<'w, 's, (&'static Camera, &'static GlobalTransform), With<VoxelWorldCamera<C>>>,
 );
+
+impl<C: VoxelWorldConfig> CameraInfo<'_, '_, C> {
+    /// Returns every marked camera for streaming, including inactive cameras.
+    pub(crate) fn snapshots(&self) -> Vec<CameraSnapshot> {
+        self.0
+            .iter()
+            .map(|(camera, transform)| CameraSnapshot::of(camera, transform))
+            .collect()
+    }
+}
 
 #[derive(Component)]
 pub(crate) struct NeedsMaterial<C>(PhantomData<C>);
@@ -225,11 +235,7 @@ where
     ) {
         #[cfg(feature = "trace")]
         let _span = bevy::log::info_span!("stream_chunks").entered();
-        let cameras: Vec<_> = camera_info
-            .iter()
-            .filter(|(camera, _)| camera.is_active)
-            .map(|(camera, transform)| CameraSnapshot::of(camera, transform))
-            .collect();
+        let cameras = camera_info.snapshots();
         let regenerated = requests.take_regenerated();
         if cameras.is_empty() {
             // Voxel edits made while no camera plans aren't flooded from, so

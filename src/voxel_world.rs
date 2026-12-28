@@ -31,8 +31,11 @@ use crate::{
     voxel_edits::{VoxelEditReader, VoxelEdits},
 };
 
-/// This component is used to mark Cameras that bevy_voxel_world should use to determine
-/// which chunks to spawn and despawn.
+/// Marks a camera that drives chunk streaming and LOD selection for world `C`.
+///
+/// Streaming continues when [`Camera::is_active`] is `false`. Only active
+/// cameras sort blended faces. Remove this marker to stop streaming around
+/// the camera.
 #[derive(Component)]
 pub struct VoxelWorldCamera<C> {
     _marker: PhantomData<C>,
