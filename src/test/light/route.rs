@@ -132,14 +132,18 @@ fn floor_shown(world: FloorLampWorld) -> App {
     app
 }
 
-/// Runs `app` until the chunks at `positions` show their meshes.
+/// A mesh can appear with a full-sky tag before the chunk's light lands.
+/// Wait for the meshes and their lighting before reading tags or slots.
 fn run_until_shown(app: &mut App, positions: impl Iterator<Item = IVec3> + Clone) {
-    update_until(app, "the floor chunks to be shown", |app| {
+    update_until(app, "the floor meshes and their light to settle", |app| {
         positions.clone().all(|position| {
             chunk_status::<FloorLampWorld>(app, position) == Some(ChunkStatus::Ready)
                 && chunk_entity(app, position)
                     .is_some_and(|entity| app.world().get::<Mesh3d>(entity).is_some())
-        })
+        }) && app
+            .world_mut()
+            .run_system_once(|world: VoxelWorld<FloorLampWorld>| world.light_is_settled())
+            .unwrap()
     });
 }
 
