@@ -1201,3 +1201,24 @@ fn a_manifest_at_format_version_zero_is_refused() {
     });
     assert!(Manifest::parse(&serde_json::to_vec(&bytes).unwrap()).is_err());
 }
+
+#[test]
+fn moving_a_point_to_a_voxel_removes_its_rotation() {
+    let mut marker =
+        MarkerRecord::new(Uuid::nil(), "chest", MarkerLocation::Point(DVec3::ZERO))
+            .unwrap();
+    marker.set_rotation(Some(glam::DQuat::IDENTITY)).unwrap();
+    assert_eq!(
+        marker.set_rotation(Some(glam::DQuat::from_xyzw(0., 0., 0., 2.))),
+        Err(EditRefusal::NonUnitRotation)
+    );
+    assert_eq!(marker.rotation(), Some(glam::DQuat::IDENTITY));
+    marker
+        .set_location(MarkerLocation::Voxel(IVec3::ZERO))
+        .unwrap();
+    assert!(!marker.to_json().contains_key("rotation"));
+    assert_eq!(
+        marker.set_rotation(Some(glam::DQuat::IDENTITY)),
+        Err(EditRefusal::RotationWithoutPoint)
+    );
+}

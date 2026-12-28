@@ -124,21 +124,31 @@ impl MarkerRecord {
 
     /// Moves the marker to `location`. A location that is unknown, an empty
     /// range or a point that isn't finite is refused. A range moved to
-    /// another range keeps its other fields.
+    /// another range keeps its other fields. Only a point keeps its rotation.
     pub fn set_location(&mut self, location: MarkerLocation) -> Result<(), EditRefusal> {
         check_location(location)?;
         if !matches!(location, MarkerLocation::Range(_)) {
             self.range_other.clear();
         }
+        if !matches!(location, MarkerLocation::Point(_)) {
+            self.rotation = None;
+        }
         self.location = location;
         Ok(())
     }
 
-    /// Sets the rotation of the marker, or removes it with `None`. A rotation
-    /// that isn't finite is refused.
+    /// Sets the rotation of a point to a unit quaternion, or clears it with `None`.
     pub fn set_rotation(&mut self, rotation: Option<DQuat>) -> Result<(), EditRefusal> {
-        if rotation.is_some_and(|rotation| !rotation.is_finite()) {
-            return Err(EditRefusal::NotFinite("rotation"));
+        if let Some(rotation) = rotation {
+            if !rotation.is_finite() {
+                return Err(EditRefusal::NotFinite("rotation"));
+            }
+            if !matches!(self.location, MarkerLocation::Point(_)) {
+                return Err(EditRefusal::RotationWithoutPoint);
+            }
+            if !rotation.is_normalized() {
+                return Err(EditRefusal::NonUnitRotation);
+            }
         }
         self.rotation = rotation;
         Ok(())

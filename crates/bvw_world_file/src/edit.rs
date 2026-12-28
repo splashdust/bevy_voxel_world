@@ -63,6 +63,10 @@ pub enum EditRefusal {
     MarkerIdTaken(Uuid),
     /// The location of a marker can't be set to an unknown one.
     UnknownLocation,
+    /// A rotation can only be set on a point.
+    RotationWithoutPoint,
+    /// The rotation isn't a unit quaternion.
+    NonUnitRotation,
     /// The `range` of a marker would hold no voxel.
     EmptyRange { min: IVec3, max: IVec3 },
     /// The field would hold a number that isn't finite.
@@ -126,6 +130,8 @@ impl fmt::Display for EditRefusal {
             Self::UnknownLocation => {
                 f.write_str("A marker can't be given a location a reader doesn't know")
             }
+            Self::RotationWithoutPoint => f.write_str("Only a point can have a rotation"),
+            Self::NonUnitRotation => f.write_str("A rotation must be a unit quaternion"),
             Self::EmptyRange { min, max } => write!(
                 f,
                 "A marker's `range` from {min} to {max} would hold no voxel"

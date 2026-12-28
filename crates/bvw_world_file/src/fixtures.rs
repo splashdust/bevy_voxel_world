@@ -9,7 +9,7 @@
 
 use std::path::PathBuf;
 
-use glam::{DQuat, DVec3, IVec2, IVec3, UVec2};
+use glam::{DVec3, IVec2, IVec3, UVec2};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
@@ -448,15 +448,18 @@ fn marker(
 
 /// Returns the spawn point of the markers fixtures, a point with a rotation.
 pub fn spawn_marker() -> MarkerRecord {
-    let mut spawn = marker(
-        "7c9e6679-7425-40de-944b-e07fc1f90ae7",
-        "spawn",
-        MarkerLocation::Point(DVec3::new(10.5, 64.0, -3.5)),
-        &[],
-    );
-    let rotation = DQuat::from_xyzw(0.0, 0.707, 0.0, 0.707);
-    spawn.set_rotation(Some(rotation)).unwrap();
-    spawn
+    // Keep the rounded quaternion of the original fixture exactly as read.
+    super::markers::MarkersPart::parse(
+        br#"{"markers":[{
+        "id":"7c9e6679-7425-40de-944b-e07fc1f90ae7","class":"spawn",
+        "point":[10.5,64.0,-3.5],"rotation":[0,0.707,0,0.707]
+    }]}"#,
+    )
+    .unwrap()
+    .markers()
+    .next()
+    .unwrap()
+    .clone()
 }
 
 /// Returns the chest of the markers fixtures, at a voxel, with its loot.
