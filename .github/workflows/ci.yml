@@ -84,7 +84,12 @@ jobs:
       - name: Check that automatic line endings preserve fixture bytes
         run: |
           checkout=$(mktemp -d)
-          paths=(crates/bvw_world_file/fixtures crates/bvw_terrain_core/tests/fixtures assets/world_files)
+          paths=(
+            crates/bvw_world_file/fixtures
+            crates/bvw_terrain_core/tests/fixtures
+            crates/bvw_terrain_core/benches/reference
+            assets/world_files
+          )
           git ls-files -z -- "${paths[@]}" | git -c core.autocrlf=true checkout-index -z --stdin --prefix="$checkout/"
           for path in "${paths[@]}"; do
             diff -qr "$path" "$checkout/$path"

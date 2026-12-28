@@ -1,3 +1,4 @@
 crates/bvw_world_file/fixtures/** -text
 crates/bvw_terrain_core/tests/fixtures/** -text
+crates/bvw_terrain_core/benches/reference/** -text
 assets/world_files/** -text
