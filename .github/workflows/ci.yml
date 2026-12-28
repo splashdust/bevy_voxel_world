@@ -26,7 +26,8 @@ jobs:
   test:
     name: Test Suite (${{ matrix.features.name }})
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    # A cold Bevy build can take 26 minutes before the lighting tests start.
+    timeout-minutes: ${{ contains(matrix.features.flags, 'light_propagation') && 60 || 30 }}
     strategy:
       fail-fast: false
       matrix:
@@ -42,6 +43,15 @@ jobs:
     env:
       RUSTFLAGS: "-C debuginfo=0"
     steps:
+      # Compiling the combined world file and lighting tests can use over
+      # 19 GiB. Keep the extra swap outside the checkout and Cargo cache.
+      - name: Add swap for lighting test builds
+        if: contains(matrix.features.flags, 'light_propagation')
+        run: |
+          swap=$(sudo mktemp /mnt/bvw-swap.XXXXXXXX)
+          sudo fallocate -l 8G "$swap"
+          sudo mkswap "$swap"
+          sudo swapon "$swap"
       - name: Checkout sources
         uses: actions/checkout@v4
       - name: Install stable toolchain
@@ -196,7 +206,8 @@ jobs:
   terrain:
     name: Test Suite (bvw_terrain)
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    # Allow for a cold Bevy build and the exhaustive terrain checks.
+    timeout-minutes: 60
     env:
       RUSTFLAGS: "-C debuginfo=0"
     steps:
