@@ -16,13 +16,13 @@ use crate::{
     configuration::{DefaultWorld, VoxelWorldConfig},
     edits::EditsCommitted,
     generator::WorldGenerator,
-    material_looks::MaterialRenderSettings,
-    material_table::{DrawnLooks, UntexturedImages, WorldMaterials},
+    material_table::{MaterialRenderer, UntexturedImages, WorldMaterials},
+    materials::MaterialRenderSettings,
     meshing::FaceGroup,
     voxel_material::{
-        add_shaders, default_material, follow_look_colors, follow_mips, prepare_texture,
-        write_material_colors, DefaultVoxelMaterial, LoadingTexture, MaterialColors,
-        VoxelTextureMaterial, VOXEL_TEXTURE_SHADER_HANDLE,
+        add_shaders, default_material, follow_material_colors, follow_mips,
+        prepare_texture, write_material_colors, DefaultVoxelMaterial, LoadingTexture,
+        MaterialColors, VoxelTextureMaterial, VOXEL_TEXTURE_SHADER_HANDLE,
     },
     voxel_world::*,
     voxel_world_internal::{GroupChildren, Internals, SpawnMeshes},
@@ -449,14 +449,14 @@ fn add_default_material_path<C: VoxelWorldConfig>(app: &mut App, config: &C) {
 /// Sets up writing the material colours of world `C`, whose default material
 /// has type `M`, into its colour table whenever they change.
 ///
-/// The colours follow the set of material looks of the world, so a change of
+/// The colours follow the material set of the world, so a change of
 /// colour reaches the table in the frame the world takes the set.
 fn add_material_colors<C: VoxelWorldConfig, M: VoxelTextureMaterial>(app: &mut App) {
-    app.insert_resource(DrawnLooks::<C>::new(false));
+    app.insert_resource(MaterialRenderer::<C>::new(false));
     app.add_systems(
         Update,
         (
-            follow_look_colors::<C>.run_if(resource_changed::<WorldMaterials<C>>),
+            follow_material_colors::<C>.run_if(resource_changed::<WorldMaterials<C>>),
             write_material_colors::<C, M>.run_if(resource_changed::<MaterialColors<C>>),
         )
             .chain()
@@ -511,7 +511,7 @@ fn add_custom_material_path<C: VoxelWorldConfig, M: Material>(
     });
     let make_variant = make_variant.or_else(standard_material_variant);
     add_material_path::<C, M>(app, handle, make_variant, true);
-    app.insert_resource(DrawnLooks::<C>::new(true));
+    app.insert_resource(MaterialRenderer::<C>::new(true));
 }
 
 /// [`add_custom_material_path`], wrapping the material in the crate's light
@@ -530,7 +530,7 @@ fn add_custom_material_path_or_lit<C: VoxelWorldConfig, M: Material>(
         add_custom_material_path(app, config, material, make_variant);
         return;
     };
-    app.insert_resource(DrawnLooks::<C>::new(true));
+    app.insert_resource(MaterialRenderer::<C>::new(true));
     let base = config.init_custom_materials().then(|| material.clone());
     let handle = crate::light::material::add_lit_material_path::<C, M>(
         app,
@@ -767,10 +767,10 @@ where
             .add_systems(
                 PreUpdate,
                 (
-                    // A set of material looks is taken before finished tasks
+                    // A material set is taken before finished tasks
                     // are collected, which catches those that meshed before
                     // a material got its slot.
-                    WorldMaterials::<C>::take_looks,
+                    WorldMaterials::<C>::take_materials,
                     ChunkLifecycle::<C>::forget_despawned_chunks,
                     Internals::<C>::commit_voxel_edits,
                     WorldGenerator::<C>::switch

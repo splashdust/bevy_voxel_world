@@ -1,6 +1,8 @@
-//! Tests of sets of material looks: what a world redoes when it takes a new
-//! set, counted in chunk tasks, remeshes and relights, and what it draws
-//! with. These tests run in builds with and without `light_propagation`.
+//! Tests of material sets
+//!
+//! This module checks which chunks regenerate, remesh or relight when a
+//! world changes its material set. It also checks the textures and colours
+//! the world draws with and without `light_propagation`.
 
 use std::sync::{
     atomic::{AtomicBool, Ordering},
@@ -17,8 +19,8 @@ use super::{
 use crate::custom_meshing::generate_chunk_mesh;
 use bevy::image::{ImageFilterMode, ImageSampler};
 
-use crate::material_looks::{TextureLimits, UNTEXTURED_LAYER};
 use crate::material_table::WorldMaterials;
+use crate::materials::{TextureLimits, UNTEXTURED_LAYER};
 use crate::prelude::*;
 
 const STONE: u8 = 1;
@@ -62,7 +64,7 @@ type Mapped = Arc<Mutex<Vec<(u8, [u32; 3])>>>;
 /// A world of [`ground`], seen from a camera above the origin. Its config
 /// declares glass blended, as a world with no set draws it.
 #[derive(Resource, Clone, Default)]
-struct LookWorld {
+struct MaterialWorld {
     #[cfg(feature = "light_propagation")]
     light: Option<LightPropagation>,
     /// Where set, the world meshes with a mesher of its own, which notes the
@@ -73,7 +75,7 @@ struct LookWorld {
     rendering: MaterialRenderSettings,
 }
 
-impl VoxelWorldConfig for LookWorld {
+impl VoxelWorldConfig for MaterialWorld {
     type MaterialIndex = u8;
     type ChunkUserBundle = ();
 
@@ -138,7 +140,7 @@ fn spawn_camera(mut commands: Commands) {
     commands.spawn((
         Camera3d::default(),
         Transform::from_translation(CAMERA).looking_to(Vec3::NEG_Y, Vec3::Z),
-        VoxelWorldCamera::<LookWorld>::default(),
+        VoxelWorldCamera::<MaterialWorld>::default(),
     ));
 }
 
@@ -146,10 +148,10 @@ fn spawn_camera(mut commands: Commands) {
 fn settle(app: &mut App) {
     let mut settled = (0, 0);
     update_until(app, "the world to settle", |app| {
-        let keys = chunk_keys::<LookWorld>(app);
+        let keys = chunk_keys::<MaterialWorld>(app);
         let ready = !keys.is_empty()
             && keys.iter().all(|key| {
-                chunk_status_of::<LookWorld>(app, *key) == Some(ChunkStatus::Ready)
+                chunk_status_of::<MaterialWorld>(app, *key) == Some(ChunkStatus::Ready)
             });
         settled = match ready {
             true if settled.0 == keys.len() => (keys.len(), settled.1 + 1),
@@ -160,76 +162,75 @@ fn settle(app: &mut App) {
     });
 }
 
-/// The looks most tests start from: green grass, grey stone, and blue
-/// blended glass. Ore is unnamed, and draws magenta.
-fn looks() -> MaterialLooks<u8> {
-    let mut looks = MaterialLooks::new(UnnamedLook {
+/// Returns green grass, grey stone and blue blended glass. Ore uses the
+/// magenta fallback material.
+fn materials() -> MaterialSet<u8> {
+    let mut materials = MaterialSet::new(FallbackMaterial {
         color: LinearRgba::new(1.0, 0.0, 1.0, 1.0),
         ..default()
     });
-    looks.insert(
+    materials.insert(
         STONE,
-        MaterialLook {
+        VoxelMaterial {
             color: LinearRgba::gray(0.5),
             ..default()
         },
     );
-    looks.insert(
+    materials.insert(
         GRASS,
-        MaterialLook {
+        VoxelMaterial {
             color: LinearRgba::GREEN,
             ..default()
         },
     );
-    looks.insert(
+    materials.insert(
         GLASS,
-        MaterialLook {
+        VoxelMaterial {
             color: LinearRgba::new(0.5, 0.7, 1.0, 0.4),
             translucency: Some(Translucency::blended()),
             ..default()
         },
     );
-    looks
+    materials
 }
 
-fn set_looks(app: &mut App, looks: Option<MaterialLooks<u8>>) {
+fn set_materials(app: &mut App, materials: Option<MaterialSet<u8>>) {
     app.world_mut()
-        .run_system_once(move |mut voxel_world: VoxelWorld<LookWorld>| {
-            voxel_world.set_looks(looks.clone());
+        .run_system_once(move |mut voxel_world: VoxelWorld<MaterialWorld>| {
+            voxel_world.set_materials(materials.clone());
         })
         .unwrap();
 }
 
-/// An app of `world` with the default material, settled with `looks`, which
-/// counts chunk tasks from then on.
-fn settled_with(world: LookWorld, looks: Option<MaterialLooks<u8>>) -> App {
-    settled_on(world, None, looks)
+/// Returns a settled app that counts chunk tasks after applying `materials`.
+fn settled_with(world: MaterialWorld, materials: Option<MaterialSet<u8>>) -> App {
+    settled_on(world, None, materials)
 }
 
 /// [`settled_with`], on a render device with `limits`, or with none, as a
 /// headless app has.
 fn settled_on(
-    world: LookWorld,
+    world: MaterialWorld,
     limits: Option<TextureLimits>,
-    looks: Option<MaterialLooks<u8>>,
+    materials: Option<MaterialSet<u8>>,
 ) -> App {
     let mut app = meshing_app();
     app.add_plugins(VoxelWorldPlugin::with_config(world));
     if let Some(limits) = limits {
         app.world_mut()
-            .resource_mut::<WorldMaterials<LookWorld>>()
+            .resource_mut::<WorldMaterials<MaterialWorld>>()
             .assume_texture_limits(limits);
     }
     app.update();
-    // Install the initial looks before the camera starts any mesh tasks.
+    // Install the initial materials before the camera starts any mesh tasks.
     // Otherwise an older task can record the config's default layers after
     // a task using the set, even though its mesh is superseded.
-    set_looks(&mut app, looks);
+    set_materials(&mut app, materials);
     app.update();
     app.world_mut().run_system_once(spawn_camera).unwrap();
     settle(&mut app);
-    record_chunk_messages::<ChunkWillRemesh<LookWorld>>(&mut app);
-    record_chunk_messages::<ChunkPublished<LookWorld>>(&mut app);
+    record_chunk_messages::<ChunkWillRemesh<MaterialWorld>>(&mut app);
+    record_chunk_messages::<ChunkPublished<MaterialWorld>>(&mut app);
     // A reader added now reads the messages of the last two frames, so they
     // are dropped before a test starts.
     app.update();
@@ -239,16 +240,16 @@ fn settled_on(
 }
 
 fn settled() -> App {
-    settled_with(LookWorld::default(), Some(looks()))
+    settled_with(MaterialWorld::default(), Some(materials()))
 }
 
 fn clear_counts(app: &mut App) {
     app.world_mut()
-        .resource_mut::<super::Recorded<ChunkWillRemesh<LookWorld>>>()
+        .resource_mut::<super::Recorded<ChunkWillRemesh<MaterialWorld>>>()
         .messages
         .clear();
     app.world_mut()
-        .resource_mut::<super::Recorded<ChunkPublished<LookWorld>>>()
+        .resource_mut::<super::Recorded<ChunkPublished<MaterialWorld>>>()
         .messages
         .clear();
 }
@@ -282,13 +283,13 @@ fn redone(app: &App) -> Redone {
     };
     Redone {
         tasks: positions(
-            recorded::<ChunkWillRemesh<LookWorld>>(app)
+            recorded::<ChunkWillRemesh<MaterialWorld>>(app)
                 .keys()
                 .map(|(_, key)| key)
                 .collect(),
         ),
         publishes: positions(
-            recorded::<ChunkPublished<LookWorld>>(app)
+            recorded::<ChunkPublished<MaterialWorld>>(app)
                 .keys()
                 .map(|(_, key)| key)
                 .collect(),
@@ -298,7 +299,7 @@ fn redone(app: &App) -> Redone {
 
 fn version(app: &App) -> u32 {
     app.world()
-        .resource::<WorldMaterials<LookWorld>>()
+        .resource::<WorldMaterials<MaterialWorld>>()
         .table
         .version()
 }
@@ -352,7 +353,7 @@ fn table_color(table: &Image, slot: u32) -> LinearRgba {
 /// The material slot of `material` in the world.
 fn slot_of(app: &App, material: u8) -> u32 {
     app.world()
-        .resource::<WorldMaterials<LookWorld>>()
+        .resource::<WorldMaterials<MaterialWorld>>()
         .slots
         .slot(material)
 }
@@ -363,15 +364,15 @@ fn a_changed_colour_writes_the_colour_table_only_and_shows_on_the_next_frame() {
     let version = version(&app);
     let red = LinearRgba::new(0.9, 0.1, 0.1, 1.0);
 
-    let mut changed = looks();
+    let mut changed = materials();
     changed.insert(
         GRASS,
-        MaterialLook {
+        VoxelMaterial {
             color: red,
             ..default()
         },
     );
-    set_looks(&mut app, Some(changed));
+    set_materials(&mut app, Some(changed));
     app.update();
 
     let table = drawn_colour_table(&mut app);
@@ -383,7 +384,7 @@ fn a_changed_colour_writes_the_colour_table_only_and_shows_on_the_next_frame() {
     assert_eq!(
         table_color(&table, 0),
         LinearRgba::new(1.0, 0.0, 1.0, 1.0),
-        "slot 0 holds the unnamed look's colour"
+        "slot 0 holds the fallback material's colour"
     );
     for _ in 0..3 {
         app.update();
@@ -393,27 +394,27 @@ fn a_changed_colour_writes_the_colour_table_only_and_shows_on_the_next_frame() {
 }
 
 /// A 2×2 image of `texels`, which repeat a colour for each pixel.
-fn image_2x2(pixels: [[u8; 4]; 4]) -> LookImage {
-    LookImage::from_rgba8(2, 2, pixels.concat()).unwrap()
+fn image_2x2(pixels: [[u8; 4]; 4]) -> MaterialImage {
+    MaterialImage::from_rgba8(2, 2, pixels.concat()).unwrap()
 }
 
-fn plain_image(side: u32, pixel: [u8; 4]) -> LookImage {
-    LookImage::from_rgba8(side, side, pixel.repeat((side * side) as usize)).unwrap()
+fn plain_image(side: u32, pixel: [u8; 4]) -> MaterialImage {
+    MaterialImage::from_rgba8(side, side, pixel.repeat((side * side) as usize)).unwrap()
 }
 
-/// [`looks`] with `image` on grass.
-fn with_grass_image(image: LookImage) -> MaterialLooks<u8> {
-    let mut looks = looks();
-    let image = looks.add_image(image);
-    looks.insert(
+/// [`materials()`] with `image` on grass.
+fn with_grass_image(image: MaterialImage) -> MaterialSet<u8> {
+    let mut materials = materials();
+    let image = materials.add_image(image);
+    materials.insert(
         GRASS,
-        MaterialLook {
+        VoxelMaterial {
             texture: FaceImages::all(image),
             color: LinearRgba::GREEN,
             ..default()
         },
     );
-    looks
+    materials
 }
 
 /// The voxel textures every instance of the default material draws.
@@ -474,14 +475,14 @@ fn run(app: &mut App) {
 #[test]
 fn a_changed_image_builds_the_array_texture_again_for_every_instance_with_no_remesh() {
     let mut app = settled_with(
-        LookWorld::default(),
+        MaterialWorld::default(),
         Some(with_grass_image(plain_image(2, [10, 200, 10, 255]))),
     );
     let before = drawn_textures(&mut app);
     assert_eq!(before.len(), 1);
     let version = version(&app);
 
-    set_looks(
+    set_materials(
         &mut app,
         Some(with_grass_image(plain_image(2, [200, 10, 10, 255]))),
     );
@@ -504,19 +505,19 @@ fn the_array_texture_takes_the_largest_side_and_scales_smaller_images_up_by_near
         [255, 255, 255, 128],
     ]);
     let large = plain_image(8, [7, 7, 7, 255]);
-    let mut looks = looks();
-    let small = looks.add_image(small);
-    let large = looks.add_image(large);
-    looks.insert(
+    let mut materials = materials();
+    let small = materials.add_image(small);
+    let large = materials.add_image(large);
+    materials.insert(
         STONE,
-        MaterialLook {
+        VoxelMaterial {
             texture: FaceImages::all(small),
             ..default()
         },
     );
-    looks.insert(
+    materials.insert(
         GRASS,
-        MaterialLook {
+        VoxelMaterial {
             texture: FaceImages {
                 top: Some(large),
                 sides: None,
@@ -525,7 +526,7 @@ fn the_array_texture_takes_the_largest_side_and_scales_smaller_images_up_by_near
             ..default()
         },
     );
-    let mut app = settled_with(LookWorld::default(), Some(looks));
+    let mut app = settled_with(MaterialWorld::default(), Some(materials));
 
     let texture = drawn_texture(&mut app);
     let size = texture.texture_descriptor.size;
@@ -544,11 +545,11 @@ fn the_array_texture_takes_the_largest_side_and_scales_smaller_images_up_by_near
 #[test]
 fn a_custom_mesher_gets_the_layers_of_the_set_and_an_untextured_face_skips_the_sample() {
     let mapped = Arc::new(Mutex::new(Vec::new()));
-    let mut looks = with_grass_image(plain_image(2, [10, 200, 10, 255]));
-    let stone = looks.add_image(plain_image(4, [90, 90, 90, 255]));
-    looks.insert(
+    let mut materials = with_grass_image(plain_image(2, [10, 200, 10, 255]));
+    let stone = materials.add_image(plain_image(4, [90, 90, 90, 255]));
+    materials.insert(
         STONE,
-        MaterialLook {
+        VoxelMaterial {
             texture: FaceImages {
                 top: Some(stone),
                 sides: None,
@@ -558,11 +559,11 @@ fn a_custom_mesher_gets_the_layers_of_the_set_and_an_untextured_face_skips_the_s
         },
     );
     let mut app = settled_with(
-        LookWorld {
+        MaterialWorld {
             mapped: Some(mapped.clone()),
             ..default()
         },
-        Some(looks),
+        Some(materials),
     );
     let _ = &mut app;
 
@@ -575,29 +576,29 @@ fn a_custom_mesher_gets_the_layers_of_the_set_and_an_untextured_face_skips_the_s
             .unwrap()
             .1
     };
-    // Stone was inserted before grass, and keeps its place when its look is
-    // replaced, so its image takes the first layer.
+    // Stone keeps its place ahead of grass when replaced, so its image
+    // still takes the first layer.
     assert_eq!(layers(STONE), [0, UNTEXTURED_LAYER, 0]);
     assert_eq!(layers(GRASS), [1, 1, 1]);
     assert_eq!(layers(GLASS), [UNTEXTURED_LAYER; 3]);
-    // Ore is unnamed, and the unnamed look has no image.
+    // Ore uses the fallback material, which has no image.
     assert_eq!(layers(ORE), [UNTEXTURED_LAYER; 3]);
 }
 
 #[test]
 fn a_changed_mapping_remeshes_every_chunk_with_faces_through_the_version() {
     let mut app = settled_with(
-        LookWorld::default(),
+        MaterialWorld::default(),
         Some(with_grass_image(plain_image(2, [10, 200, 10, 255]))),
     );
     let version = version(&app);
 
     // Stone takes the grass image on its top, a layer it didn't draw.
-    let mut looks = with_grass_image(plain_image(2, [10, 200, 10, 255]));
+    let mut materials = with_grass_image(plain_image(2, [10, 200, 10, 255]));
     let grass = plain_image(2, [10, 200, 10, 255]).id();
-    looks.insert(
+    materials.insert(
         STONE,
-        MaterialLook {
+        VoxelMaterial {
             texture: FaceImages {
                 top: Some(grass),
                 ..default()
@@ -605,7 +606,7 @@ fn a_changed_mapping_remeshes_every_chunk_with_faces_through_the_version() {
             ..default()
         },
     );
-    set_looks(&mut app, Some(looks));
+    set_materials(&mut app, Some(materials));
     settle(&mut app);
 
     let redone = redone(&app);
@@ -619,10 +620,10 @@ fn a_changed_mapping_remeshes_every_chunk_with_faces_through_the_version() {
 fn a_changed_translucency_setting_remeshes() {
     let mut app = settled();
     let before = version(&app);
-    let mut looks = looks();
-    looks.insert(
+    let mut materials = materials();
+    materials.insert(
         GLASS,
-        MaterialLook {
+        VoxelMaterial {
             color: LinearRgba::new(0.5, 0.7, 1.0, 0.4),
             translucency: Some(
                 Translucency::blended().with_back_faces(BackFaces::Hidden),
@@ -630,7 +631,7 @@ fn a_changed_translucency_setting_remeshes() {
             ..default()
         },
     );
-    set_looks(&mut app, Some(looks));
+    set_materials(&mut app, Some(materials));
     settle(&mut app);
 
     assert_ne!(version(&app), before, "the material table kept its version");
@@ -643,15 +644,15 @@ fn a_changed_translucency_setting_remeshes() {
 fn a_material_switched_between_opaque_and_translucent_regenerates_every_chunk_with_a_solid_voxel(
 ) {
     let mut app = settled();
-    let mut looks = looks();
-    looks.insert(
+    let mut materials = materials();
+    materials.insert(
         GRASS,
-        MaterialLook {
+        VoxelMaterial {
             translucency: Some(Translucency::cutout()),
             ..default()
         },
     );
-    set_looks(&mut app, Some(looks));
+    set_materials(&mut app, Some(materials));
     settle(&mut app);
 
     let redone = redone(&app);
@@ -663,14 +664,14 @@ fn a_material_switched_between_opaque_and_translucent_regenerates_every_chunk_wi
 #[test]
 fn an_equal_set_redoes_nothing() {
     let mut app = settled_with(
-        LookWorld::default(),
+        MaterialWorld::default(),
         Some(with_grass_image(plain_image(2, [10, 200, 10, 255]))),
     );
     let texture = drawn_textures(&mut app);
     let table = drawn_colour_table(&mut app);
     let version = version(&app);
 
-    set_looks(
+    set_materials(
         &mut app,
         Some(with_grass_image(plain_image(2, [10, 200, 10, 255]))),
     );
@@ -685,23 +686,23 @@ fn an_equal_set_redoes_nothing() {
 #[test]
 fn a_set_that_adds_the_same_pixels_again_redoes_nothing() {
     let mut app = settled_with(
-        LookWorld::default(),
+        MaterialWorld::default(),
         Some(with_grass_image(plain_image(2, [10, 200, 10, 255]))),
     );
     let texture = drawn_textures(&mut app);
 
     // The same pixels, from elsewhere, are the same image.
-    let mut looks = with_grass_image(plain_image(2, [10, 200, 10, 255]));
-    let again = looks.add_image(plain_image(2, [10, 200, 10, 255]));
-    looks.insert(
+    let mut materials = with_grass_image(plain_image(2, [10, 200, 10, 255]));
+    let again = materials.add_image(plain_image(2, [10, 200, 10, 255]));
+    materials.insert(
         GRASS,
-        MaterialLook {
+        VoxelMaterial {
             texture: FaceImages::all(again),
             color: LinearRgba::GREEN,
             ..default()
         },
     );
-    set_looks(&mut app, Some(looks));
+    set_materials(&mut app, Some(materials));
     run(&mut app);
 
     assert_eq!(redone(&app), Redone::default());
@@ -711,15 +712,15 @@ fn a_set_that_adds_the_same_pixels_again_redoes_nothing() {
 #[test]
 fn a_set_that_adds_an_untextured_opaque_material_no_mesh_holds_redoes_nothing() {
     let mut app = settled();
-    let mut looks = looks();
-    looks.insert(
+    let mut materials = materials();
+    materials.insert(
         9,
-        MaterialLook {
+        VoxelMaterial {
             color: LinearRgba::BLUE,
             ..default()
         },
     );
-    set_looks(&mut app, Some(looks));
+    set_materials(&mut app, Some(materials));
     run(&mut app);
 
     assert_eq!(redone(&app), Redone::default());
@@ -736,15 +737,15 @@ fn a_set_naming_an_index_for_the_first_time_remeshes_only_the_chunks_that_hold_i
         "ore has a slot before a set names it"
     );
 
-    let mut looks = looks();
-    looks.insert(
+    let mut materials = materials();
+    materials.insert(
         ORE,
-        MaterialLook {
+        VoxelMaterial {
             color: LinearRgba::rgb(0.8, 0.6, 0.2),
             ..default()
         },
     );
-    set_looks(&mut app, Some(looks));
+    set_materials(&mut app, Some(materials));
     settle(&mut app);
 
     assert_ne!(slot_of(&app, ORE), 0);
@@ -764,32 +765,32 @@ fn a_chunk_meshing_while_a_set_names_an_index_for_the_first_time_remeshes_once_i
 {
     let hold = Arc::new(AtomicBool::new(false));
     let mut app = settled_with(
-        LookWorld {
+        MaterialWorld {
             hold: Some((SURFACE, hold.clone())),
             ..default()
         },
-        Some(looks()),
+        Some(materials()),
     );
     hold.store(true, Ordering::Release);
     app.world_mut()
-        .run_system_once(|mut voxel_world: VoxelWorld<LookWorld>| {
+        .run_system_once(|mut voxel_world: VoxelWorld<MaterialWorld>| {
             voxel_world.set_voxel(IVec3::new(8, -1, 8), WorldVoxel::Solid(STONE));
         })
         .unwrap();
     update_until(&mut app, "the surface to mesh", |app| {
-        chunk_status_of::<LookWorld>(app, ChunkKey::new(SURFACE, 0))
+        chunk_status_of::<MaterialWorld>(app, ChunkKey::new(SURFACE, 0))
             == Some(ChunkStatus::Generating)
     });
 
-    let mut looks = looks();
-    looks.insert(
+    let mut materials = materials();
+    materials.insert(
         ORE,
-        MaterialLook {
+        VoxelMaterial {
             color: LinearRgba::rgb(0.8, 0.6, 0.2),
             ..default()
         },
     );
-    set_looks(&mut app, Some(looks));
+    set_materials(&mut app, Some(materials));
     app.update();
     hold.store(false, Ordering::Release);
     settle(&mut app);
@@ -805,7 +806,7 @@ fn a_chunk_meshing_while_a_set_names_an_index_for_the_first_time_remeshes_once_i
 fn opaque_slots(app: &mut App, position: IVec3) -> Vec<u32> {
     let chunk = app
         .world_mut()
-        .query::<(Entity, &Chunk<LookWorld>)>()
+        .query::<(Entity, &Chunk<MaterialWorld>)>()
         .iter(app.world())
         .find(|(_, chunk)| chunk.key() == ChunkKey::new(position, 0))
         .map(|(entity, _)| entity)
@@ -825,27 +826,27 @@ fn opaque_slots(app: &mut App, position: IVec3) -> Vec<u32> {
 
 #[test]
 fn a_set_with_no_translucent_material_keeps_the_fast_path() {
-    let mut looks = looks();
-    looks.insert(GLASS, MaterialLook::default());
-    let app = settled_with(LookWorld::default(), Some(looks));
+    let mut materials = materials();
+    materials.insert(GLASS, VoxelMaterial::default());
+    let app = settled_with(MaterialWorld::default(), Some(materials));
     assert!(app
         .world()
-        .resource::<WorldMaterials<LookWorld>>()
+        .resource::<WorldMaterials<MaterialWorld>>()
         .table
         .all_opaque());
 }
 
 #[test]
 fn none_goes_back_to_the_config_hooks() {
-    let mut looks = looks();
-    looks.insert(GLASS, MaterialLook::default());
-    let mut app = settled_with(LookWorld::default(), Some(looks));
+    let mut materials = materials();
+    materials.insert(GLASS, VoxelMaterial::default());
+    let mut app = settled_with(MaterialWorld::default(), Some(materials));
 
-    set_looks(&mut app, None);
+    set_materials(&mut app, None);
     settle(&mut app);
 
     // The config declares glass blended.
-    let world_materials = app.world().resource::<WorldMaterials<LookWorld>>();
+    let world_materials = app.world().resource::<WorldMaterials<MaterialWorld>>();
     assert!(!world_materials.table.all_opaque());
     assert!(redone(&app).publishes.contains(&SURFACE));
     let table = drawn_colour_table(&mut app);
@@ -861,21 +862,21 @@ fn a_world_with_a_custom_material_takes_the_translucency_and_warns_once_of_colou
     let mut app = meshing_app();
     app.init_asset::<StandardMaterial>()
         .add_plugins(
-            VoxelWorldPlugin::with_config(LookWorld::default())
+            VoxelWorldPlugin::with_config(MaterialWorld::default())
                 .with_material(StandardMaterial::default()),
         )
         .add_systems(Startup, spawn_camera);
     app.update();
-    let mut glass_opaque = looks();
-    glass_opaque.insert(GLASS, MaterialLook::default());
-    set_looks(&mut app, Some(glass_opaque));
+    let mut glass_opaque = materials();
+    glass_opaque.insert(GLASS, VoxelMaterial::default());
+    set_materials(&mut app, Some(glass_opaque));
     run(&mut app);
-    set_looks(&mut app, Some(looks()));
+    set_materials(&mut app, Some(materials()));
     run(&mut app);
 
     assert!(!app
         .world()
-        .resource::<WorldMaterials<LookWorld>>()
+        .resource::<WorldMaterials<MaterialWorld>>()
         .table
         .all_opaque());
     assert_eq!(super::warnings::warned(about) - warned_before, 1);
@@ -884,17 +885,17 @@ fn a_world_with_a_custom_material_takes_the_translucency_and_warns_once_of_colou
 /// The images the world draws untextured, as `VoxelWorld` answers.
 fn untextured(app: &mut App) -> Vec<UntexturedImage> {
     app.world_mut()
-        .run_system_once(|voxel_world: VoxelWorld<LookWorld>| {
+        .run_system_once(|voxel_world: VoxelWorld<MaterialWorld>| {
             voxel_world.untextured_images().to_vec()
         })
         .unwrap()
 }
 
-/// A world of [`LookWorld`] whose custom mesher notes the layers it is
+/// A world of [`MaterialWorld`] whose custom mesher notes the layers it is
 /// given, and the layers it last gave `material`.
-fn mapped_world() -> (LookWorld, Mapped) {
+fn mapped_world() -> (MaterialWorld, Mapped) {
     let mapped = Arc::new(Mutex::new(Vec::new()));
-    let world = LookWorld {
+    let world = MaterialWorld {
         mapped: Some(mapped.clone()),
         ..default()
     };
@@ -912,58 +913,58 @@ fn layers_of(mapped: &Mapped, material: u8) -> [u32; 3] {
         .1
 }
 
-/// [`looks`] with a distinct one-texel image on each face of stone and
-/// grass, then on the sides of glass, then on the top of the unnamed look:
+/// [`materials()`] with a distinct one-texel image on each face of stone and
+/// grass, then on the sides of glass, then on the top of the fallback material:
 /// eight images, in the order of the set.
-fn eight_images() -> (MaterialLooks<u8>, Vec<LookImageId>) {
-    let mut looks = looks();
-    let ids: Vec<LookImageId> = (0..8)
-        .map(|shade| looks.add_image(plain_image(1, [shade * 20, 0, 0, 255])))
+fn eight_images() -> (MaterialSet<u8>, Vec<MaterialImageId>) {
+    let mut materials = materials();
+    let ids: Vec<MaterialImageId> = (0..8)
+        .map(|shade| materials.add_image(plain_image(1, [shade * 20, 0, 0, 255])))
         .collect();
     for (material, at) in [(STONE, 0), (GRASS, 3)] {
-        let mut look = looks.get(material).unwrap().clone();
-        look.texture = FaceImages {
+        let mut definition = materials.get(material).unwrap().clone();
+        definition.texture = FaceImages {
             top: Some(ids[at]),
             sides: Some(ids[at + 1]),
             bottom: Some(ids[at + 2]),
         };
-        looks.insert(material, look);
+        materials.insert(material, definition);
     }
-    let mut glass = looks.get(GLASS).unwrap().clone();
+    let mut glass = materials.get(GLASS).unwrap().clone();
     glass.texture.sides = Some(ids[6]);
-    looks.insert(GLASS, glass);
-    let unnamed = UnnamedLook {
+    materials.insert(GLASS, glass);
+    let fallback = FallbackMaterial {
         texture: FaceImages {
             top: Some(ids[7]),
             ..FaceImages::NONE
         },
-        ..looks.unnamed().clone()
+        ..materials.fallback().clone()
     };
-    let mut with_unnamed = MaterialLooks::new(unnamed);
-    for (material, look) in looks.iter() {
-        with_unnamed.insert(material, look.clone());
+    let mut with_fallback = MaterialSet::new(fallback);
+    for (material, definition) in materials.iter() {
+        with_fallback.insert(material, definition.clone());
     }
     for id in &ids {
-        with_unnamed.add_image(looks.image(*id).unwrap().clone());
+        with_fallback.add_image(materials.image(*id).unwrap().clone());
     }
-    (with_unnamed, ids)
+    (with_fallback, ids)
 }
 
 #[test]
 fn images_past_the_layer_limit_draw_untextured_in_the_sets_order_with_one_warning() {
     // Only this test has a limit of 4, so warnings of tests running beside
     // it don't count.
-    let about = "past this render device's limits: LookImageId";
+    let about = "past this render device's limits: MaterialImageId";
     let about_four = "Past this GPU's 4 texture layers";
     super::warnings::warnings();
     let warned_before = warned_of_four(about, about_four);
     let (world, mapped) = mapped_world();
-    let (looks, ids) = eight_images();
+    let (materials, ids) = eight_images();
     let limits = TextureLimits {
         max_layers: 4,
         max_side: 8192,
     };
-    let mut app = settled_on(world, Some(limits), Some(looks));
+    let mut app = settled_on(world, Some(limits), Some(materials));
 
     assert_eq!(layers_of(&mapped, STONE), [0, 1, 2]);
     assert_eq!(
@@ -993,8 +994,8 @@ fn images_past_the_layer_limit_draw_untextured_in_the_sets_order_with_one_warnin
     assert_eq!(past.to_string(), "Past this GPU's 4 texture layers");
 
     // The same set again, built anew as an editor does, warns no more.
-    let (looks, _) = eight_images();
-    set_looks(&mut app, Some(looks));
+    let (materials, _) = eight_images();
+    set_materials(&mut app, Some(materials));
     run(&mut app);
     assert_eq!(warned_of_four(about, about_four) - warned_before, 1);
 }
@@ -1014,12 +1015,12 @@ fn warned_of_four(about: &str, about_four: &str) -> usize {
 #[test]
 fn the_layer_limit_counts_the_blank_layer_of_six_square_layers() {
     let (world, mapped) = mapped_world();
-    let (looks, ids) = eight_images();
+    let (materials, ids) = eight_images();
     let limits = TextureLimits {
         max_layers: 6,
         max_side: 8192,
     };
-    let mut app = settled_on(world, Some(limits), Some(looks));
+    let mut app = settled_on(world, Some(limits), Some(materials));
 
     assert_eq!(layers_of(&mapped, GRASS), [3, 4, UNTEXTURED_LAYER]);
     assert_eq!(
@@ -1029,7 +1030,7 @@ fn the_layer_limit_counts_the_blank_layer_of_six_square_layers() {
             .depth_or_array_layers,
         5
     );
-    let untextured: Vec<LookImageId> = untextured(&mut app)
+    let untextured: Vec<MaterialImageId> = untextured(&mut app)
         .iter()
         .map(|image| image.image)
         .collect();
@@ -1040,19 +1041,19 @@ fn the_layer_limit_counts_the_blank_layer_of_six_square_layers() {
 fn an_image_whose_side_after_the_cap_passes_the_device_limit_draws_untextured() {
     let (mut world, mapped) = mapped_world();
     world.rendering.texture_side_cap = 8;
-    let mut looks = looks();
-    let huge = looks.add_image(plain_image(16, [1, 2, 3, 255]));
-    let small = looks.add_image(plain_image(2, [4, 5, 6, 255]));
-    looks.insert(
+    let mut materials = materials();
+    let huge = materials.add_image(plain_image(16, [1, 2, 3, 255]));
+    let small = materials.add_image(plain_image(2, [4, 5, 6, 255]));
+    materials.insert(
         STONE,
-        MaterialLook {
+        VoxelMaterial {
             texture: FaceImages::all(huge),
             ..default()
         },
     );
-    looks.insert(
+    materials.insert(
         GRASS,
-        MaterialLook {
+        VoxelMaterial {
             texture: FaceImages::all(small),
             ..default()
         },
@@ -1061,7 +1062,7 @@ fn an_image_whose_side_after_the_cap_passes_the_device_limit_draws_untextured() 
         max_layers: 256,
         max_side: 4,
     };
-    let mut app = settled_on(world, Some(limits), Some(looks));
+    let mut app = settled_on(world, Some(limits), Some(materials));
 
     assert_eq!(layers_of(&mapped, STONE), [UNTEXTURED_LAYER; 3]);
     assert_eq!(layers_of(&mapped, GRASS), [0; 3]);
@@ -1086,11 +1087,11 @@ fn an_image_whose_side_after_the_cap_passes_the_device_limit_draws_untextured() 
 fn a_lower_cap_while_the_world_runs_brings_an_image_back_within_the_device_limit() {
     let (mut world, mapped) = mapped_world();
     world.rendering.texture_side_cap = 8;
-    let mut looks = looks();
-    let large = looks.add_image(plain_image(8, [1, 2, 3, 255]));
-    looks.insert(
+    let mut materials = materials();
+    let large = materials.add_image(plain_image(8, [1, 2, 3, 255]));
+    materials.insert(
         STONE,
-        MaterialLook {
+        VoxelMaterial {
             texture: FaceImages::all(large),
             ..default()
         },
@@ -1099,11 +1100,11 @@ fn a_lower_cap_while_the_world_runs_brings_an_image_back_within_the_device_limit
         max_layers: 256,
         max_side: 4,
     };
-    let mut app = settled_on(world, Some(limits), Some(looks));
+    let mut app = settled_on(world, Some(limits), Some(materials));
     assert_eq!(untextured(&mut app).len(), 1);
 
     app.world_mut()
-        .resource_mut::<LookWorld>()
+        .resource_mut::<MaterialWorld>()
         .rendering
         .texture_side_cap = 4;
     settle(&mut app);
@@ -1117,8 +1118,8 @@ fn a_lower_cap_while_the_world_runs_brings_an_image_back_within_the_device_limit
 #[test]
 fn with_no_render_device_nothing_is_checked_and_the_query_answers_nothing() {
     let (world, mapped) = mapped_world();
-    let (looks, _) = eight_images();
-    let mut app = settled_on(world, None, Some(looks));
+    let (materials, _) = eight_images();
+    let mut app = settled_on(world, None, Some(materials));
 
     assert_eq!(
         layers_of(&mapped, ORE),
@@ -1141,31 +1142,31 @@ fn the_cap_scales_larger_images_down_so_every_layer_takes_its_side() {
     let blocks: Vec<u8> = (0..8u8)
         .flat_map(|y| (0..8u8).flat_map(move |x| [x / 2 * 60, y / 2 * 60, 9, 255]))
         .collect();
-    let mut looks = looks();
-    let large = looks.add_image(LookImage::from_rgba8(8, 8, blocks).unwrap());
-    let small = looks.add_image(plain_image(2, [4, 5, 6, 255]));
-    looks.insert(
+    let mut materials = materials();
+    let large = materials.add_image(MaterialImage::from_rgba8(8, 8, blocks).unwrap());
+    let small = materials.add_image(plain_image(2, [4, 5, 6, 255]));
+    materials.insert(
         STONE,
-        MaterialLook {
+        VoxelMaterial {
             texture: FaceImages::all(large),
             ..default()
         },
     );
-    looks.insert(
+    materials.insert(
         GRASS,
-        MaterialLook {
+        VoxelMaterial {
             texture: FaceImages::all(small),
             ..default()
         },
     );
-    let world = LookWorld {
+    let world = MaterialWorld {
         rendering: MaterialRenderSettings {
             texture_side_cap: 4,
             ..default()
         },
         ..default()
     };
-    let mut app = settled_with(world, Some(looks));
+    let mut app = settled_with(world, Some(materials));
 
     let texture = drawn_texture(&mut app);
     let size = texture.texture_descriptor.size;
@@ -1186,13 +1187,13 @@ fn filters(image: &Image) -> (ImageFilterMode, ImageFilterMode) {
 
 #[test]
 fn a_sets_array_samples_nearest_by_default_and_follows_the_worlds_filtering() {
-    let looks = || with_grass_image(plain_image(2, [10, 200, 10, 255]));
-    let mut app = settled_with(LookWorld::default(), Some(looks()));
+    let materials = || with_grass_image(plain_image(2, [10, 200, 10, 255]));
+    let mut app = settled_with(MaterialWorld::default(), Some(materials()));
     let nearest = ImageFilterMode::Nearest;
     assert_eq!(filters(&drawn_texture(&mut app)), (nearest, nearest));
 
     app.world_mut()
-        .resource_mut::<LookWorld>()
+        .resource_mut::<MaterialWorld>()
         .rendering
         .texture_filtering = ImageFilterMode::Linear;
     run(&mut app);
@@ -1217,7 +1218,7 @@ fn material_render_settings_keep_the_default_texture_and_transparency_options() 
 
 #[test]
 fn replacing_or_clearing_a_set_keeps_the_worlds_render_settings() {
-    let world = LookWorld {
+    let world = MaterialWorld {
         rendering: MaterialRenderSettings {
             texture_filtering: ImageFilterMode::Linear,
             texture_side_cap: 6,
@@ -1227,11 +1228,11 @@ fn replacing_or_clearing_a_set_keeps_the_worlds_render_settings() {
         },
         ..default()
     };
-    let mut app = settled_with(world, Some(looks()));
+    let mut app = settled_with(world, Some(materials()));
     let replacement = with_grass_image(plain_image(8, [10, 200, 10, 255]));
     for set in [Some(replacement), None] {
         let uses_set = set.is_some();
-        set_looks(&mut app, set);
+        set_materials(&mut app, set);
         settle(&mut app);
         let texture = drawn_texture(&mut app);
         if uses_set {
@@ -1242,7 +1243,7 @@ fn replacing_or_clearing_a_set_keeps_the_worlds_render_settings() {
         assert_eq!(filters(&texture), (linear, linear));
         assert_eq!(
             app.world()
-                .resource::<WorldMaterials<LookWorld>>()
+                .resource::<WorldMaterials<MaterialWorld>>()
                 .blended_order(),
             BlendedOrder::Fixed
         );
@@ -1253,8 +1254,8 @@ fn replacing_or_clearing_a_set_keeps_the_worlds_render_settings() {
 mod lit {
     use super::*;
 
-    fn lit() -> LookWorld {
-        LookWorld {
+    fn lit() -> MaterialWorld {
+        MaterialWorld {
             light: Some(LightPropagation {
                 sky_fill: None,
                 ..default()
@@ -1266,7 +1267,7 @@ mod lit {
     fn settle_light(app: &mut App) {
         update_until(app, "light to settle", |app| {
             app.world_mut()
-                .run_system_once(|voxel_world: VoxelWorld<LookWorld>| {
+                .run_system_once(|voxel_world: VoxelWorld<MaterialWorld>| {
                     voxel_world.light_is_settled()
                 })
                 .unwrap()
@@ -1274,13 +1275,13 @@ mod lit {
     }
 
     fn relights(app: &App) -> u64 {
-        crate::light_bench::light_stats::<LookWorld>(app.world())
+        crate::light_bench::light_stats::<MaterialWorld>(app.world())
             .unwrap()
             .relights
     }
 
-    fn settled_lit(looks: MaterialLooks<u8>) -> App {
-        let mut app = settled_with(lit(), Some(looks));
+    fn settled_lit(materials: MaterialSet<u8>) -> App {
+        let mut app = settled_with(lit(), Some(materials));
         settle_light(&mut app);
         clear_counts(&mut app);
         app
@@ -1288,17 +1289,17 @@ mod lit {
 
     #[test]
     fn a_changed_colour_relights_nothing() {
-        let mut app = settled_lit(looks());
+        let mut app = settled_lit(materials());
         let before = relights(&app);
-        let mut changed = looks();
+        let mut changed = materials();
         changed.insert(
             STONE,
-            MaterialLook {
+            VoxelMaterial {
                 color: LinearRgba::RED,
                 ..default()
             },
         );
-        set_looks(&mut app, Some(changed));
+        set_materials(&mut app, Some(changed));
         run(&mut app);
 
         assert_eq!(relights(&app), before);
@@ -1307,25 +1308,25 @@ mod lit {
 
     #[test]
     fn a_changed_emission_relights_with_no_remesh() {
-        let mut app = settled_lit(looks());
+        let mut app = settled_lit(materials());
         let before = relights(&app);
-        let mut lamp = looks();
+        let mut lamp = materials();
         lamp.insert(
             ORE,
-            MaterialLook {
+            VoxelMaterial {
                 emission: 12.0,
                 light_color: LinearRgba::rgb(1.0, 0.5, 0.2),
                 ..default()
             },
         );
-        set_looks(&mut app, Some(lamp));
+        set_materials(&mut app, Some(lamp));
         settle(&mut app);
         settle_light(&mut app);
 
         assert!(relights(&app) > before, "a new emission relit nothing");
         let lit_ore = app
             .world_mut()
-            .run_system_once(|voxel_world: VoxelWorld<LookWorld>| {
+            .run_system_once(|voxel_world: VoxelWorld<MaterialWorld>| {
                 voxel_world.light_at(ORE_AT + IVec3::Y)
             })
             .unwrap();
@@ -1335,12 +1336,12 @@ mod lit {
 
     #[test]
     fn a_changed_light_filter_relights_with_no_remesh() {
-        let mut app = settled_lit(looks());
+        let mut app = settled_lit(materials());
         let before = relights(&app);
-        let mut filtered = looks();
+        let mut filtered = materials();
         filtered.insert(
             GLASS,
-            MaterialLook {
+            VoxelMaterial {
                 color: LinearRgba::new(0.5, 0.7, 1.0, 0.4),
                 translucency: Some(Translucency::blended().with_light_filter(
                     LightFilter::dim(3.0).with_color(Color::srgb(1.0, 0.2, 0.2)),
@@ -1348,7 +1349,7 @@ mod lit {
                 ..default()
             },
         );
-        set_looks(&mut app, Some(filtered));
+        set_materials(&mut app, Some(filtered));
         settle(&mut app);
         settle_light(&mut app);
 

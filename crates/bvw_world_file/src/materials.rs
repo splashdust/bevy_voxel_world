@@ -21,8 +21,8 @@ use serde_json::{Map, Value};
 use super::edit::{EditRefusal, other_fields, others};
 use super::encode;
 use super::field::{BadField, Expected, FoundValue, JsonError, capitalized, number};
-use super::looks::{self, FaceImageNames, LightFilter, Translucency};
 use super::manifest::{read, string};
+use super::material_properties::{self, FaceImageNames, LightFilter, Translucency};
 use super::refusal::RefusalReason;
 
 /// The kind of the material table.
@@ -44,18 +44,15 @@ const BRIGHTEST: f64 = 15.0;
 
 /// One entry of a material table, as read.
 ///
-/// Its properties, `emission`, `light_color` and the fields of its material
-/// look, `texture`, `base_color` and `translucency`, are suggestions, and are
-/// kept as written, nested objects and all, and written back as written.
-/// Each has a getter giving what a reader makes of it, as [`looks`]
-/// defines for the fields of the material look, beside a getter of it as
-/// written, and [`readings`](Self::readings) says where what a reader makes
-/// of them differs from what is written.
+/// The file suggests `emission`, `light_color`, `texture`, `base_color` and
+/// `translucency`. Each property has getters for the original value and the
+/// value a reader uses. See [`material_properties`] for how a reader handles
+/// textures, colours and translucency. [`readings`](Self::readings) reports
+/// any differences. Writing the entry preserves all original values,
+/// including nested objects.
 ///
-/// The material binding of a game reads an entry to pick its own material
-/// for it. It binds by the name or the material ID of the entry, never by its
-/// properties, such as the fields of a material look, since those can
-/// change between revisions of a file while the material stays the same.
+/// A game binds an entry to a material index by name or material ID.
+/// The properties can change between revisions of a file.
 #[derive(Clone, Debug, PartialEq)]
 pub struct MaterialEntry {
     pub(crate) id: u32,
@@ -353,7 +350,7 @@ impl MaterialEntry {
     /// that draw untextured take `None`. A field that isn't a string is
     /// ignored, and so is a `texture` that isn't an object.
     pub fn texture(&self) -> FaceImageNames {
-        looks::read_texture(&self.name, self.texture.as_ref()).0
+        material_properties::read_texture(&self.name, self.texture.as_ref()).0
     }
 
     /// Returns the `texture` as written: the images of the faces of the
@@ -368,7 +365,7 @@ impl MaterialEntry {
     /// something that isn't three or four finite numbers. A reader ignores the
     /// alpha of an opaque material.
     pub fn base_color(&self) -> [f32; 4] {
-        looks::read_base_color(&self.name, self.base_color.as_ref()).0
+        material_properties::read_base_color(&self.name, self.base_color.as_ref()).0
     }
 
     /// Returns the `base_color` as written: the colour that multiplies the
@@ -390,7 +387,7 @@ impl MaterialEntry {
     /// or one that isn't an object, or one whose `draw` is missing or
     /// unknown.
     pub fn translucency(&self) -> Option<Translucency> {
-        looks::read_translucency(&self.name, self.translucency.as_ref()).0
+        material_properties::read_translucency(&self.name, self.translucency.as_ref()).0
     }
 
     /// Returns the `light_filter` of `translucency` as written, with every
@@ -418,9 +415,13 @@ impl MaterialEntry {
             .into_iter()
             .flatten()
             .collect();
-        readings.extend(looks::read_texture(name, self.texture.as_ref()).1);
-        readings.extend(looks::read_base_color(name, self.base_color.as_ref()).1);
-        readings.extend(looks::read_translucency(name, self.translucency.as_ref()).1);
+        readings.extend(material_properties::read_texture(name, self.texture.as_ref()).1);
+        readings.extend(
+            material_properties::read_base_color(name, self.base_color.as_ref()).1,
+        );
+        readings.extend(
+            material_properties::read_translucency(name, self.translucency.as_ref()).1,
+        );
         readings
     }
 
@@ -522,14 +523,14 @@ impl MaterialEntry {
             return (None, None);
         };
         let material = self.name.clone();
-        let Some(written) = looks::three_finite_numbers(value) else {
+        let Some(written) = material_properties::three_finite_numbers(value) else {
             let written = FoundValue::new(value);
             return (
                 None,
                 Some(MaterialReading::LightColorIgnored { material, written }),
             );
         };
-        let read = looks::scaled(written);
+        let read = material_properties::scaled(written);
         let reading = written.iter().any(|&c| c < 0.0).then_some(
             MaterialReading::LightColorNegative {
                 material,

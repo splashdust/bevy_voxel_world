@@ -3863,7 +3863,7 @@ mod generator;
 mod invalidation;
 mod level_0_reader;
 mod light;
-mod material_looks;
+mod materials;
 mod meshing;
 mod not_loaded;
 mod scripted_generator;

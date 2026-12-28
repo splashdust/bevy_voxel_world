@@ -80,23 +80,23 @@ impl VoxelWorldConfig for BoxWorld {
 }
 
 /// Untextured glass: red, blue and faintly white.
-fn looks() -> MaterialLooks<u8> {
-    let mut looks = MaterialLooks::new(UnnamedLook::default());
+fn materials() -> MaterialSet<u8> {
+    let mut materials = MaterialSet::new(FallbackMaterial::default());
     for (index, color) in [
         (RED, LinearRgba::new(1.0, 0.0, 0.0, 0.6)),
         (BLUE, LinearRgba::new(0.0, 0.0, 1.0, 0.6)),
         (CLEAR, LinearRgba::new(1.0, 1.0, 1.0, 0.1)),
     ] {
-        looks.insert(
+        materials.insert(
             index,
-            MaterialLook {
+            VoxelMaterial {
                 color,
                 translucency: Some(Translucency::blended()),
                 ..default()
             },
         );
     }
-    looks
+    materials
 }
 
 /// Which cameras are active for a picture, and the pictures taken.
@@ -142,7 +142,7 @@ fn setup(
     mut images: ResMut<Assets<Image>>,
     mut voxel_world: VoxelWorld<BoxWorld>,
 ) {
-    voxel_world.set_looks(Some(looks()));
+    voxel_world.set_materials(Some(materials()));
     let targets = [(); 2].map(|_| {
         let mut image =
             Image::new_target_texture(SIDE, SIDE, TextureFormat::Rgba8UnormSrgb, None);

@@ -6,7 +6,7 @@
 
 - The optional `world_file` feature supports loading and streaming authored worlds from [world files](https://github.com/splashdust/bevy_voxel_world/blob/main/README.md#world-files).
 - [Voxel generators](https://github.com/splashdust/bevy_voxel_world/blob/main/website/guide/03-generation.md) now support asynchronous loading, fallback generators and updates to individual regions.
-- [Material looks](https://github.com/splashdust/bevy_voxel_world/blob/main/examples/material_looks.rs) let games change textures, colours, translucency and light emission at runtime.
+- [Material sets](https://github.com/splashdust/bevy_voxel_world/blob/main/examples/materials.rs) let games change textures, colours, translucency and light emission at runtime.
 - Orthographic cameras stream chunks across the full view. When cameras share a chunk, the finest requested level of detail wins.
 - `ChunkSpawnStrategy::Close` reuses previous searches through uniform chunks to reduce work per frame.
 - The default material supports configurable texture filtering and texture size limits.

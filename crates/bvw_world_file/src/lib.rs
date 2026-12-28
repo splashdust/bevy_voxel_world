@@ -22,8 +22,8 @@
 //! - [`manifest`]: the manifest and its section entries;
 //! - [`part_index`]: the `flat` part index layout, keyed by region, by
 //!   region of columns or by name;
-//! - [`materials`]: the `bvw:materials` table, and [`looks`]: what a
-//!   reader makes of the material look of a material;
+//! - [`materials`] and [`material_properties`] read the `bvw:materials` table
+//!   and its texture, colour and translucency fields.
 //! - [`markers`]: the parts of `bvw:markers` sections;
 //! - [`images`]: the images of `bvw:images`, decoded from `image/png`, and
 //!   whether a texture can use one;
@@ -112,9 +112,9 @@ pub mod fixtures;
 pub mod geometry;
 pub mod hint_table;
 pub mod images;
-pub mod looks;
 pub mod manifest;
 pub mod markers;
+pub mod material_properties;
 pub mod materials;
 pub mod painted_maps;
 pub mod paletted;

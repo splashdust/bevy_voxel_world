@@ -58,7 +58,7 @@ To run the task of a chunk again from the generator alone, keeping none of its p
 _Avoid_: invalidate (what the generator does), refresh, remesh (meshing a chunk again from the voxels it has)
 
 **Remesh**:
-To mesh a chunk again from the voxels and light it has, without generating its voxels or solving its light. A chunk remeshes when a change to the translucent materials of its world changes how faces are drawn, but not which voxels are opaque, and when a change to its world's set of material looks changes the texture layers of a material.
+To mesh a chunk again from the voxels and light it has, without generating its voxels or solving its light. A chunk remeshes when a change to the translucent materials of its world changes how faces are drawn, but not which voxels are opaque, and when a change to its world's material set changes the texture layers of a material.
 _Avoid_: rebuild, regenerate (which generates the voxels again)
 
 **Publish**:
@@ -67,6 +67,18 @@ To make a finished chunk task's voxel data readable through the voxel world, ind
 **Face group**:
 The faces of a chunk that are drawn together, in one way: opaque, cutout, blended or multiplied. A world names the face group of each material, so a mesher only sorts faces into the groups it's told.
 _Avoid_: layer, pass, mesh kind
+
+**Voxel material**:
+The texture, colour, translucency and emission of one material index. A game can define these in code or adopt them from a world file.
+_Avoid_: material alone (also Bevy's `Material`), appearance, style
+
+**Material set**:
+The voxel materials a world uses, indexed by the game's material indices, together with their images and a fallback material.
+_Avoid_: material table (the table in a world file)
+
+**Fallback material**:
+The texture and colour for any material index missing from a material set. It is always opaque and emits no light.
+_Avoid_: fallback generator, stand-in
 
 **Material render settings**:
 How a world draws textures, cutout faces and blended faces. The world keeps these settings when it changes materials.
@@ -524,10 +536,6 @@ _Avoid_: padding (the voxels a chunk's data holds past its faces)
 **Light render settings**:
 How a world draws propagated light on chunk faces. These settings control falloff, sunlight, smoothing, glow, reflections, ambient occlusion and brightness. Changes show on the next frame without relighting.
 _Avoid_: light settings (which include what relights)
-
-**Material look**:
-Everything a material entry suggests about how its voxels draw and light: its texture, base colour, translucency and emission. A world adopts it or ignores it. It's one material's, whereas light render settings control how light shows on every chunk face of the world.
-_Avoid_: look alone, appearance, style, material (Bevy's `Material`)
 
 **Sun gate**:
 Where the directional lights of Bevy shine on the chunks of a lit world. By default only on direct sky at full strength, because the shadow map of Bevy holds only spawned chunks and would let the sun into caves through rock that hasn't spawned. So a light filter that dims shuts the sun below it.

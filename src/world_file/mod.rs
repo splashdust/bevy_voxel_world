@@ -505,11 +505,9 @@
 //!
 //! # Material properties and fields
 //!
-//! The material table of a file can suggest a material look for each
-//! material: its texture, from the images the file holds, its base colour,
-//! its translucency, and the light it gives off. A world draws with the looks
-//! of its config, so the suggestions change nothing until the game adopts
-//! them, in one call:
+//! A file can suggest textures, colours, translucency and light emission.
+//! By default the world uses the materials from its config. To use the
+//! materials from the file, pass the same path you gave the generator.
 //!
 //! ```no_run
 //! # use bevy::prelude::*;
@@ -521,20 +519,18 @@
 //! #     type ChunkUserBundle = ();
 //! # }
 //! fn adopt(mut world: VoxelWorld<Keep>) {
-//!     world.adopt_looks("levels/keep", UnnamedLook::default());
+//!     world.adopt_materials("levels/keep", FallbackMaterial::default());
 //! }
 //! ```
 //!
-//! [`VoxelWorld::adopt_looks`](crate::prelude::VoxelWorld::adopt_looks) says
-//! what the world then draws. The looks of the file replace those of the world,
-//! so a material of a fallback that the file doesn't name draws in the unnamed
-//! look the game passes. The looks reach the world through the world, since a
-//! generator never carries material properties. Without adopting them, a game
-//! can still copy the light a file suggests into its config: with light
-//! propagation on, `emissive_materials` on [`BoundMaterials`] gives the
-//! suggestions in the form a config returns them. A property the generator
-//! can't read never refuses a file: it is ignored, or corrected, with a
-//! warning.
+//! [`VoxelWorld::adopt_materials`](crate::prelude::VoxelWorld::adopt_materials)
+//! replaces the entire material set on each reload. The fallback material
+//! covers indices absent from the file, including those from a fallback
+//! generator.
+//!
+//! To use only the suggested light emission with `light_propagation`, call
+//! `emissive_materials` on [`BoundMaterials`] in your config. The loader
+//! corrects or ignores invalid properties and logs a warning.
 //!
 //! The manifest and each material can carry namespaced fields, such as
 //! `"mygame:title"`, for the game. The generator keeps them and never reads
@@ -568,8 +564,8 @@ mod generator;
 mod handle;
 mod hints;
 mod loader;
-mod looks;
 mod markers;
+mod material_set;
 mod messages;
 mod owners;
 mod refusal;
@@ -588,11 +584,9 @@ pub use error::{
 /// One entry of the material table of a world file: the record of it in the
 /// format crate, as read.
 ///
-/// The binding of a [`WorldFileGenerator`] reads it to pick the material index
-/// of the game for the entry. A binding binds by the
-/// [`name`](WorldFileMaterial::name) or the [`id`](WorldFileMaterial::id) of
-/// the entry, never by the fields of its material look, since a material look
-/// can change between revisions of the file while the material stays the same.
+/// A [`WorldFileGenerator`] binds the [`name`](WorldFileMaterial::name)
+/// or [`id`](WorldFileMaterial::id) of an entry to a material index.
+/// Properties like colour can change between revisions of the file.
 pub use format::materials::MaterialEntry as WorldFileMaterial;
 pub use format::part_index::{ColumnsKey, PartKey, RegionKey};
 /// The planes of a region of columns, as `bvw_world_file` decodes them, and
@@ -635,7 +629,7 @@ pub use serde;
 pub use serde_json;
 
 use loader::WorldFileRegistry;
-pub(crate) use looks::AdoptedLooks;
+pub(crate) use material_set::AdoptedMaterials;
 
 /// Adds what world `C` needs to read world files: the systems that serve
 /// the loaded files of its material index, once per app, and the order that
@@ -652,10 +646,10 @@ pub(crate) fn build<C: VoxelWorldConfig>(app: &mut App) {
     // the same frame. The `Update` systems of the game then see the messages
     // of this frame.
     app.configure_sets(PreUpdate, WorldFileSet.after(VoxelWorldSet::<C>::default()))
-        .init_resource::<AdoptedLooks<C>>()
+        .init_resource::<AdoptedMaterials<C>>()
         .add_systems(
             PreUpdate,
-            AdoptedLooks::<C>::follow
+            AdoptedMaterials::<C>::follow
                 .in_set(WorldFileSet)
                 .after(WorldFileRegistry::<C::MaterialIndex>::serve),
         );

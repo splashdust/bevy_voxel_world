@@ -25,8 +25,8 @@ use crate::{
     edits::{EditDelta, EditGap},
     generator::{VoxelWorldGenerator, WorldGenerator},
     level_0_reader::{edit_step, hint_step},
-    material_looks::{MaterialLooks, UntexturedImage},
     material_table::UntexturedImages,
+    materials::{MaterialSet, UntexturedImage},
     voxel::WorldVoxel,
     voxel_edits::{VoxelEditReader, VoxelEdits},
 };
@@ -263,7 +263,7 @@ pub struct VoxelWorld<'w, 's, C: VoxelWorldConfig> {
     pub(crate) generator: Res<'w, WorldGenerator<C>>,
     untextured: Res<'w, UntexturedImages<C>>,
     #[cfg(feature = "world_file")]
-    adopted: Res<'w, crate::world_file::AdoptedLooks<C>>,
+    adopted: Res<'w, crate::world_file::AdoptedMaterials<C>>,
     #[cfg(feature = "light_propagation")]
     light: Option<Res<'w, crate::light::LightSettings<C>>>,
     #[cfg(feature = "light_propagation")]
@@ -807,76 +807,56 @@ impl<C: VoxelWorldConfig> VoxelWorld<'_, '_, C> {
         self.generator.set(Box::new(generator));
     }
 
-    /// Gives the world the set of material looks `looks`, in place of the
-    /// looks it draws and lights its materials with, or with `None` goes back
-    /// to the looks of the hooks of its config.
+    /// Replaces the materials of this world. Pass `None` to restore the
+    /// `voxel_texture`, `texture_index_mapper`, `translucent_materials` and
+    /// `emissive_materials` methods of the config. The world keeps its
+    /// rendering settings in either case.
     ///
-    /// A set replaces four hooks of the config: `voxel_texture`,
-    /// `texture_index_mapper`, `translucent_materials` and
-    /// `emissive_materials`. The world takes the set at the start of the next
-    /// run of the chunk lifecycle, in [`VoxelWorldSet`], and compares it with
-    /// the set it has, redoing only what the difference needs: a change of
-    /// colour shows on the next frame with no chunk task, and a change of how
-    /// a material draws remeshes. The
-    /// [`material_looks`](crate::material_looks) module docs say what each
-    /// change redoes. A second call before then replaces the first.
-    pub fn set_looks(&mut self, looks: Option<MaterialLooks<C::MaterialIndex>>) {
-        self.chunk_requests.set_looks(looks);
+    /// The last call wins at the start of the next chunk lifecycle in
+    /// [`VoxelWorldSet`]. The world compares the new set with the previous
+    /// one. For example, a colour change appears on the next frame without
+    /// remeshing. See [updating a set](crate::materials#updating-a-set)
+    /// for the work each change requires.
+    pub fn set_materials(&mut self, materials: Option<MaterialSet<C::MaterialIndex>>) {
+        self.chunk_requests.set_materials(materials);
     }
 
-    /// Has the world draw with the material looks of the world file at
-    /// `path`, and with `unnamed` for every material index they don't name.
+    /// Uses the materials of the world file at `path` and follows its reloads.
     ///
-    /// `path` names the world file as a [`WorldFileGenerator`] opens it, so the
-    /// world adopts the looks of the file its generator reads. Once the
-    /// material table of the file is bound, its loader fetches every image a
-    /// texture of the table names, and decodes it. Once every image is in, the
-    /// world takes the looks of the file through
-    /// [`set_looks`](Self::set_looks), and keeps the looks it had until then.
-    /// It takes the looks of each new revision too, once their images are in,
-    /// and a reload that changes only looks redoes only what their change
-    /// needs.
+    /// Pass the same path as the [`WorldFileGenerator`]. A generator must
+    /// open the file before the world can adopt its materials. A second call
+    /// replaces the first. The file fetches images only when a world adopts
+    /// its materials.
     ///
-    /// - The looks replace those of the world: all four hooks of the config
-    ///   that a set of material looks replaces. So a material of a fallback
-    ///   that the file doesn't name, such as the stone of a terrain, draws in
-    ///   `unnamed`.
-    /// - Where the binding gives several entries one material index, the
-    ///   entry with the lowest material ID gives its look, with one warning
-    ///   naming the others.
-    /// - A texture whose image the file lacks, whose image a texture can't
-    ///   use, or whose image fails to load for good, draws untextured, in its
-    ///   colour alone, with a warning. An image failing in passing is
-    ///   retried, and holds the looks back until it loads.
+    /// Once the material table is bound and the images are ready,
+    /// the world applies the set through [`set_materials`](Self::set_materials).
+    /// It keeps the previous materials until then, including during reloads.
     ///
-    /// The looks reach the world through the world, never through the
-    /// generator, which carries no material properties. A world that doesn't
-    /// call this keeps the looks of its config, and its world file fetches no
-    /// image unless another world adopts its looks. A second call replaces
-    /// the first. The world doesn't adopt the looks of a path that no
-    /// generator opens.
+    /// - Any index absent from the file uses `fallback`, including indices
+    ///   from a fallback generator such as procedural terrain.
+    /// - When several entries bind to one index, the entry with the lowest
+    ///   material ID supplies its properties. A warning names the others.
+    /// - A face with a missing, invalid or permanently failed image draws
+    ///   in its colour alone. The loader logs a warning.
+    /// - A temporary failure delays the switch while the loader retries.
     ///
     /// [`WorldFileGenerator`]: crate::world_file::WorldFileGenerator
     #[cfg(feature = "world_file")]
-    pub fn adopt_looks(
+    pub fn adopt_materials(
         &mut self,
         path: impl Into<bevy::asset::AssetPath<'static>>,
-        unnamed: crate::material_looks::UnnamedLook,
+        fallback: crate::materials::FallbackMaterial,
     ) {
-        self.adopted.adopt(path, unnamed);
+        self.adopted.adopt(path, fallback);
     }
 
-    /// Returns each image of the set of material looks of the world that the
-    /// world draws untextured, since its array texture wouldn't fit the
-    /// render device with it, and why, in the order images take layers.
+    /// Returns the images that exceed the limits of the render device and
+    /// the reason each one draws untextured. Images follow the [layer
+    /// order](crate::materials#the-array-texture) of the active set.
     ///
-    /// It follows the set the world took last, so a set given with
-    /// [`set_looks`](Self::set_looks) shows here from the next run of the
-    /// chunk lifecycle. It answers nothing for a world with no set, a world
-    /// with a custom material, or an app with no render device, such as a
-    /// headless one, where nothing is checked. The
-    /// [`material_looks`](crate::material_looks) module docs say which images
-    /// draw untextured.
+    /// A change from [`set_materials`](Self::set_materials) appears here on
+    /// the next run of the chunk lifecycle. The list is empty without a set,
+    /// without a render device or when a world uses a custom material.
     pub fn untextured_images(&self) -> &[UntexturedImage] {
         &self.untextured.images
     }

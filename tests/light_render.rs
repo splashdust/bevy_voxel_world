@@ -80,7 +80,7 @@
 //!   reflects grey again, and red once the setting is back on. A second world
 //!   beside it, on the default material, draws in each of those steps.
 //! - In a sealed room split by a wall of glass, with sky light off, a lamp
-//!   whose emission comes from the set of material looks of the world lights
+//!   whose emission comes from the material set of the world lights
 //!   the floor past the glass grey. A new set giving the glass a red light
 //!   filter colours the floor red, and another giving the lamp green light
 //!   lights it green.
@@ -96,7 +96,7 @@
 //! it also saves each picture there. `check-sky-off`, `check-sky-on`,
 //! `check-sky-openness`, `check-fill-paths`, `check-fill-openness`,
 //! `check-color`, `check-first-flip`, `check-multiplied`, `check-sky-color`,
-//! `check-reflections`, `check-looks`, `check-oit` (on native) and, with `sub_grids`,
+//! `check-reflections`, `check-materials`, `check-oit` (on native) and, with `sub_grids`,
 //! `check-sub-grid` each run one part of the checks. The sub-grid check runs
 //! with
 //!
@@ -108,7 +108,7 @@
 //! runs from its own page load: `?check-sky-off`, `?check-sky-on`,
 //! `?check-sky-openness`, `?check-fill-paths`, `?check-fill-openness`,
 //! `?check-color`, `?check-first-flip`, `?check-multiplied`,
-//! `?check-sky-color`, `?check-reflections`, `?check-looks` and
+//! `?check-sky-color`, `?check-reflections`, `?check-materials` and
 //! `?check-sub-grid`. Each
 //! logs `PASS` or `FAIL` per check and a last line saying whether all passed.
 //!
@@ -775,8 +775,8 @@ fn add_lights(commands: &mut Commands) {
 }
 
 // After `report!`, which a module declared earlier can't use.
-#[path = "light_render/looks.rs"]
-mod looks;
+#[path = "light_render/materials.rs"]
+mod materials;
 #[path = "light_render/multiplied.rs"]
 mod multiplied;
 #[cfg(not(target_arch = "wasm32"))]
@@ -802,7 +802,7 @@ fn main() {
         Some("check-color") => check_color_part(),
         Some("check-first-flip") => check_first_flip_part(),
         Some("check-multiplied") => multiplied::check_multiplied_part(),
-        Some("check-looks") => looks::check_looks_part(),
+        Some("check-materials") => materials::check_materials_part(),
         Some("check-sky-color") => sky_color::check_sky_color_part(),
         Some("check-reflections") => reflections::check_reflections_part(),
         #[cfg(not(target_arch = "wasm32"))]
@@ -814,7 +814,7 @@ fn main() {
                 "unknown argument {other:?}: expected check, check-sky-off, check-sky-on, \
                  check-sky-openness, check-fill-paths, check-fill-openness, check-color, \
                  check-first-flip, check-multiplied, check-sky-color, check-reflections, \
-                 check-looks, check-oit, \
+                 check-materials, check-oit, \
                  check-sub-grid or budget"
             );
             std::process::exit(2);
@@ -1530,7 +1530,7 @@ fn check() {
     error!(
         "in the browser, run ?check-sky-off, ?check-sky-on, ?check-sky-openness, \
          ?check-fill-paths, ?check-fill-openness, ?check-color, ?check-first-flip, \
-         ?check-multiplied, ?check-sky-color, ?check-reflections, ?check-looks and \
+         ?check-multiplied, ?check-sky-color, ?check-reflections, ?check-materials and \
          ?check-sub-grid, each in a page load"
     );
 }
@@ -1552,7 +1552,7 @@ fn check() {
         "multiplied",
         "sky-color",
         "reflections",
-        "looks",
+        "materials",
         "oit",
     ];
     if cfg!(feature = "sub_grids") {

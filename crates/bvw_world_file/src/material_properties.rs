@@ -1,7 +1,7 @@
-//! What a reader makes of a material look
+//! Material properties
 //!
-//! This module reads the fields of the material look of a material entry,
-//! its `texture`, `base_color` and `translucency`, by the rules of the
+//! This module reads `texture`, `base_color` and `translucency` from a
+//! material entry according to the
 //! [`bvw:materials` page](https://github.com/splashdust/bevy_voxel_world/blob/main/docs/world-file-format/kinds/bvw-materials.md).
 //! These fields are suggestions. The entry keeps each as written, and its
 //! getters give the readings this module defines beside them. A value a

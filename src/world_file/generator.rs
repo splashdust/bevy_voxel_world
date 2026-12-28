@@ -122,10 +122,9 @@ impl<I: Copy + Send + Sync + 'static> WorldFileGenerator<I> {
     /// for the same entry in every world and every run, never indices handed
     /// out in the order entries are seen. The edits of a world name voxels by
     /// their material index, so two worlds that bind one file differently
-    /// would read the same edits as different materials. It binds by the
-    /// name or ID of the entry, never by its properties or the fields of its
-    /// material look, which can change between revisions of the file while the
-    /// material stays the same.
+    /// would read the same edits as different materials. Bind by the name or
+    /// ID of the entry. Properties like colour can change between revisions
+    /// while the material stays the same.
     ///
     /// `bind` takes the record of the entry in the format crate as it is, so
     /// the editor binary of a game can hand the same binding to its editor.

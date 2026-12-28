@@ -1287,7 +1287,7 @@ mod lit {
     }
 
     #[test]
-    fn the_look_settings_reach_every_instance_of_the_lit_default_material() {
+    fn the_render_settings_reach_every_instance_of_the_lit_default_material() {
         let mut app = settled(lit_world());
         let chunk = chunk_entity(&mut app, IVec3::NEG_Y);
 

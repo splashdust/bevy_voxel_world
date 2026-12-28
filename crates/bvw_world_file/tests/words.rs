@@ -875,7 +875,7 @@ fn each_edit_refusal_says_what_the_edit_would_break() {
 }
 
 #[test]
-fn a_look_reading_names_the_material_the_field_and_what_is_written() {
+fn a_property_reading_names_the_material_the_field_and_what_is_written() {
     let material = || "glass".to_owned();
     let found = |value| FoundValue::new(&value);
     assert_words([

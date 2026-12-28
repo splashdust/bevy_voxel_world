@@ -26,8 +26,8 @@ mod level_0_reader;
 mod light;
 #[cfg(not(feature = "light_propagation"))]
 mod light_off;
-pub mod material_looks;
 mod material_table;
+pub mod materials;
 mod mesh_cache;
 mod meshing;
 mod plugin;
@@ -78,9 +78,10 @@ pub mod prelude {
     pub use crate::light::LightLevels;
     #[cfg(not(feature = "light_propagation"))]
     pub use crate::light_off::*;
-    pub use crate::material_looks::{
-        FaceImages, LookImage, LookImageError, LookImageId, MaterialLook, MaterialLooks,
-        MaterialRenderSettings, UnnamedLook, UntexturedImage, UntexturedReason,
+    pub use crate::materials::{
+        FaceImages, FallbackMaterial, MaterialImage, MaterialImageError, MaterialImageId,
+        MaterialRenderSettings, MaterialSet, UntexturedImage, UntexturedReason,
+        VoxelMaterial,
     };
     pub use crate::meshing::{
         ChunkMeshes, FaceGroup, MaterialSlots, MeshingInput, MeshingMaterials,

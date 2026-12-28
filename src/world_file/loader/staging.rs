@@ -162,7 +162,7 @@ impl<I: Copy + PartialEq + Send + Sync + 'static> LoadedFile<I> {
                         )
                     });
                 if retry_images || retry_image_index {
-                    revision.looks = None;
+                    revision.material_set = None;
                 }
                 revision
                     .parts

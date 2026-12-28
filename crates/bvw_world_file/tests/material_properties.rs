@@ -1,6 +1,7 @@
-//! Images and material looks: decoding a `bvw:images` part, the images a
-//! texture can use, and what a reader makes of the look fields of a
-//! material
+//! Images and material properties
+//!
+//! This module tests image decoding, texture validation and how readers
+//! interpret the properties of material entries.
 
 mod images {
     use bvw_world_file::fixtures::read_fixture;
@@ -354,8 +355,10 @@ mod readings {
     use bvw_world_file::Compression;
     use bvw_world_file::field::FoundValue;
     use bvw_world_file::fixtures::read_fixture;
-    use bvw_world_file::looks::{Draw, FaceImageNames, LightFilter, Translucency, WHITE};
     use bvw_world_file::manifest::{Manifest, SectionContent};
+    use bvw_world_file::material_properties::{
+        Draw, FaceImageNames, LightFilter, Translucency, WHITE,
+    };
     use bvw_world_file::materials::{MaterialEntry, MaterialReading, MaterialTable};
     use serde_json::{Value, json};
 
@@ -808,7 +811,7 @@ mod readings {
     }
 
     #[test]
-    fn the_material_looks_fixture_reads_as_its_entries_suggest() {
+    fn the_material_properties_fixture_reads_as_its_entries_suggest() {
         let (table, _) = fixture_table("material-looks");
         assert_eq!(table.readings(), []);
         let material = |name: &str| {
@@ -858,7 +861,7 @@ mod readings {
     }
 
     #[test]
-    fn a_table_of_odd_look_values_encodes_back_to_the_same_content() {
+    fn a_table_of_odd_property_values_encodes_back_to_the_same_content() {
         let table = json!({ "materials": [
             { "id": 0, "name": "odd", "texture": { "all": 3, "top": "t", "mygame:x": 1 },
               "base_color": [2, -1, 0.5, 9], "emission": 40, "light_color": [-1, 2, 0],

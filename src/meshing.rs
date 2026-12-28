@@ -88,11 +88,11 @@ pub struct MeshingInput<I> {
     pub mesh_shape: UVec3,
     /// The LOD level of the chunk.
     pub lod_level: LodLevel,
-    /// The texture indices of each material: those of the set of material
-    /// looks of the world, where it has one, or else those of
+    /// The texture indices of each material, from the material set if the
+    /// world has one, otherwise from
     /// [`texture_index_mapper`](crate::prelude::VoxelWorldConfig::texture_index_mapper).
     /// A face with no image has
-    /// [`UNTEXTURED_LAYER`](crate::material_looks::UNTEXTURED_LAYER).
+    /// [`UNTEXTURED_LAYER`](crate::materials::UNTEXTURED_LAYER).
     pub texture_index_mapper: TextureIndexMapperFn<I>,
     /// The face rules of the world.
     pub materials: MeshingMaterials<I>,
@@ -112,15 +112,15 @@ pub struct MeshingInput<I> {
 /// ever appended for the life of a world, never reused or moved, so giving a
 /// material a slot changes no mesh already made. A material with no slot is
 /// in slot 0, which is kept for every such material, so its colour is theirs:
-/// the colour of the unnamed look in the set of material looks of the world.
-/// Until a world takes a set of material looks, every face is in slot 0,
+/// the colour of the fallback material in the material set of the world.
+/// Until a world takes a material set, every face is in slot 0,
 /// whose colour is white.
 ///
 /// The map is shared, so cloning it costs one reference count.
 pub struct MaterialSlots<I> {
     slots: Arc<HashMap<I, u32>>,
     /// Whether the slots of a chunk task note each material they found no
-    /// slot for, which a world with a set of material looks needs.
+    /// slot for, which a world with a material set needs.
     notes_missing: bool,
     /// The materials found with no slot, in the copy a chunk task meshes
     /// with while `notes_missing` is set.
@@ -242,12 +242,12 @@ pub(crate) fn hash_material<I: Hash>(material: I) -> u64 {
 ///
 /// A custom mesher asks these instead of reading the config, so that it shows
 /// the same faces as the built-in mesher and puts them in the same meshes.
-/// The answers come from the materials the world declares in
+/// The world takes translucent materials from its material set or from
 /// [`translucent_materials`](crate::prelude::VoxelWorldConfig::translucent_materials).
 /// Every other material is opaque.
 ///
-/// Each answer about a material looks the material up in a hash map. In a
-/// world without translucent materials, no answer looks anything up.
+/// Each query looks up the material in a hash map. A world without
+/// translucent materials skips the lookup.
 pub struct MeshingMaterials<I> {
     /// The table of the world, or `None` when every material is opaque.
     table: Option<Arc<MaterialTable<I>>>,

@@ -19,7 +19,7 @@
 //! - Once the world turns `blended_shadows` on, the glass casts a full
 //!   shadow, as the stone does, two frames after the change.
 //! - Once the world turns `blended_shadows` off again and takes a set of
-//!   material looks built in code, the leaves are textured from the image of
+//!   materials built in code, the leaves are textured from the image of
 //!   the set, whose holes still mask their shadow. The glass is an
 //!   untextured red pane, which casts no shadow and shows the floor through
 //!   it by the alpha of its colour.
@@ -135,8 +135,8 @@ struct Plan {
     last_unready_frame: u32,
     /// The frame `blended_shadows` was turned on in, once it has been.
     turned_on_at: Option<u32>,
-    /// The frame the world took its set of material looks in, once it has.
-    looks_at: Option<u32>,
+    /// The frame the world took its material set in, once it has.
+    materials_at: Option<u32>,
     /// Pictures taken so far, and whether a picture is still on its way.
     taken: u32,
     waiting: bool,
@@ -206,7 +206,7 @@ fn setup(mut commands: Commands, mut images: ResMut<Assets<Image>>) {
         frame: 0,
         last_unready_frame: 0,
         turned_on_at: None,
-        looks_at: None,
+        materials_at: None,
         taken: 0,
         waiting: false,
         failed: false,
@@ -219,7 +219,7 @@ type Judge = fn(&Shadows) -> Result<String, String>;
 
 /// Waits for the world to settle, judges the default shadows, turns
 /// `blended_shadows` on, and judges the shadows two frames later. Then turns
-/// it off, gives the world [`set_looks`], and judges the picture once the
+/// it off, gives the world [`set_materials`], and judges the picture once the
 /// world has settled again.
 #[allow(clippy::too_many_arguments)]
 fn run_checks(
@@ -253,10 +253,10 @@ fn run_checks(
             return;
         }
         (1, Some(at)) => frame == at + 2,
-        (2, _) if plan.looks_at.is_none() => {
+        (2, _) if plan.materials_at.is_none() => {
             world.blended_shadows = false;
-            voxel_world.set_looks(Some(set_looks()));
-            plan.looks_at = Some(frame);
+            voxel_world.set_materials(Some(set_materials()));
+            plan.materials_at = Some(frame);
             plan.last_unready_frame = frame;
             return;
         }
@@ -290,7 +290,11 @@ fn run_checks(
     let (name, file, judge): (_, _, Judge) = match plan.taken {
         0 => ("default shadows", "shadows_default.png", default_shadows),
         1 => ("blended shadows", "shadows_blended.png", blended_shadows),
-        _ => ("a set of looks", "shadows_looks.png", looks_shadows),
+        _ => (
+            "a set of materials",
+            "shadows_materials.png",
+            material_shadows,
+        ),
     };
     let mut screenshot = commands.spawn(Screenshot::image(plan.target.clone()));
     if let Some(directory) = &plan.directory {
@@ -447,11 +451,11 @@ fn color_at(
     Ok([data[index], data[index + 1], data[index + 2]])
 }
 
-/// The set of material looks of the world for the third picture, built in
+/// The material set of the world for the third picture, built in
 /// code: grey stone, leaves whose image has a square hole in the middle, a
 /// quarter of its area, and an untextured red pane of glass with a colour
 /// whose alpha lets most of the floor show through.
-fn set_looks() -> MaterialLooks<u8> {
+fn set_materials() -> MaterialSet<u8> {
     let side = 16;
     let texels: Vec<u8> = (0..side * side)
         .flat_map(|at| {
@@ -464,38 +468,39 @@ fn set_looks() -> MaterialLooks<u8> {
             }
         })
         .collect();
-    let mut looks = MaterialLooks::new(UnnamedLook::default());
-    let leaves = looks.add_image(LookImage::from_rgba8(side, side, texels).unwrap());
-    looks.insert(
+    let mut materials = MaterialSet::new(FallbackMaterial::default());
+    let leaves =
+        materials.add_image(MaterialImage::from_rgba8(side, side, texels).unwrap());
+    materials.insert(
         STONE,
-        MaterialLook {
+        VoxelMaterial {
             color: LinearRgba::gray(0.5),
             ..default()
         },
     );
-    looks.insert(
+    materials.insert(
         LEAVES,
-        MaterialLook {
+        VoxelMaterial {
             texture: FaceImages::all(leaves),
             translucency: Some(Translucency::cutout()),
             ..default()
         },
     );
-    looks.insert(
+    materials.insert(
         GLASS,
-        MaterialLook {
+        VoxelMaterial {
             color: LinearRgba::new(1.0, 0.0, 0.0, 0.3),
             translucency: Some(Translucency::blended()),
             ..default()
         },
     );
-    looks
+    materials
 }
 
-/// Under the set of looks, the shadow of the leaves still has the holes of
+/// Under the material set, the shadow of the leaves still has the holes of
 /// the image of the set, the glass casts no shadow, and the floor shows
 /// through the glass, tinted red.
-fn looks_shadows(shadows: &Shadows) -> Result<String, String> {
+fn material_shadows(shadows: &Shadows) -> Result<String, String> {
     let note = default_shadows(shadows)?;
     let [r, g, b] = shadows.through_glass;
     let open = shadows.open_color;

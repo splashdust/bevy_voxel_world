@@ -30,8 +30,8 @@ use crate::{
     },
     generator::{ChunkAnswer, MeshLookup, SharedGenerator, WorldGenerator},
     grid::{GridId, GridKey, GridTable, PerGrid},
-    material_looks::MaterialLooks,
     material_table::{MaterialTable, WorldMaterials},
+    materials::MaterialSet,
     mesh_cache::{GroupMeshes, MeshCache, MeshCacheInsertBuffer, MeshRef},
     meshing::{hash_material, MaterialSlots, MeshingMaterials, MAX_BINARY_MESH_EXTENT},
     pool_budget::{JobKind, PendingChunks, PoolBudget, Start},
@@ -743,10 +743,10 @@ pub struct ChunkRequests<C: VoxelWorldConfig> {
     /// Chunks whose meshes must be made again, each on its own: see
     /// [`remesh`](Self::remesh).
     remesh: Vec<Entity>,
-    /// The set of material looks the world takes at the next run of the
+    /// The material set the world takes at the next run of the
     /// chunk lifecycle, `Some(None)` going back to the hooks of the config: see
-    /// [`set_looks`](Self::set_looks).
-    looks: Mutex<Option<Option<MaterialLooks<C::MaterialIndex>>>>,
+    /// [`set_materials`](Self::set_materials).
+    pending_materials: Mutex<Option<Option<MaterialSet<C::MaterialIndex>>>>,
     /// Whether this frame's commit lands as one handover.
     #[cfg(feature = "sub_grids")]
     handover: bool,
@@ -772,7 +772,7 @@ impl<C: VoxelWorldConfig> Default for ChunkRequests<C> {
             regenerated: Default::default(),
             redo: None,
             remesh: Vec::new(),
-            looks: Mutex::default(),
+            pending_materials: Mutex::default(),
             #[cfg(feature = "sub_grids")]
             handover: false,
             #[cfg(all(feature = "sub_grids", feature = "light_propagation"))]
@@ -869,27 +869,27 @@ impl<C: VoxelWorldConfig> ChunkRequests<C> {
         self.remesh.extend(chunks);
     }
 
-    /// Asks the world to take `looks` at the next run of the chunk lifecycle,
+    /// Asks the world to take `set` at the next run of the chunk lifecycle,
     /// in place of any set asked for before. It takes a shared borrow, so
     /// `VoxelWorld` can ask.
-    pub(crate) fn set_looks(&self, looks: Option<MaterialLooks<C::MaterialIndex>>) {
-        *self.looks.lock().unwrap() = Some(looks);
+    pub(crate) fn set_materials(&self, set: Option<MaterialSet<C::MaterialIndex>>) {
+        *self.pending_materials.lock().unwrap() = Some(set);
     }
 
-    /// Asks the world to take `looks` again at the next run of the chunk
+    /// Asks the world to take `set` again at the next run of the chunk
     /// lifecycle, unless a set was asked for since the last was taken.
-    pub(crate) fn set_looks_unless_asked(&self, looks: MaterialLooks<C::MaterialIndex>) {
-        self.looks
+    pub(crate) fn set_materials_unless_asked(&self, set: MaterialSet<C::MaterialIndex>) {
+        self.pending_materials
             .lock()
             .unwrap()
-            .get_or_insert_with(|| Some(looks));
+            .get_or_insert_with(|| Some(set));
     }
 
-    /// Takes the set of material looks asked for since the last call, if any.
-    pub(crate) fn take_looks(
+    /// Takes the material set asked for since the last call, if any.
+    pub(crate) fn take_materials(
         &mut self,
-    ) -> Option<Option<MaterialLooks<C::MaterialIndex>>> {
-        self.looks.get_mut().unwrap().take()
+    ) -> Option<Option<MaterialSet<C::MaterialIndex>>> {
+        self.pending_materials.get_mut().unwrap().take()
     }
 }
 
@@ -1148,7 +1148,7 @@ impl<C: VoxelWorldConfig> ChunkLifecycle<C> {
                 },
                 materials: &materials.table,
                 material_slots: &materials.slots,
-                looks_mapper: materials.looks.as_ref().map(|looks| &looks.mapper),
+                set_mapper: materials.active_set.as_ref().map(|set| &set.mapper),
                 #[cfg(feature = "light_propagation")]
                 light: light.as_deref(),
             },
@@ -1831,10 +1831,10 @@ struct TaskStarter<'a, C: VoxelWorldConfig> {
     materials: &'a Arc<MaterialTable<C::MaterialIndex>>,
     /// The material slot of each material, which the mesher writes.
     material_slots: &'a MaterialSlots<C::MaterialIndex>,
-    /// The texture layers of each material in the set of material looks of
+    /// The texture layers of each material in the material set of
     /// the world, or `None` for a world with none, whose tasks each ask the
     /// config.
-    looks_mapper: Option<&'a TextureIndexMapperFn<C::MaterialIndex>>,
+    set_mapper: Option<&'a TextureIndexMapperFn<C::MaterialIndex>>,
     /// The cameras the first sort of a blended mesh sorts for, in a world
     /// whose blended faces sort.
     blended_cameras: Option<BlendedCameras<'a>>,
@@ -1972,7 +1972,7 @@ impl<C: VoxelWorldConfig> TaskStarter<'_, C> {
             mesh_shape,
             previous_chunk_data.clone(),
         );
-        let texture_index_mapper = match self.looks_mapper {
+        let texture_index_mapper = match self.set_mapper {
             Some(mapper) => Arc::clone(mapper),
             None => self.configuration.texture_index_mapper(),
         };

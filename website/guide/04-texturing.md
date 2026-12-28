@@ -2,6 +2,10 @@
 title: Texturing
 api:
   - VoxelWorldConfig
+  - VoxelMaterial
+  - MaterialSet
+  - MaterialImage
+  - MaterialRenderSettings
 ---
 
 ## Texturing your world
@@ -142,4 +146,10 @@ Behold, sine hills with snowy peaks!
 
 <img alt="Snowy sine hills" src="img/snow_sine_hills.png" />
 
-That's it! Now you know the basics of materials and texturing with `bevy_voxel_world`. Beyond these basics, it's also possible to configure your own custom Bevy materials to use, which enables custom shaders. But that's a topic for a later chapter!
+## Changing textures at runtime
+
+For textures you generate in memory, use `MaterialImage::from_rgba8` with a square, power-of-two image. Add it to a `MaterialSet` and use the returned ID in a `VoxelMaterial`. You can assign images to individual faces or use `FaceImages::all` for the whole voxel.
+
+Pass the set to `world.set_materials(Some(materials))`. The set replaces the textures, translucency and emission from your config. Pass `None` to restore them. In either case, `VoxelWorldConfig::material_render_settings` controls filtering and mipmaps for the whole world.
+
+Try the [materials example](https://github.com/splashdust/bevy_voxel_world/blob/main/examples/materials.rs) to swap textures at runtime. To use your own shader, see the [custom Bevy material example](https://github.com/splashdust/bevy_voxel_world/blob/main/examples/custom_material.rs).

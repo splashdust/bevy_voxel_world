@@ -85,11 +85,30 @@ For an example of generating with noise, check out the [`noise_terrain` example]
 
 ## Voxel materials
 
-`Solid` voxels holds a material type value. You can configure the type of the material index, but it's advisable to keep it small (like `u8`), since each voxel will hold one of these values. Material types can easily be mapped to indexes in a 2d texture array though a mapping callback. The mapping callback always returns a `[u32; 3]` which is passed along to the shader.
+Each `WorldVoxel::Solid` stores a material index. Keep `MaterialIndex` small, such as `u8`, since each solid voxel holds one.
 
-A custom array texture can be supplied in the config. It should be image with a size of `W x (W * n)`, where `n` is the number of indexes. So an array of 4 16x16 px textures would be 16x64 px in size. The number of indexes is specified in the second parameter.
+### Material sets
 
-Then, to map out which indexes belong to which material type, you can supply a `texture_index_mapper` callback:
+Use a `MaterialSet` to define textures, colours, translucency and light emission by index. You can build textures from square, power-of-two images in memory and change materials while the world runs.
+
+```rust
+fn set_materials(mut world: VoxelWorld<MyWorld>) {
+    let mut materials = MaterialSet::default();
+    let grass = MaterialImage::from_rgba8(1, 1, vec![60, 160, 40, 255]).unwrap();
+    let grass = materials.add_image(grass);
+    materials.insert(0, VoxelMaterial {
+        texture: FaceImages::all(grass),
+        ..default()
+    });
+    world.set_materials(Some(materials));
+}
+```
+
+Indices missing from the set use its `FallbackMaterial`. Pass `None` to `set_materials` to restore the textures, translucency and emission from your config. The [materials example](https://github.com/splashdust/bevy_voxel_world/blob/main/examples/materials.rs) shows how to swap textures and update colours at runtime.
+
+### Stacked textures
+
+You can also configure a single image containing a vertical stack of square textures. For example, four 16×16 textures make a 16×64 image. Return the image path and number of layers from `voxel_texture`, then map material indices to layers with `texture_index_mapper`.
 
 ```rust
 impl VoxelWorldConfig for MyWorld {
@@ -287,6 +306,8 @@ $ cargo run -r --example light_mountain_house --features light_propagation,sub_g
 ## World files
 
 With the opt-in `world_file` feature, you can return a `WorldFileGenerator` from `VoxelWorldConfig::generator` to stream authored voxels from a world file. Use `with_fallback` to generate terrain wherever the file leaves voxels unset.
+
+To use the textures, colours, translucency and emission from the file, call `world.adopt_materials(path, FallbackMaterial::default())` with the same path you gave the generator. The world follows changes to these materials on reload.
 
 The [`world_file` example](https://github.com/splashdust/bevy_voxel_world/blob/main/examples/world_file.rs) streams an island over a noise terrain and saves the edits you make to it. See the [world file format](https://github.com/splashdust/bevy_voxel_world/blob/main/docs/world-file-format/README.md) for what the directory holds.
 

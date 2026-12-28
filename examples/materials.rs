@@ -1,19 +1,10 @@
-//! Draws a world from a set of material looks built in code, and changes the
-//! set while the world runs.
+//! Builds a material set with images generated in memory and updates it
+//! every frame. The bricks cycle through colours without remeshing.
 //!
-//! A set holds a look for each material: its images for the top, sides and
-//! bottom of a voxel, a colour that multiplies them, its translucency and its
-//! emission. Here the images are made in code, not loaded from files, and the
-//! world takes a new set each frame:
-//!
-//! - the colour of the bricks turns through the hues every frame, with no
-//!   remesh;
-//! - Space swaps the grass between two images, which builds the array
-//!   texture of the world again;
-//! - G makes the glass opaque or blended, which regenerates the chunks;
-//! - U gives ore, a material the set doesn't name at first, a look of its
-//!   own, which remeshes only the chunk that holds it. Until then it draws in
-//!   the look the set gives unnamed materials, a flat magenta.
+//! - Space swaps the grass texture and rebuilds the texture array.
+//! - G switches between opaque and blended glass and regenerates chunks.
+//! - U adds a material for ore, which starts out in the magenta fallback
+//!   colour. Only the chunk containing ore needs a new mesh.
 
 use bevy::prelude::*;
 use bevy_voxel_world::prelude::*;
@@ -24,14 +15,14 @@ const GLASS: u8 = 2;
 const ORE: u8 = 3;
 
 #[derive(Resource, Clone, Default)]
-struct LooksWorld;
+struct MaterialWorld;
 
-impl VoxelWorldConfig for LooksWorld {
+impl VoxelWorldConfig for MaterialWorld {
     type MaterialIndex = u8;
     type ChunkUserBundle = ();
 }
 
-/// What the set of looks changes with, which the keys switch.
+/// What the material set changes with, which the keys switch.
 #[derive(Resource, Default)]
 struct Choices {
     other_grass: bool,
@@ -42,10 +33,10 @@ struct Choices {
 fn main() {
     App::new()
         .add_plugins(DefaultPlugins)
-        .add_plugins(VoxelWorldPlugin::with_config(LooksWorld))
+        .add_plugins(VoxelWorldPlugin::with_config(MaterialWorld))
         .init_resource::<Choices>()
         .add_systems(Startup, (setup, create_voxel_scene))
-        .add_systems(Update, (switch_choices, set_looks).chain())
+        .add_systems(Update, (switch_choices, set_materials).chain())
         .run();
 }
 
@@ -53,7 +44,7 @@ fn setup(mut commands: Commands) {
     commands.spawn((
         Camera3d::default(),
         Transform::from_xyz(10.0, 10.0, 10.0).looking_at(Vec3::ZERO, Vec3::Y),
-        VoxelWorldCamera::<LooksWorld>::default(),
+        VoxelWorldCamera::<MaterialWorld>::default(),
     ));
     commands.spawn((
         DirectionalLight {
@@ -67,7 +58,7 @@ fn setup(mut commands: Commands) {
     ));
 }
 
-fn create_voxel_scene(mut voxel_world: VoxelWorld<LooksWorld>) {
+fn create_voxel_scene(mut voxel_world: VoxelWorld<MaterialWorld>) {
     for x in -10..10 {
         for z in -10..10 {
             voxel_world.set_voxel(IVec3::new(x, -1, z), WorldVoxel::Solid(GRASS));
@@ -100,22 +91,21 @@ fn switch_choices(keys: Res<ButtonInput<KeyCode>>, mut choices: ResMut<Choices>)
 
 /// A square image of `side` pixels, each the colour `pixel` returns for its
 /// column and row.
-fn image(side: u32, pixel: impl Fn(u32, u32) -> [u8; 4]) -> LookImage {
+fn image(side: u32, pixel: impl Fn(u32, u32) -> [u8; 4]) -> MaterialImage {
     let texels: Vec<u8> = (0..side * side)
         .flat_map(|at| pixel(at % side, at / side))
         .collect();
-    LookImage::from_rgba8(side, side, texels).unwrap()
+    MaterialImage::from_rgba8(side, side, texels).unwrap()
 }
 
-/// Builds the whole set again each frame, as a game or an editor that keeps
-/// its looks elsewhere would. The world compares it with the last one and
-/// redoes only what changed.
-fn set_looks(
+/// The world compares this set with the previous one and applies only the
+/// changes.
+fn set_materials(
     time: Res<Time>,
     choices: Res<Choices>,
-    mut voxel_world: VoxelWorld<LooksWorld>,
+    mut voxel_world: VoxelWorld<MaterialWorld>,
 ) {
-    let mut looks = MaterialLooks::new(UnnamedLook {
+    let mut materials = MaterialSet::new(FallbackMaterial {
         color: LinearRgba::new(1.0, 0.0, 1.0, 1.0),
         ..default()
     });
@@ -137,11 +127,11 @@ fn set_looks(
         let shade = if (x * 7 + y * 3) % 5 == 0 { 90 } else { 120 };
         [shade, shade * 3 / 4, shade / 2, 255]
     });
-    let grass = looks.add_image(grass);
-    let dirt = looks.add_image(dirt);
-    looks.insert(
+    let grass = materials.add_image(grass);
+    let dirt = materials.add_image(dirt);
+    materials.insert(
         GRASS,
-        MaterialLook {
+        VoxelMaterial {
             texture: FaceImages {
                 top: Some(grass),
                 sides: Some(dirt),
@@ -151,17 +141,17 @@ fn set_looks(
         },
     );
 
-    // Bricks are a greyscale image, coloured by the look.
+    // The brick material tints a greyscale image.
     let brick = image(16, |x, y| {
         let mortar = y % 8 == 0 || (x + if y / 8 % 2 == 0 { 0 } else { 8 }) % 16 == 0;
         let grey = if mortar { 220 } else { 150 };
         [grey, grey, grey, 255]
     });
-    let brick = looks.add_image(brick);
+    let brick = materials.add_image(brick);
     let hue = (time.elapsed_secs() * 40.0) % 360.0;
-    looks.insert(
+    materials.insert(
         BRICK,
-        MaterialLook {
+        VoxelMaterial {
             texture: FaceImages::all(brick),
             color: Color::hsl(hue, 0.6, 0.6).to_linear(),
             ..default()
@@ -169,9 +159,9 @@ fn set_looks(
     );
 
     // The glass has no image: it draws in its colour alone.
-    looks.insert(
+    materials.insert(
         GLASS,
-        MaterialLook {
+        VoxelMaterial {
             color: LinearRgba::new(0.4, 0.7, 1.0, 0.35),
             translucency: (!choices.opaque_glass).then(Translucency::blended),
             ..default()
@@ -179,14 +169,14 @@ fn set_looks(
     );
 
     if choices.ore_named {
-        looks.insert(
+        materials.insert(
             ORE,
-            MaterialLook {
+            VoxelMaterial {
                 color: LinearRgba::rgb(1.0, 0.8, 0.2),
                 ..default()
             },
         );
     }
 
-    voxel_world.set_looks(Some(looks));
+    voxel_world.set_materials(Some(materials));
 }

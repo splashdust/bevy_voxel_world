@@ -4,7 +4,7 @@
 //! the crate reads: [`MaterialTable`] holds what each declared material is,
 //! [`MaterialLookup`] reads it along a run of voxels, and [`WorldMaterials`]
 //! keeps the table of a world, built again from its config on each change
-//! and from each set of material looks the world takes. A set replaces the
+//! and from each material set the world takes. A set replaces the
 //! `translucent_materials` and `emissive_materials` of the config, so
 //! readers ask [`WorldMaterials`] rather than the config, and every reader
 //! sees the same answer for a material.
@@ -45,8 +45,8 @@ use crate::chunk_lifecycle::{ChunkRequests, TaskKind};
 use crate::configuration::{TextureIndexMapperFn, VoxelWorldConfig};
 #[cfg(feature = "light_propagation")]
 use crate::light::config::Emission;
-use crate::material_looks::{
-    MaterialRenderSettings, TextureLimits, UntexturedImage, WorldLooks,
+use crate::materials::{
+    MaterialRenderSettings, PreparedMaterialSet, TextureLimits, UntexturedImage,
 };
 use crate::mesh_cache::MeshRef;
 use crate::meshing::{hash_material, FaceGroup, MaterialSlots};
@@ -232,25 +232,25 @@ impl<I: Copy + Eq + std::hash::Hash> MaterialTable<I> {
         )
     }
 
-    /// Returns the table of the materials of `looks`, where the world has a
-    /// set of material looks, or of the lists that `config` declares, at
+    /// Returns the table of the materials of `set`, where the world has a
+    /// material set, or of the lists that `config` declares, at
     /// `version`. The blended order comes from the config either way.
     pub(crate) fn of_world<C: VoxelWorldConfig<MaterialIndex = I>>(
         config: &C,
-        looks: Option<&WorldLooks<I>>,
+        set: Option<&PreparedMaterialSet<I>>,
         blended_order: BlendedOrder,
         version: u32,
     ) -> Self
     where
         I: Send + Sync + 'static,
     {
-        let translucent = match looks {
-            Some(looks) => looks.translucent_materials(),
+        let translucent = match set {
+            Some(set) => set.translucent_materials(),
             None => config.translucent_materials(),
         };
         #[cfg(feature = "light_propagation")]
-        let emissive = match looks {
-            Some(looks) => looks.emissive_materials(),
+        let emissive = match set {
+            Some(set) => set.emissive_materials(),
             None => config.emissive_materials(),
         };
         Self::new(
@@ -375,7 +375,7 @@ impl<I: Copy + Eq + std::hash::Hash> MaterialLookup<'_, I> {
 
 /// The material table and render settings of the world `C`, built from
 /// its config at plugin build, again on each change of the config, and again
-/// from each set of material looks the world takes.
+/// from each material set the world takes.
 ///
 /// Chunk tasks take the table by `Arc`, so a task keeps the table it started
 /// with while a newer one replaces it here.
@@ -384,12 +384,11 @@ pub(crate) struct WorldMaterials<C: VoxelWorldConfig> {
     pub table: Arc<MaterialTable<C::MaterialIndex>>,
     /// The material slot of each material, which chunk tasks hand their
     /// mesher. It lives apart from the table: slots are only appended, so
-    /// giving a material a slot changes no mesh. Each set of material looks
+    /// giving a material a slot changes no mesh. Each material set
     /// gives a slot to each material it names for the first time.
     pub slots: MaterialSlots<C::MaterialIndex>,
-    /// The set of material looks of the world, or `None` while it draws with
-    /// the looks of the hooks of its config.
-    pub looks: Option<Arc<WorldLooks<C::MaterialIndex>>>,
+    /// The active material set, or `None` while the config supplies materials.
+    pub active_set: Option<Arc<PreparedMaterialSet<C::MaterialIndex>>>,
     pub rendering: MaterialRenderSettings,
     /// The texture limits a test gives in place of those of a render device.
     #[cfg(test)]
@@ -411,7 +410,7 @@ impl<C: VoxelWorldConfig> WorldMaterials<C> {
                 0,
             )),
             slots: MaterialSlots::default(),
-            looks: None,
+            active_set: None,
             rendering,
             #[cfg(test)]
             assumed_limits: None,
@@ -499,7 +498,7 @@ impl<C: VoxelWorldConfig> WorldMaterials<C> {
     /// Reads the material lists and render settings again, replaces the table
     /// with a newer version where its materials or the blended order
     /// changed, and asks the chunks whose meshes or opacity counts changed
-    /// to remesh or regenerate. A world with a set of material looks reads
+    /// to remesh or regenerate. A world with a material set reads
     /// its materials from the set, and the render settings from the config.
     ///
     /// A config change that leaves the materials alone, such as a change of
@@ -517,7 +516,7 @@ impl<C: VoxelWorldConfig> WorldMaterials<C> {
         let rendering = config.material_render_settings().normalized();
         let table = MaterialTable::of_world(
             &*config,
-            materials.looks.as_deref(),
+            materials.active_set.as_deref(),
             rendering.blended_order,
             version.wrapping_add(1),
         );
@@ -541,8 +540,8 @@ impl<C: VoxelWorldConfig> WorldMaterials<C> {
             // The layers of the set are worked out again for the new cap,
             // which decides which images are past the largest side of the
             // device.
-            if let (Some(looks), Some(requests)) = (&materials.looks, &requests) {
-                requests.set_looks_unless_asked(looks.set.clone());
+            if let (Some(prepared), Some(requests)) = (&materials.active_set, &requests) {
+                requests.set_materials_unless_asked(prepared.set.clone());
             }
         }
         if let (Some(redo), Some(mut requests)) = (redo, requests) {
@@ -559,24 +558,24 @@ impl<C: VoxelWorldConfig> WorldMaterials<C> {
         })
     }
 
-    /// Takes the set of material looks asked for through
-    /// `VoxelWorld::set_looks`, if any, and redoes what it changes: see the
-    /// `material_looks` module.
+    /// Takes the material set asked for through
+    /// `VoxelWorld::set_materials`, if any, and redoes what it changes: see the
+    /// `materials` module.
     ///
     /// It runs at the start of the chunk lifecycle, before finished chunk
     /// tasks are collected. A task that started before a material got its
     /// slot is caught as it's collected, and the meshes the chunks show here
     /// were all made by tasks collected in earlier frames.
-    pub fn take_looks(
+    pub fn take_materials(
         config: Res<C>,
         mut materials: ResMut<Self>,
         mut requests: ResMut<ChunkRequests<C>>,
         shown: Query<(Entity, &MeshRef), With<Chunk<C>>>,
-        drawn: Option<Res<DrawnLooks<C>>>,
+        drawn: Option<Res<MaterialRenderer<C>>>,
         device: Option<Res<RenderDevice>>,
         mut untextured: ResMut<UntexturedImages<C>>,
     ) {
-        let Some(looks) = requests.take_looks() else {
+        let Some(set) = requests.take_materials() else {
             return;
         };
         // A custom material draws no array texture of the images of the set, so
@@ -586,7 +585,7 @@ impl<C: VoxelWorldConfig> WorldMaterials<C> {
             _ => None,
         };
         let side_cap = materials.rendering.texture_side_cap;
-        let same = match (&materials.looks, &looks) {
+        let same = match (&materials.active_set, &set) {
             (None, None) => true,
             (Some(old), Some(new)) => old.holds(new, limits, side_cap),
             _ => false,
@@ -594,34 +593,35 @@ impl<C: VoxelWorldConfig> WorldMaterials<C> {
         if same {
             return;
         }
-        let looks = looks.map(|looks| Arc::new(WorldLooks::new(looks, limits, side_cap)));
-        if let (Some(looks), Some(drawn)) = (&looks, drawn) {
-            drawn.warn_of_ignored(looks);
+        let set =
+            set.map(|set| Arc::new(PreparedMaterialSet::new(set, limits, side_cap)));
+        if let (Some(set), Some(drawn)) = (&set, drawn) {
+            drawn.warn_of_ignored(set);
         }
-        let now_untextured = looks
+        let now_untextured = set
             .as_ref()
-            .map_or_else(Vec::new, |looks| looks.untextured.clone());
+            .map_or_else(Vec::new, |set| set.untextured.clone());
         untextured.follow(now_untextured);
 
         let materials = &mut *materials;
         let count = materials.slots.count();
         let mut added = Vec::new();
-        for (material, _) in looks.iter().flat_map(|looks| looks.set.iter()) {
+        for (material, _) in set.iter().flat_map(|prepared| prepared.set.iter()) {
             if materials.slots.append(material) > count {
                 added.push(material);
             }
         }
-        materials.slots.set_notes_missing(looks.is_some());
+        materials.slots.set_notes_missing(set.is_some());
 
         let version = materials.table.version;
         let table = MaterialTable::of_world(
             &*config,
-            looks.as_deref(),
+            set.as_deref(),
             materials.rendering.blended_order,
             version.wrapping_add(1),
         );
         let mut redo = table.redo_after(&materials.table);
-        let layers_differ = match (&materials.looks, &looks) {
+        let layers_differ = match (&materials.active_set, &set) {
             (Some(old), Some(new)) => new.layers_differ(old, &added),
             _ => true,
         };
@@ -634,7 +634,7 @@ impl<C: VoxelWorldConfig> WorldMaterials<C> {
         {
             materials.table = Arc::new(table);
         }
-        materials.looks = looks;
+        materials.active_set = set;
         match redo {
             Some(redo) => requests.redo_every_chunk(redo),
             None if !added.is_empty() => {
@@ -650,12 +650,12 @@ impl<C: VoxelWorldConfig> WorldMaterials<C> {
         }
     }
 
-    /// Returns the materials of the world that give off light, from its set
-    /// of material looks, or else from its config, with each level clamped.
+    /// Returns the emissive materials from the active set or the config,
+    /// with each level clamped.
     #[cfg(feature = "light_propagation")]
     pub fn emissive_materials(&self, config: &C) -> Vec<(C::MaterialIndex, Emission)> {
-        let emissive = match &self.looks {
-            Some(looks) => looks.emissive_materials(),
+        let emissive = match &self.active_set {
+            Some(set) => set.emissive_materials(),
             None => config.emissive_materials(),
         };
         emissive
@@ -664,34 +664,34 @@ impl<C: VoxelWorldConfig> WorldMaterials<C> {
             .collect()
     }
 
-    /// Returns the texture layers of each material: those of the set of
-    /// material looks of the world, or else those of the mapper of the config.
+    /// Returns the texture mapper from the active set or the config.
     pub fn texture_index_mapper(
         &self,
         config: &C,
     ) -> TextureIndexMapperFn<C::MaterialIndex> {
-        match &self.looks {
-            Some(looks) => Arc::clone(&looks.mapper),
+        match &self.active_set {
+            Some(set) => Arc::clone(&set.mapper),
             None => config.texture_index_mapper(),
         }
     }
 
     /// Returns the colour of each material slot, in order from slot 0: the
-    /// colours of the set of material looks of the world, with slot 0 the
-    /// colour of its unnamed look. A world with no set has every slot white.
+    /// colours of the material set of the world, with slot 0 the
+    /// colour of its fallback material. A world with no set has every slot white.
     pub fn slot_colors(&self) -> Vec<LinearRgba> {
-        let Some(looks) = &self.looks else {
+        let Some(prepared) = &self.active_set else {
             return Vec::new();
         };
-        let mut colors = vec![looks.set.unnamed().color; self.slots.count() as usize + 1];
+        let mut colors =
+            vec![prepared.set.fallback().color; self.slots.count() as usize + 1];
         for (material, slot) in self.slots.iter() {
-            colors[slot as usize] = looks.color(material);
+            colors[slot as usize] = prepared.color(material);
         }
         colors
     }
 }
 
-/// The images of the set of material looks of world `C` that it draws
+/// The images of the material set of world `C` that it draws
 /// untextured on its render device, which
 /// [`VoxelWorld::untextured_images`](crate::prelude::VoxelWorld::untextured_images)
 /// gives.
@@ -723,7 +723,7 @@ impl<C> UntexturedImages<C> {
                 .map(|image| format!("{:?} ({})", image.image, image.reason))
                 .collect();
             warn!(
-                "World {} draws {} images of its set of material looks untextured, \
+                "World {} draws {} images of its material set untextured, \
                  past this render device's limits: {}",
                 std::any::type_name::<C>(),
                 images.len(),
@@ -734,17 +734,17 @@ impl<C> UntexturedImages<C> {
     }
 }
 
-/// What a world draws its material looks with. The colours and images of a
+/// What a world draws its materials with. The colours and images of a
 /// set reach it only on the default material.
 #[derive(Resource)]
-pub(crate) struct DrawnLooks<C> {
+pub(crate) struct MaterialRenderer<C> {
     /// Whether the world draws with a custom material.
     custom: bool,
     warned: std::sync::atomic::AtomicBool,
     _world: std::marker::PhantomData<C>,
 }
 
-impl<C: VoxelWorldConfig> DrawnLooks<C> {
+impl<C: VoxelWorldConfig> MaterialRenderer<C> {
     /// A world that draws with the default material, or with a custom one.
     pub fn new(custom: bool) -> Self {
         Self {
@@ -755,17 +755,17 @@ impl<C: VoxelWorldConfig> DrawnLooks<C> {
     }
 
     /// Warns once if the world draws with a custom material, which ignores
-    /// the colours and images of `looks`.
-    fn warn_of_ignored(&self, looks: &WorldLooks<C::MaterialIndex>) {
+    /// the colours and images of `set`.
+    fn warn_of_ignored(&self, set: &PreparedMaterialSet<C::MaterialIndex>) {
         if !self.custom
-            || !looks.colors_or_images()
+            || !set.colors_or_images()
             || self.warned.swap(true, std::sync::atomic::Ordering::Relaxed)
         {
             return;
         }
         warn!(
             "World {} draws with a custom material, which takes the translucency, \
-             emission and texture layers of its set of material looks, through \
+             emission and texture layers of its material set, through \
              `tex_idx`, and ignores the set's colours and images.",
             std::any::type_name::<C>(),
         );

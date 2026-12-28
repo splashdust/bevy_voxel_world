@@ -897,7 +897,7 @@ where
     /// started, which its mesher wrote.
     pub slots_count: u32,
     /// The hash of each material the mesher drew in slot 0 for want of a
-    /// slot, noted only in a world with a set of material looks.
+    /// slot, noted only in a world with a material set.
     pub missing_slots: Box<[u64]>,
     /// What the task needs to solve the chunk's light, in a world with light
     /// propagation.

@@ -1,18 +1,14 @@
-//! The checks of light from a set of material looks: the emission of a lamp
-//! and the light filter of a pane come from the set of the world, and follow
-//! a new set while the world runs.
+//! Light from a material set
 //!
-//! This module renders a lit world with sky light off: a sealed room of
-//! stone, split by a wall of glass, with a lamp on the floor on one side of
-//! the wall. The camera looks down at the floor on the other side, so every
-//! bit of light it sees passed the glass. Every material draws in its colour
-//! alone, with no image, through the default material of the crate: the
-//! floor is grey, and the glass nearly clear. The world takes three sets in
-//! turn, each once it has settled under the last:
+//! This module renders a sealed room split by a wall of glass. A lamp sits
+//! on one side and the camera faces the floor on the other. With sky light
+//! off, all the light on the floor passes through the glass.
 //!
-//! - a white lamp behind clear glass, which lights the floor grey;
-//! - the same lamp behind glass with a red light filter, which lights it red;
-//! - a green lamp behind clear glass, which lights it green.
+//! Each set changes the light on the grey floor.
+//!
+//! - A white lamp behind clear glass lights the floor grey.
+//! - A red light filter on the glass turns the floor red.
+//! - A green lamp behind clear glass lights the floor green.
 
 use super::*;
 
@@ -70,13 +66,13 @@ impl VoxelWorldConfig for PaneWorld {
     }
 }
 
-/// The set of looks of the world at step `step`: 0 a white lamp behind clear
+/// The material set of the world at step `step`: 0 a white lamp behind clear
 /// glass, 1 behind red glass, 2 a green lamp behind clear glass.
-fn looks_at(step: usize) -> MaterialLooks<u8> {
-    let mut looks = MaterialLooks::new(UnnamedLook::default());
-    looks.insert(
+fn materials_at(step: usize) -> MaterialSet<u8> {
+    let mut materials = MaterialSet::new(FallbackMaterial::default());
+    materials.insert(
         STONE,
-        MaterialLook {
+        VoxelMaterial {
             color: LinearRgba::gray(0.6),
             ..default()
         },
@@ -85,17 +81,17 @@ fn looks_at(step: usize) -> MaterialLooks<u8> {
         1 => LightFilter::default().with_color(Color::srgb(1.0, 0.3, 0.3)),
         _ => LightFilter::default(),
     };
-    looks.insert(
+    materials.insert(
         GLASS,
-        MaterialLook {
+        VoxelMaterial {
             color: LinearRgba::new(1.0, 1.0, 1.0, 0.1),
             translucency: Some(Translucency::blended().with_light_filter(filter)),
             ..default()
         },
     );
-    looks.insert(
+    materials.insert(
         LAMP,
-        MaterialLook {
+        VoxelMaterial {
             emission: 15.0,
             light_color: match step {
                 2 => LinearRgba::GREEN,
@@ -104,7 +100,7 @@ fn looks_at(step: usize) -> MaterialLooks<u8> {
             ..default()
         },
     );
-    looks
+    materials
 }
 
 /// Where the check is, and the pictures it took.
@@ -121,9 +117,9 @@ struct PaneCheck {
     pictures: Vec<Image>,
 }
 
-/// Runs the checks of light from a set of material looks, and exits with a
+/// Runs the checks of light from a material set, and exits with a
 /// failure if one fails.
-pub(super) fn check_looks_part() {
+pub(super) fn check_materials_part() {
     let mut app = App::new();
     app.add_plugins(plugins_without_window())
         .add_plugins(VoxelWorldPlugin::with_config(PaneWorld))
@@ -160,7 +156,7 @@ fn setup_pane_check(
         brightness: 0.0,
         affects_lightmapped_meshes: true,
     });
-    voxel_world.set_looks(Some(looks_at(0)));
+    voxel_world.set_materials(Some(materials_at(0)));
     commands.insert_resource(PaneCheck {
         target,
         frame: 0,
@@ -193,7 +189,7 @@ fn run_pane_check(
         check.last_busy_frame = frame;
     }
     if frame >= 7200 {
-        report!("FAIL light from a set of looks: the world never settled");
+        report!("FAIL light from a set of materials: the world never settled");
         exit.write(AppExit::error());
         return;
     }
@@ -218,7 +214,7 @@ fn run_pane_check(
     }
     if check.pictures.len() > check.step {
         check.step += 1;
-        voxel_world.set_looks(Some(looks_at(check.step)));
+        voxel_world.set_materials(Some(materials_at(check.step)));
         check.last_busy_frame = frame;
         return;
     }

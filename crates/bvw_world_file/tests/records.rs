@@ -335,11 +335,11 @@ mod other_fields {
     }
 }
 
-mod material_looks {
+mod material_properties {
     use super::*;
 
     #[test]
-    fn a_material_entry_holds_its_look_fields_as_written_with_every_nested_key() {
+    fn a_material_entry_holds_its_property_fields_as_written_with_every_nested_key() {
         let texture = json!({ "all": "stone.png", "top": "moss", "front": "x.png",
                               "mygame:worn": true });
         let translucency = json!({
@@ -369,7 +369,7 @@ mod material_looks {
     }
 
     #[test]
-    fn the_material_looks_fixture_s_table_encoded_again_gives_its_bytes() {
+    fn the_material_properties_fixture_s_table_encoded_again_gives_its_bytes() {
         let files = read_fixture("material-looks");
         let manifest = Manifest::parse(&files["manifest.json"]).unwrap();
         let entry = manifest
@@ -395,7 +395,7 @@ mod material_looks {
     }
 
     #[test]
-    fn a_look_field_a_reader_can_t_read_is_held_as_written_and_refuses_nothing() {
+    fn a_property_field_a_reader_can_t_read_is_held_as_written_and_refuses_nothing() {
         let table = MaterialTable::parse(
             br#"{ "materials": [ { "id": 0, "name": "odd", "texture": 3,
                   "base_color": "red", "translucency": { "draw": "frosted" } } ] }"#,
@@ -411,7 +411,7 @@ mod material_looks {
     }
 
     #[test]
-    fn a_material_entry_with_no_look_fields_has_none() {
+    fn a_material_entry_with_no_property_fields_has_none() {
         let stone = MaterialEntry::new(0, "stone");
         assert_eq!(stone.texture_as_written(), None);
         assert_eq!(stone.base_color_as_written(), None);

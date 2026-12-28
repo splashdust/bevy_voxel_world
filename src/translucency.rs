@@ -2,7 +2,7 @@
 //!
 //! This module defines how [`Translucency`] affects the faces of a material
 //! and how [`LightFilter`] changes the light passing through it. The world
-//! applies [`MaterialRenderSettings`](crate::material_looks::MaterialRenderSettings) to all its materials.
+//! applies [`MaterialRenderSettings`](crate::materials::MaterialRenderSettings) to all its materials.
 //!
 //! These types compile in every build, with or without the
 //! `light_propagation` feature. An unlit world draws translucent faces too,
@@ -74,7 +74,7 @@ use bevy::reflect::Reflect;
 /// | Casts shadows | yes, with its holes | no | no |
 ///
 /// Shadows from blended and multiplied faces are a setting of the world,
-/// [`MaterialRenderSettings::blended_shadows`](crate::material_looks::MaterialRenderSettings::blended_shadows).
+/// [`MaterialRenderSettings::blended_shadows`](crate::materials::MaterialRenderSettings::blended_shadows).
 #[derive(Clone, Copy, PartialEq, Debug, Reflect)]
 pub struct Translucency {
     pub(crate) kind: TranslucentKind,
@@ -118,7 +118,7 @@ impl Translucency {
     /// them show through, by their alpha, such as glass, ice or still water.
     ///
     /// Blended faces draw after the opaque and cutout faces, in the order that
-    /// [`MaterialRenderSettings::blended_order`](crate::material_looks::MaterialRenderSettings::blended_order) sets. Inner faces are hidden, so a
+    /// [`MaterialRenderSettings::blended_order`](crate::materials::MaterialRenderSettings::blended_order) sets. Inner faces are hidden, so a
     /// wall of glass reads as one pane, and a lake as one layer of water
     /// however deep it is. Back faces show, so a lone block of glass shows its
     /// far sides through its near ones. Its voxels cast no ambient occlusion,

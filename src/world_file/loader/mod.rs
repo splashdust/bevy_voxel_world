@@ -270,8 +270,8 @@ use super::format::part_index::{
 use super::format::refusal::{self as format_refusal, SectionBlocker};
 use super::format::{materials, Compression, FormatError, ObjectHash, ObjectRef};
 use super::handle::{BoundMaterials, SectionPart, WorldFileSection, WorldFileState};
-use super::looks::{FetchedImage, FileLooks, LookImages};
 use super::markers::{MarkerChanges, MarkerStore, WorldFileMarker};
+use super::material_set::{FetchedImage, FileMaterials, MaterialImages};
 use super::owners::{Checked, KindOwner};
 use super::refusal::{PrecomputedSection, PrecomputedState, Refusal, RefusalReason};
 use super::reload::{self, Compared};
@@ -663,9 +663,9 @@ struct Revision<I> {
     /// while it was staged, by object reference, which go to its answers at the
     /// swap.
     staged_regions: HashMap<ObjectRef, Arc<PalettedRegion>>,
-    /// The material looks of the revision, once a world adopts them and
+    /// The materials of the revision, once a world adopts them and
     /// every image they name is in.
-    looks: Option<Arc<FileLooks<I>>>,
+    material_set: Option<Arc<FileMaterials<I>>>,
     /// What the kind owners of the file make of the revision.
     owned: Owned,
     /// The regions of columns of the `bvw:terrain-columns` section the kind
@@ -694,7 +694,7 @@ impl<I> Revision<I> {
             up_front: Vec::new(),
             left_out: false,
             staged_regions: HashMap::new(),
-            looks: None,
+            material_set: None,
             owned: Owned::default(),
             columns: None,
         }
@@ -876,8 +876,8 @@ struct Loading {
     pulls: Vec<Pull>,
     /// The failure of each pulled object that failed for good.
     pull_failures: HashMap<PartObject, ObjectFailure>,
-    /// The images of the looks of the file, for the worlds that adopt them.
-    images: LookImages,
+    /// The images of the materials that worlds adopt from this file.
+    images: MaterialImages,
     /// How many generators opened the file, which numbers each.
     opened: usize,
     /// The checks of owned parts in flight.
@@ -986,7 +986,7 @@ enum Piece {
     EncodedColumns(ObjectRef),
     /// A part a pull reads.
     Pulled(PartObject),
-    /// An image part a texture of the adopted looks names.
+    /// An image part named by an adopted material.
     Image(PartObject),
     /// A keyed part of a delivered section, by what it decodes to.
     Delivered(PayloadKind, PartObject),
@@ -1281,7 +1281,7 @@ impl<I: Copy + Send + Sync + 'static> LoadedFile<I> {
                 resident: opening.resident,
                 pulls: Vec::new(),
                 pull_failures: HashMap::new(),
-                images: LookImages::default(),
+                images: MaterialImages::default(),
                 opened: 0,
                 checks: Vec::new(),
             }),

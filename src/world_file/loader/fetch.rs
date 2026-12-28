@@ -276,7 +276,7 @@ impl<I: Copy + PartialEq + Send + Sync + 'static> LoadedFile<I> {
                 let mut loading = self.loading.lock().unwrap();
                 loading.pull_failures.insert(part, failure.clone());
             }
-            // The image draws untextured, and the looks no longer wait.
+            // The material set can now use an untextured face.
             Piece::Image(_) => {}
             // The index of a section that a pull reads.
             Piece::Index(index) => {
@@ -445,7 +445,7 @@ impl<I: Copy + PartialEq + Send + Sync + 'static> LoadedFile<I> {
             free -= 1;
         }
 
-        // The images of adopted looks come after the pulls, and share the
+        // Images of adopted materials follow the pulls and share the
         // fetch of a part index with them.
         for need in images {
             if free == 0 {

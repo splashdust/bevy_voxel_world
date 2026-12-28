@@ -7,7 +7,7 @@ use crate::dislodged_fragments::FragmentDetection;
 use crate::generator::VoxelWorldGenerator;
 #[cfg(feature = "light_propagation")]
 use crate::light::config::{Emission, LightPropagation};
-use crate::material_looks::MaterialRenderSettings;
+use crate::materials::MaterialRenderSettings;
 use crate::meshing::{generate_chunk_mesh, ChunkMeshes, MeshingInput};
 use crate::translucency::Translucency;
 use crate::voxel::WorldVoxel;
@@ -314,9 +314,8 @@ pub trait VoxelWorldConfig: Resource + Default + Clone {
     /// With the `sub_grids` feature it maps the voxels of sub-grids' chunks
     /// too, with no word of which grid they are on.
     ///
-    /// A world given a set of material looks by
-    /// [`VoxelWorld::set_looks`](crate::prelude::VoxelWorld::set_looks) takes
-    /// this from the set instead, until it is given `None`.
+    /// [`VoxelWorld::set_materials`](crate::prelude::VoxelWorld::set_materials)
+    /// overrides this method until you pass `None`.
     fn texture_index_mapper(&self) -> TextureIndexMapperFn<Self::MaterialIndex> {
         Arc::new(|_mat| [0, 0, 0])
     }
@@ -427,9 +426,8 @@ pub trait VoxelWorldConfig: Resource + Default + Clone {
 
     /// A tuple of the path to the texture and the number of indexes in the texture. `None` if no texture is used.
     ///
-    /// A world given a set of material looks by
-    /// [`VoxelWorld::set_looks`](crate::prelude::VoxelWorld::set_looks) takes
-    /// this from the set instead, until it is given `None`.
+    /// [`VoxelWorld::set_materials`](crate::prelude::VoxelWorld::set_materials)
+    /// overrides this method until you pass `None`.
     fn voxel_texture(&self) -> Option<(String, u32)> {
         None
     }
@@ -593,9 +591,8 @@ pub trait VoxelWorldConfig: Resource + Default + Clone {
     /// [`light_propagation`](Self::light_propagation) returns a config.
     #[cfg(feature = "light_propagation")]
     ///
-    /// A world given a set of material looks by
-    /// [`VoxelWorld::set_looks`](crate::prelude::VoxelWorld::set_looks) takes
-    /// this from the set instead, until it is given `None`.
+    /// [`VoxelWorld::set_materials`](crate::prelude::VoxelWorld::set_materials)
+    /// overrides this method until you pass `None`.
     fn emissive_materials(&self) -> Vec<(Self::MaterialIndex, Emission)> {
         Vec::new()
     }
@@ -643,9 +640,8 @@ pub trait VoxelWorldConfig: Resource + Default + Clone {
     /// colourless and light filters with a colour, its chunk shaders compile for
     /// the new case, and that frame waits for them.
     ///
-    /// A world given a set of material looks by
-    /// [`VoxelWorld::set_looks`](crate::prelude::VoxelWorld::set_looks) takes
-    /// this from the set instead, until it is given `None`.
+    /// [`VoxelWorld::set_materials`](crate::prelude::VoxelWorld::set_materials)
+    /// overrides this method until you pass `None`.
     fn translucent_materials(&self) -> Vec<(Self::MaterialIndex, Translucency)> {
         Vec::new()
     }
@@ -653,8 +649,8 @@ pub trait VoxelWorldConfig: Resource + Default + Clone {
     /// Returns the texture and transparency settings for the whole world.
     ///
     /// The world reads these settings again whenever the config changes.
-    /// They also apply when you supply a set of materials through
-    /// [`VoxelWorld::set_looks`](crate::prelude::VoxelWorld::set_looks).
+    /// They also apply when you supply a material set through
+    /// [`VoxelWorld::set_materials`](crate::prelude::VoxelWorld::set_materials).
     fn material_render_settings(&self) -> MaterialRenderSettings {
         MaterialRenderSettings::default()
     }

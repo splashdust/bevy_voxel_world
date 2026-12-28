@@ -18,8 +18,8 @@ mod fallback;
 mod fetching;
 mod hints;
 mod kind_owners;
-mod looks;
 mod markers;
+mod material_set;
 mod owned;
 mod reload;
 mod resident;
@@ -977,7 +977,7 @@ fn the_fields_of_the_manifest_and_of_each_material_are_read_through_the_handle()
 }
 
 #[test]
-fn material_looks_and_images_load_with_no_error_and_leave_the_binding_alone() {
+fn materials_and_images_load_with_no_error_and_leave_the_binding_alone() {
     for fixture in ["images", "material-looks"] {
         let (mut app, _) = app_serving::<KeepWorldById, _>(read_fixture(fixture));
         let errors = record_errors(&mut app);

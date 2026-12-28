@@ -86,7 +86,7 @@ To report something here is to tell the editor's user, in whatever way the edito
 
 ## Properties
 
-Properties are suggestions the game may adopt. They describe the material, not any world that reads the file, and a reader doesn't have to apply them. Together they're the material's material look: how its voxels draw and light. A property never refuses a file: a value a reader can't read is ignored, with a warning, and takes only its own leaf with it. A bad field inside `texture`, `translucency` or `light_filter` is ignored on its own, and the rest of the object is read, except for `translucency`'s `draw`, below.
+Properties are suggestions the game may adopt. They describe how voxels of this material draw and emit light. A reader can ignore them. A property never refuses a file: a value a reader can't read is ignored, with a warning, and takes only its own leaf with it. A bad field inside `texture`, `translucency` or `light_filter` is ignored on its own, and the rest of the object is read, except for `translucency`'s `draw`, below.
 
 These are the settings of one material only. The settings of a whole world, such as whether blended faces cast shadows, the order they're drawn in, and how textures are filtered, stay out of the file.
 

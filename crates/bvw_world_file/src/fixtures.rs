@@ -104,7 +104,7 @@ pub const FIXTURES: [Fixture; 18] = [
     },
     Fixture {
         name: "material-looks",
-        content: material_looks,
+        content: material_properties,
         identity: "2d02763cd26a9de59440c314a2bc5fbfc1ae8236fc965cddc190f7575b289746",
     },
     Fixture {
@@ -208,8 +208,7 @@ fn images() -> WorldFileContent {
     }
 }
 
-/// Builds a material table whose entries suggest material looks, with the
-/// images their textures name:
+/// Builds a material table with the images its entries reference.
 ///
 /// - stone, with only a base colour;
 /// - grass, textured with dirt but for its top;
@@ -217,7 +216,7 @@ fn images() -> WorldFileContent {
 /// - glass, untextured, blended and see-through by the alpha of its colour,
 ///   with its back faces hidden and a coloured light filter;
 /// - stained glass, multiplied, and giving off red light.
-fn material_looks() -> WorldFileContent {
+fn material_properties() -> WorldFileContent {
     WorldFileContent {
         materials: Some(vec![
             (STONE, "stone"),

@@ -1,31 +1,25 @@
-//! The images of adopted material looks
+//! The images of adopted materials
 //!
-//! This module fetches and decodes the images that the material looks of a
-//! loaded file use, once a world adopts those looks. The file fetches every
-//! image part that a texture of its bound material table names, from the
-//! `bvw:images` section a reader uses, and decodes each in its fetch task,
-//! through the format crate. It holds each decoded image by its part
-//! and compression, so a revision that names the same part fetches nothing, and it
-//! lets an image go once no texture of the revision it answers from names it.
+//! This module fetches the images a bound material table names when a world
+//! adopts the materials of a file. Each fetch task decodes one image from
+//! the `bvw:images` section. The cache keeps decoded images by part and
+//! compression while the current revision uses them.
 //!
-//! Once every image named is in, or failed for good, the file builds the
-//! [`FileLooks`] of the revision, which the worlds that adopt them take. A
-//! swap to a new revision starts again from its table, and the worlds keep
-//! the looks they have until those of the new revision are built.
+//! The file builds [`FileMaterials`] when all images have loaded or failed
+//! permanently. Worlds keep their previous materials until then.
 //!
-//! Images are fetched after the up-front pieces and the pulls, and before
-//! every region. A part that fails in passing is retried, and holds the
-//! looks back. One that fails for good, or whose bytes a texture can't use,
-//! draws untextured.
+//! Image fetches follow the initial reads and pulls and precede region
+//! fetches. A temporary failure delays the switch while the loader retries.
+//! An invalid image or a permanent failure leaves faces untextured.
 
 use super::*;
-use crate::material_looks::LookImage;
+use crate::materials::MaterialImage;
 use crate::world_file::format::images::{self, decode_texture};
-use crate::world_file::looks::{
-    named_images, FetchedImage, FileLooks, NamedImage, IMAGE_LIMIT,
+use crate::world_file::material_set::{
+    named_images, FetchedImage, FileMaterials, NamedImage, IMAGE_LIMIT,
 };
 
-/// What the looks of the revision the file answers from need fetched next.
+/// The next fetch needed for the materials of the current revision.
 pub(super) enum ImageNeed {
     /// The part index of the images section, which lists the images.
     Index(u64),
@@ -37,9 +31,7 @@ pub(super) enum ImageNeed {
     },
 }
 
-/// The images section of a manifest that the looks read names in, if it's
-/// one this reader can read the parts of, or else the warning of a file with
-/// several.
+/// Returns the readable images section or a warning for conflicting sections.
 pub(super) fn images_section(
     manifest: &Manifest,
 ) -> (Option<&SectionEntry>, Option<String>) {
@@ -55,22 +47,18 @@ pub(super) fn images_section(
 }
 
 impl<I: Copy + PartialEq + Send + Sync + 'static> LoadedFile<I> {
-    /// Notes that a world adopts the looks of the file, so that it fetches
-    /// their images.
-    pub fn adopt_looks(&self) {
+    /// Enables image fetching when a world adopts the materials of this file.
+    pub fn adopt_materials(&self) {
         self.loading.lock().unwrap().images.adopted = true;
     }
 
-    /// Returns the looks of the revision the file answers from, once every
-    /// image they name is in.
-    pub fn looks(&self) -> Option<Arc<FileLooks<I>>> {
-        self.revision.read().unwrap().looks.clone()
+    /// Returns the materials of the current revision once the images are ready.
+    pub fn material_set(&self) -> Option<Arc<FileMaterials<I>>> {
+        self.revision.read().unwrap().material_set.clone()
     }
 
-    /// Builds the looks of the revision the file answers from, once a world
-    /// adopts them and every image they name is in. Until then, returns what
-    /// they still need fetched, and tells each image fetch in flight whether
-    /// they still need it.
+    /// Builds the adopted materials when all images are ready. Until then,
+    /// returns outstanding fetches and marks those still needed in flight.
     pub(super) fn follow_images(&self) -> Vec<ImageNeed> {
         let mut loading = self.loading.lock().unwrap();
         if !loading.images.adopted {
@@ -81,7 +69,7 @@ impl<I: Copy + PartialEq + Send + Sync + 'static> LoadedFile<I> {
         let (Some(manifest), Some(materials), None, false) = (
             &revision.manifest,
             &revision.materials,
-            &revision.looks,
+            &revision.material_set,
             failed,
         ) else {
             return Vec::new();
@@ -152,12 +140,13 @@ impl<I: Copy + PartialEq + Send + Sync + 'static> LoadedFile<I> {
                 None => NamedImage::Failed,
             }
         };
-        let looks = Arc::new(FileLooks::build(&self.path, materials, image, clash));
+        let material_set =
+            Arc::new(FileMaterials::build(&self.path, materials, image, clash));
         let identity = revision.identity;
         drop(revision);
         let mut revision = self.revision.write().unwrap();
         if revision.identity == identity {
-            revision.looks = Some(looks);
+            revision.material_set = Some(material_set);
         }
         Vec::new()
     }
@@ -186,7 +175,7 @@ pub(super) fn image_request(
             let image = match decode_texture(&name, &bytes, IMAGE_LIMIT) {
                 Ok(image) => {
                     let side = image.width();
-                    match LookImage::from_rgba8(side, side, image.into_texels()) {
+                    match MaterialImage::from_rgba8(side, side, image.into_texels()) {
                         Ok(image) => FetchedImage::Usable(image),
                         Err(error) => {
                             unreachable!("a checked texture is usable: {error}")

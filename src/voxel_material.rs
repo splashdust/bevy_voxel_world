@@ -23,22 +23,22 @@ use bevy::{
 };
 
 use crate::configuration::VoxelWorldConfig;
-use crate::material_looks::{
-    usable_layers, LookImage, LookImageId, WorldLooks, UNTEXTURED_LAYER,
-};
 use crate::material_table::WorldMaterials;
+use crate::materials::{
+    usable_layers, MaterialImage, MaterialImageId, PreparedMaterialSet, UNTEXTURED_LAYER,
+};
 use crate::plugin::WorldMaterial;
 use crate::texture_mips::{scaled_down, with_mips};
 use crate::translucency::Mips;
 
 /// Keeps track of the loading status of the image used for the voxel texture of
-/// world `C`, and of the images built from it or from the set of material
-/// looks of the world. Only worlds with the default material have one.
+/// world `C`, and of the images built from it or from its material set.
+/// Only worlds with the default material have one.
 #[derive(Resource)]
 pub(crate) struct LoadingTexture<C> {
     pub is_loaded: bool,
     /// The image the default material samples. It is the loaded texture
-    /// until the world first turns mips on or takes a set of material looks,
+    /// until the world first turns mips on or takes a material set,
     /// and from then on an image the world holds alone, built from `source`
     /// or from the images of the set.
     pub handle: Handle<Image>,
@@ -50,7 +50,7 @@ pub(crate) struct LoadingTexture<C> {
     /// keeps one texture of the world on the GPU.
     source: Option<Image>,
     /// What the image of `handle` was built from: the images of a set of
-    /// material looks, in the order of its layers, with the cap on the side
+    /// materials, in the order of its layers, with the cap on the side
     /// of a layer, or `None` for the loaded texture; its mips, with the cutout
     /// layers they were built for, or `None` for an image without mips; and
     /// its filtering.
@@ -60,7 +60,7 @@ pub(crate) struct LoadingTexture<C> {
 
 /// What a voxel texture was built from: see [`LoadingTexture`].
 type Built = (
-    Option<(Vec<LookImageId>, u32)>,
+    Option<(Vec<MaterialImageId>, u32)>,
     Option<(Mips, Vec<u32>)>,
     ImageFilterMode,
 );
@@ -162,10 +162,10 @@ impl<C> MaterialColors<C> {
     }
 }
 
-/// Gives the material slots of world `C` the colours of its set of material
-/// looks, or white with no set. It changes `MaterialColors` only where a
+/// Gives the material slots of world `C` the colours of its material set,
+/// or white with no set. It changes `MaterialColors` only where a
 /// colour differs, so a set that changes no colour writes no colour table.
-pub(crate) fn follow_look_colors<C: VoxelWorldConfig>(
+pub(crate) fn follow_material_colors<C: VoxelWorldConfig>(
     world_materials: Res<WorldMaterials<C>>,
     mut colors: ResMut<MaterialColors<C>>,
 ) {
@@ -237,8 +237,8 @@ pub(crate) fn write_material_colors<C: VoxelWorldConfig, M: VoxelTextureMaterial
 /// when an image keeps its descriptor. Turning mips off builds an image
 /// without them from the copy of the loaded texture.
 ///
-/// A world with a set of material looks builds its texture from the images
-/// of the set instead: see [`look_array`]. A change of colour alone keeps the
+/// A world with a material set builds its texture from the images
+/// of the set instead: see [`material_array`]. A change of colour alone keeps the
 /// texture.
 ///
 /// A texture that `with_mips` can't read keeps drawing without mips, and the
@@ -251,8 +251,8 @@ pub(crate) fn follow_mips<C: VoxelWorldConfig, M: VoxelTextureMaterial>(
     world_material: Res<WorldMaterial<C, M>>,
     mut materials: ResMut<Assets<M>>,
 ) {
-    let looks = world_materials.looks.as_deref();
-    if looks.is_none() && !texture.is_loaded {
+    let set = world_materials.active_set.as_deref();
+    if set.is_none() && !texture.is_loaded {
         return;
     }
     let mips = world_materials.rendering.mips.map(|kind| {
@@ -270,7 +270,7 @@ pub(crate) fn follow_mips<C: VoxelWorldConfig, M: VoxelTextureMaterial>(
     });
     let side_cap = world_materials.rendering.texture_side_cap;
     let wanted: Built = (
-        looks.map(|looks| (looks.layer_images.clone(), side_cap)),
+        set.map(|set| (set.layer_images.clone(), side_cap)),
         mips,
         world_materials.rendering.texture_filtering,
     );
@@ -280,9 +280,9 @@ pub(crate) fn follow_mips<C: VoxelWorldConfig, M: VoxelTextureMaterial>(
 
     let texture = &mut *texture;
     let array;
-    let source = match looks {
-        Some(looks) => {
-            array = look_array(looks, side_cap);
+    let source = match set {
+        Some(set) => {
+            array = material_array(set, side_cap);
             &array
         }
         None => {
@@ -310,7 +310,7 @@ pub(crate) fn follow_mips<C: VoxelWorldConfig, M: VoxelTextureMaterial>(
                     warn_once!("The voxel texture gets no mips: {err}");
                     // The loaded texture keeps drawing as it is, and a
                     // array of a set draws without mips.
-                    if looks.is_none() {
+                    if set.is_none() {
                         texture.built = wanted;
                         return;
                     }
@@ -329,8 +329,8 @@ pub(crate) fn follow_mips<C: VoxelWorldConfig, M: VoxelTextureMaterial>(
     }
 }
 
-/// Builds the array texture of a set of material looks: one layer for each
-/// image, in the order of [`WorldLooks::layer_images`], each at the side of
+/// Builds the array texture of a material set: one layer for each
+/// image, in the order of [`PreparedMaterialSet::layer_images`], each at the side of
 /// the largest image, or `side_cap` if that is smaller, with smaller images
 /// scaled up by nearest neighbour and larger ones scaled down by averaging.
 ///
@@ -340,15 +340,15 @@ pub(crate) fn follow_mips<C: VoxelWorldConfig, M: VoxelTextureMaterial>(
 /// images, since the OpenGL backend of wgpu makes a texture of one layer a
 /// plain 2D texture. A set with no image gets two blank layers of one texel,
 /// which no face samples.
-pub(crate) fn look_array<I: Copy + Eq + std::hash::Hash>(
-    looks: &WorldLooks<I>,
+pub(crate) fn material_array<I: Copy + Eq + std::hash::Hash>(
+    prepared: &PreparedMaterialSet<I>,
     side_cap: u32,
 ) -> Image {
-    let images: Vec<&LookImage> = looks
+    let images: Vec<&MaterialImage> = prepared
         .layer_images
         .iter()
         .map(|id| {
-            looks
+            prepared
                 .set
                 .image(*id)
                 .expect("each layer's image is in the set")
