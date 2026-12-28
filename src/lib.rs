@@ -80,7 +80,7 @@ pub mod prelude {
     pub use crate::light_off::*;
     pub use crate::material_looks::{
         FaceImages, LookImage, LookImageError, LookImageId, MaterialLook, MaterialLooks,
-        UnnamedLook, UntexturedImage, UntexturedReason,
+        MaterialRenderSettings, UnnamedLook, UntexturedImage, UntexturedReason,
     };
     pub use crate::meshing::{
         ChunkMeshes, FaceGroup, MaterialSlots, MeshingInput, MeshingMaterials,
@@ -95,7 +95,6 @@ pub mod prelude {
     };
     pub use crate::translucency::{
         BackFaces, BlendedOrder, InnerFaces, LightFilter, Mips, Translucency,
-        TranslucentLook,
     };
     pub use crate::voxel::{VoxelFace, WorldVoxel, VOXEL_SIZE};
     pub use crate::voxel_world::{
@@ -229,7 +228,7 @@ pub mod rendering {
     //!
     //! - `AlphaMode::Mask(0.5)` for cutout faces, or
     //!   `AlphaMode::AlphaToCoverage` when the
-    //!   [`TranslucentLook`](crate::prelude::TranslucentLook) of the world
+    //!   [`MaterialRenderSettings`](crate::prelude::MaterialRenderSettings) of the world
     //!   turns on `alpha_to_coverage`;
     //! - `AlphaMode::Blend` for blended faces;
     //! - `AlphaMode::Multiply` for multiplied faces.
@@ -285,7 +284,7 @@ pub mod rendering {
     //! `PropagateOver<NotShadowCaster>`. So removing a
     //! `Propagate<NotShadowCaster>` from an ancestor, such as a sub-grid,
     //! leaves glass without a shadow. Under
-    //! [`blended_shadows`](crate::prelude::TranslucentLook::blended_shadows),
+    //! [`blended_shadows`](crate::prelude::MaterialRenderSettings::blended_shadows),
     //! they cast a full shadow, as opaque faces do.
     //!
     //! # Custom vertex shaders

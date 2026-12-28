@@ -17,6 +17,7 @@ use crate::{
     edits::{EditDelta, EditsCommitted},
     generator::WorldGenerator,
     grid::{GridId, GridKey},
+    material_looks::MaterialRenderSettings,
     material_table::{MaterialTable, Seen, WorldMaterials},
     mesh_cache::*,
     meshing::FaceGroup,
@@ -25,7 +26,6 @@ use crate::{
     streaming_policy::{
         self, CameraSnapshot, ChunkLookup, FloodMemory, Occupancy, RayPoints,
     },
-    translucency::TranslucentLook,
     voxel::WorldVoxel,
     voxel_edits::{CommittedEdits, VoxelEdits},
     voxel_material::LoadingTexture,
@@ -129,10 +129,10 @@ impl GroupChildren {
 }
 
 /// Returns whether the child that draws `group` casts no shadow under
-/// `look`: blended and multiplied faces cast none unless
-/// [`TranslucentLook::blended_shadows`] lets them.
-fn casts_no_shadow(group: FaceGroup, look: &TranslucentLook) -> bool {
-    !look.blended_shadows && (group.is_blended() || group == FaceGroup::MULTIPLIED)
+/// `rendering`: blended and multiplied faces cast none unless
+/// [`MaterialRenderSettings::blended_shadows`] lets them.
+fn casts_no_shadow(group: FaceGroup, rendering: &MaterialRenderSettings) -> bool {
+    !rendering.blended_shadows && (group.is_blended() || group == FaceGroup::MULTIPLIED)
 }
 
 /// What a child that casts no shadow carries.
@@ -380,7 +380,7 @@ where
     /// - a child appears when its group gains faces, and goes when the group
     ///   loses them;
     /// - a child of blended or multiplied faces casts no shadow, unless the
-    ///   look of the world sets `blended_shadows`;
+    ///   render settings enable `blended_shadows`;
     /// - a chunk with no opaque faces carries no `Mesh3d`, but still the
     ///   material and components, which its children read the tag from, and
     ///   `Visibility`, which its children inherit;
@@ -462,7 +462,7 @@ where
                     None => {
                         let mut child =
                             commands.spawn((drawn, Transform::IDENTITY, ChildOf(entity)));
-                        if casts_no_shadow(group, &world_materials.look) {
+                        if casts_no_shadow(group, &world_materials.rendering) {
                             child.insert(no_shadow());
                         }
                         child.id()
@@ -512,7 +512,7 @@ where
 
     /// Gives the children that draw blended and multiplied faces
     /// `NotShadowCaster`, or takes it away, after a change of
-    /// [`TranslucentLook::blended_shadows`].
+    /// [`MaterialRenderSettings::blended_shadows`].
     ///
     /// It runs only in frames where the materials of the world changed, and
     /// then visits every child. A child that carries
@@ -527,7 +527,7 @@ where
     ) {
         for children in &chunks {
             for &(group, child) in &children.0 {
-                let wanted = casts_no_shadow(group, &world_materials.look);
+                let wanted = casts_no_shadow(group, &world_materials.rendering);
                 if wanted == shadowless.contains(child) {
                     continue;
                 }

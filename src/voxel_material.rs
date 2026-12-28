@@ -227,12 +227,11 @@ pub(crate) fn write_material_colors<C: VoxelWorldConfig, M: VoxelTextureMaterial
     }
 }
 
-/// Builds a new voxel texture for world `C` when the mips its translucent
-/// look asks for, the images of its set of material looks, its cap on the
-/// side of a layer or its texture filtering differ from those of the texture
-/// it draws, and points every instance of the default material at it.
+/// Rebuilds the texture for world `C` when its images, mip levels, layer
+/// cap or filtering change. All instances of the default material use the
+/// new texture.
 ///
-/// The mips of a texture depend on the kind in `TranslucentLook::mips` and on
+/// The mips of a texture depend on the kind in `MaterialRenderSettings::mips` and on
 /// the layers that cutout materials map to, so a change of either builds
 /// again. Each build makes a new image, since Bevy writes only the top level
 /// when an image keeps its descriptor. Turning mips off builds an image
@@ -256,7 +255,7 @@ pub(crate) fn follow_mips<C: VoxelWorldConfig, M: VoxelTextureMaterial>(
     if looks.is_none() && !texture.is_loaded {
         return;
     }
-    let mips = world_materials.look.mips.map(|kind| {
+    let mips = world_materials.rendering.mips.map(|kind| {
         let mapper = world_materials.texture_index_mapper(&config);
         let mut layers: Vec<u32> = world_materials
             .table
@@ -269,11 +268,11 @@ pub(crate) fn follow_mips<C: VoxelWorldConfig, M: VoxelTextureMaterial>(
         layers.dedup();
         (kind, layers)
     });
-    let side_cap = world_materials.side_cap;
+    let side_cap = world_materials.rendering.texture_side_cap;
     let wanted: Built = (
         looks.map(|looks| (looks.layer_images.clone(), side_cap)),
         mips,
-        world_materials.filtering,
+        world_materials.rendering.texture_filtering,
     );
     if wanted == texture.built {
         return;
@@ -639,7 +638,7 @@ pub(crate) fn default_material<C: VoxelWorldConfig>(
     app: &mut App,
     config: &C,
 ) -> DefaultVoxelMaterial {
-    let filtering = config.texture_filtering();
+    let filtering = config.material_render_settings().texture_filtering;
     let loading_texture: LoadingTexture<C> = match config.voxel_texture() {
         Some((img_path, layers)) => {
             let asset_server = app.world().resource::<AssetServer>();
@@ -726,8 +725,8 @@ pub(crate) fn prepare_texture<C: VoxelWorldConfig>(
             warn_once!("Failed to prepare voxel texture as a texture array: {err}");
         }
     }
-    set_filtering(&mut image, materials.filtering);
-    loading_texture.built.2 = materials.filtering;
+    set_filtering(&mut image, materials.rendering.texture_filtering);
+    loading_texture.built.2 = materials.rendering.texture_filtering;
 
     loading_texture.is_loaded = true;
 }

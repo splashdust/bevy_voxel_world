@@ -157,7 +157,7 @@ Translucency::multiplied().with_light_filter(
 ),
 ```
 
-`VoxelWorldConfig::translucent_look` configures global settings: mips, alpha to coverage, blended order and shadows.
+Return `MaterialRenderSettings` from `VoxelWorldConfig::material_render_settings` to configure texture filtering, texture size limits, mipmaps, alpha to coverage, blend order and shadows for the whole world.
 
 Check out the [`translucency` example](https://github.com/splashdust/bevy_voxel_world/blob/main/examples/translucency.rs) to see how it is set up.
 

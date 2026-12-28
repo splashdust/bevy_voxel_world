@@ -7,10 +7,10 @@ use crate::dislodged_fragments::FragmentDetection;
 use crate::generator::VoxelWorldGenerator;
 #[cfg(feature = "light_propagation")]
 use crate::light::config::{Emission, LightPropagation};
+use crate::material_looks::MaterialRenderSettings;
 use crate::meshing::{generate_chunk_mesh, ChunkMeshes, MeshingInput};
-use crate::translucency::{Translucency, TranslucentLook};
+use crate::translucency::Translucency;
 use crate::voxel::WorldVoxel;
-use bevy::image::ImageFilterMode;
 use bevy::prelude::*;
 
 /// How coarsely a chunk samples the voxel world, from 0 up to
@@ -650,38 +650,13 @@ pub trait VoxelWorldConfig: Resource + Default + Clone {
         Vec::new()
     }
 
-    /// How the translucent faces of the world draw. The defaults suit most worlds.
+    /// Returns the texture and transparency settings for the whole world.
     ///
-    /// Read again each time the config changes. See [`TranslucentLook`] for what
-    /// each setting does, and what a change of it redoes.
-    fn translucent_look(&self) -> TranslucentLook {
-        TranslucentLook::default()
-    }
-
-    /// How the default material samples the voxel texture of the world, whether
-    /// it comes from [`voxel_texture`](Self::voxel_texture) or from a set of
-    /// material looks: `Nearest`, the default, keeps each texel sharp, and
-    /// `Linear` blends between them. It sets the minifying and magnifying
-    /// filters, in place of any sampler the image of the texture has. A custom
-    /// material samples its own textures, and ignores it.
-    ///
-    /// Read again each time the config changes. A change builds the voxel
-    /// texture again, with no remesh.
-    fn texture_filtering(&self) -> ImageFilterMode {
-        ImageFilterMode::Nearest
-    }
-
-    /// The largest side of a layer of the array texture the world builds from
-    /// a set of material looks, 1024 by default. A larger image is scaled
-    /// down to it by averaging, so one large image doesn't make every layer
-    /// large. A cap that isn't a power of two counts as the power of two
-    /// below it.
-    ///
-    /// Read again each time the config changes. A change builds the array
-    /// texture again. The [`material_looks`](crate::material_looks) module
-    /// docs say what happens to images past the limits of the render device.
-    fn texture_side_cap(&self) -> u32 {
-        1024
+    /// The world reads these settings again whenever the config changes.
+    /// They also apply when you supply a set of materials through
+    /// [`VoxelWorld::set_looks`](crate::prelude::VoxelWorld::set_looks).
+    fn material_render_settings(&self) -> MaterialRenderSettings {
+        MaterialRenderSettings::default()
     }
 
     /// Returns the settings of the world for finding dislodged fragments, or

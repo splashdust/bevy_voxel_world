@@ -16,9 +16,9 @@ use crate::{
     configuration::{DefaultWorld, VoxelWorldConfig},
     edits::EditsCommitted,
     generator::WorldGenerator,
+    material_looks::MaterialRenderSettings,
     material_table::{DrawnLooks, UntexturedImages, WorldMaterials},
     meshing::FaceGroup,
-    translucency::TranslucentLook,
     voxel_material::{
         add_shaders, default_material, follow_look_colors, follow_mips, prepare_texture,
         write_material_colors, DefaultVoxelMaterial, LoadingTexture, MaterialColors,
@@ -61,9 +61,9 @@ fn variant_alpha_modes(cutout: AlphaMode) -> [AlphaMode; 3] {
     [cutout, AlphaMode::Blend, AlphaMode::Multiply]
 }
 
-/// Returns the alpha mode cutout faces draw with under `look`.
-fn cutout_alpha_mode(look: &TranslucentLook) -> AlphaMode {
-    if look.alpha_to_coverage {
+/// Returns the alpha mode cutout faces draw with under `rendering`.
+fn cutout_alpha_mode(rendering: &MaterialRenderSettings) -> AlphaMode {
+    if rendering.alpha_to_coverage {
         AlphaMode::AlphaToCoverage
     } else {
         AlphaMode::Mask(0.5)
@@ -103,8 +103,7 @@ pub(crate) struct WorldMaterial<C, M: Material> {
     /// They are made the first time a chunk shows translucent faces, so a
     /// world without them holds only its opaque material.
     variants: Option<(AssetId<M>, [Handle<M>; 3])>,
-    /// The alpha mode cutout faces draw with, which the translucent look of
-    /// the world sets.
+    /// The alpha mode of cutout faces under the current render settings.
     cutout_mode: AlphaMode,
     /// Whether the world has warned that its translucent faces draw with the
     /// opaque material, for want of `make_variant`.
@@ -244,7 +243,7 @@ impl<C, M: Material> WorldMaterial<C, M> {
     ) where
         C: VoxelWorldConfig,
     {
-        let mode = cutout_alpha_mode(&world_materials.look);
+        let mode = cutout_alpha_mode(&world_materials.rendering);
         if world_material.cutout_mode == mode {
             return;
         }
@@ -334,11 +333,11 @@ pub(crate) fn add_material_path<C: VoxelWorldConfig, M: Material>(
             WorldMaterial::<C, M>::follow_alpha_to_coverage.run_if(
                 |materials: Res<WorldMaterials<C>>,
                  world_material: Res<WorldMaterial<C, M>>| {
-                    world_material.cutout_mode != cutout_alpha_mode(&materials.look)
+                    world_material.cutout_mode != cutout_alpha_mode(&materials.rendering)
                 },
             ),
             warn_of_alpha_to_coverage_without_msaa::<C>.run_if(
-                |materials: Res<WorldMaterials<C>>| materials.look.alpha_to_coverage,
+                |materials: Res<WorldMaterials<C>>| materials.rendering.alpha_to_coverage,
             ),
         )
             .before(assign_material),
@@ -388,7 +387,7 @@ fn warn_of_alpha_to_coverage_without_msaa<C: VoxelWorldConfig>(
         "World {} draws cutout faces with alpha to coverage, which needs MSAA, \
          but every camera has `Msaa::Off`. Cutout faces draw with a cutoff at \
          alpha 0.5 instead. Give a camera MSAA, or turn off \
-         `TranslucentLook::alpha_to_coverage`.",
+         `MaterialRenderSettings::alpha_to_coverage`.",
         std::any::type_name::<C>(),
     );
 }
@@ -471,10 +470,9 @@ fn add_material_colors<C: VoxelWorldConfig, M: VoxelTextureMaterial>(app: &mut A
 /// The mips land in the frame the texture loads, before chunks first get
 /// their material, so a world with mips on never draws without them.
 ///
-/// The system runs when the config, the look or the texture changes. The
-/// look lives in `WorldMaterials<C>`, which follows a config that a system
-/// changed in `Update` only in `PostUpdate`. So a change of the config alone
-/// would run the system while it still reads the old look.
+/// A config change in `Update` reaches `WorldMaterials<C>` in `PostUpdate`.
+/// Watch both resources so that the texture also updates when the new render
+/// settings reach the material.
 fn add_mips<C: VoxelWorldConfig, M: VoxelTextureMaterial>(app: &mut App) {
     app.add_systems(
         Update,
@@ -628,7 +626,7 @@ where
     ///
     /// - `AlphaMode::Mask(0.5)` for cutout faces, or
     ///   `AlphaMode::AlphaToCoverage` when the
-    ///   [`TranslucentLook`](crate::prelude::TranslucentLook) of the world
+    ///   [`MaterialRenderSettings`](crate::prelude::MaterialRenderSettings) of the world
     ///   turns on `alpha_to_coverage`;
     /// - `AlphaMode::Blend` for blended faces;
     /// - `AlphaMode::Multiply` for multiplied faces.

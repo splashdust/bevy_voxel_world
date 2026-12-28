@@ -68,6 +68,9 @@ To make a finished chunk task's voxel data readable through the voxel world, ind
 The faces of a chunk that are drawn together, in one way: opaque, cutout, blended or multiplied. A world names the face group of each material, so a mesher only sorts faces into the groups it's told.
 _Avoid_: layer, pass, mesh kind
 
+**Material render settings**:
+How a world draws textures, cutout faces and blended faces. The world keeps these settings when it changes materials.
+
 **Material slot**:
 The number a chunk's mesh carries for the material of each face, by which the default material finds that material's colour, so a change of colour shows with no remesh. A world hands slots out in order and keeps them for its life, so giving a material a slot changes no mesh. Slot 0 is kept for a material with none.
 _Avoid_: slot (a chunk's room in the light texture), colour slot (a chunk's light colours)

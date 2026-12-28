@@ -70,11 +70,7 @@ struct LookWorld {
     mapped: Option<Mapped>,
     /// While set, meshing the chunk at this position waits.
     hold: Option<(IVec3, Arc<AtomicBool>)>,
-    /// The texture filtering of the world, where it isn't the default.
-    filtering: Option<ImageFilterMode>,
-    /// The cap of the world on the side of a texture layer, where it isn't
-    /// the default.
-    side_cap: Option<u32>,
+    rendering: MaterialRenderSettings,
 }
 
 impl VoxelWorldConfig for LookWorld {
@@ -128,12 +124,8 @@ impl VoxelWorldConfig for LookWorld {
         }))
     }
 
-    fn texture_filtering(&self) -> ImageFilterMode {
-        self.filtering.unwrap_or_default()
-    }
-
-    fn texture_side_cap(&self) -> u32 {
-        self.side_cap.unwrap_or(1024)
+    fn material_render_settings(&self) -> MaterialRenderSettings {
+        self.rendering.clone()
     }
 
     #[cfg(feature = "light_propagation")]
@@ -1047,7 +1039,7 @@ fn the_layer_limit_counts_the_blank_layer_of_six_square_layers() {
 #[test]
 fn an_image_whose_side_after_the_cap_passes_the_device_limit_draws_untextured() {
     let (mut world, mapped) = mapped_world();
-    world.side_cap = Some(8);
+    world.rendering.texture_side_cap = 8;
     let mut looks = looks();
     let huge = looks.add_image(plain_image(16, [1, 2, 3, 255]));
     let small = looks.add_image(plain_image(2, [4, 5, 6, 255]));
@@ -1093,7 +1085,7 @@ fn an_image_whose_side_after_the_cap_passes_the_device_limit_draws_untextured() 
 #[test]
 fn a_lower_cap_while_the_world_runs_brings_an_image_back_within_the_device_limit() {
     let (mut world, mapped) = mapped_world();
-    world.side_cap = Some(8);
+    world.rendering.texture_side_cap = 8;
     let mut looks = looks();
     let large = looks.add_image(plain_image(8, [1, 2, 3, 255]));
     looks.insert(
@@ -1110,7 +1102,10 @@ fn a_lower_cap_while_the_world_runs_brings_an_image_back_within_the_device_limit
     let mut app = settled_on(world, Some(limits), Some(looks));
     assert_eq!(untextured(&mut app).len(), 1);
 
-    app.world_mut().resource_mut::<LookWorld>().side_cap = Some(4);
+    app.world_mut()
+        .resource_mut::<LookWorld>()
+        .rendering
+        .texture_side_cap = 4;
     settle(&mut app);
 
     assert!(untextured(&mut app).is_empty());
@@ -1164,7 +1159,10 @@ fn the_cap_scales_larger_images_down_so_every_layer_takes_its_side() {
         },
     );
     let world = LookWorld {
-        side_cap: Some(4),
+        rendering: MaterialRenderSettings {
+            texture_side_cap: 4,
+            ..default()
+        },
         ..default()
     };
     let mut app = settled_with(world, Some(looks));
@@ -1193,10 +1191,62 @@ fn a_sets_array_samples_nearest_by_default_and_follows_the_worlds_filtering() {
     let nearest = ImageFilterMode::Nearest;
     assert_eq!(filters(&drawn_texture(&mut app)), (nearest, nearest));
 
-    app.world_mut().resource_mut::<LookWorld>().filtering = Some(ImageFilterMode::Linear);
+    app.world_mut()
+        .resource_mut::<LookWorld>()
+        .rendering
+        .texture_filtering = ImageFilterMode::Linear;
     run(&mut app);
     let linear = ImageFilterMode::Linear;
     assert_eq!(filters(&drawn_texture(&mut app)), (linear, linear));
+}
+
+#[test]
+fn material_render_settings_keep_the_default_texture_and_transparency_options() {
+    assert_eq!(
+        MaterialRenderSettings::default(),
+        MaterialRenderSettings {
+            texture_filtering: ImageFilterMode::Nearest,
+            texture_side_cap: 1024,
+            mips: None,
+            alpha_to_coverage: false,
+            blended_order: BlendedOrder::Sorted,
+            blended_shadows: false,
+        }
+    );
+}
+
+#[test]
+fn replacing_or_clearing_a_set_keeps_the_worlds_render_settings() {
+    let world = LookWorld {
+        rendering: MaterialRenderSettings {
+            texture_filtering: ImageFilterMode::Linear,
+            texture_side_cap: 6,
+            mips: Some(Mips::Box),
+            blended_order: BlendedOrder::Fixed,
+            ..default()
+        },
+        ..default()
+    };
+    let mut app = settled_with(world, Some(looks()));
+    let replacement = with_grass_image(plain_image(8, [10, 200, 10, 255]));
+    for set in [Some(replacement), None] {
+        let uses_set = set.is_some();
+        set_looks(&mut app, set);
+        settle(&mut app);
+        let texture = drawn_texture(&mut app);
+        if uses_set {
+            assert_eq!(texture.width(), 4);
+            assert_eq!(texture.texture_descriptor.mip_level_count, 3);
+        }
+        let linear = ImageFilterMode::Linear;
+        assert_eq!(filters(&texture), (linear, linear));
+        assert_eq!(
+            app.world()
+                .resource::<WorldMaterials<LookWorld>>()
+                .blended_order(),
+            BlendedOrder::Fixed
+        );
+    }
 }
 
 #[cfg(feature = "light_propagation")]

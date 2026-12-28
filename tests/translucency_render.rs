@@ -117,8 +117,8 @@ impl VoxelWorldConfig for ShadowWorld {
         ]
     }
 
-    fn translucent_look(&self) -> TranslucentLook {
-        TranslucentLook {
+    fn material_render_settings(&self) -> MaterialRenderSettings {
+        MaterialRenderSettings {
             blended_shadows: self.blended_shadows,
             ..default()
         }

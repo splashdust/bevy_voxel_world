@@ -23,7 +23,7 @@
 //! [`translucent_materials`](crate::prelude::VoxelWorldConfig::translucent_materials)
 //! and `emissive_materials`. The other settings of the world still come from
 //! the config:
-//! [`translucent_look`](crate::prelude::VoxelWorldConfig::translucent_look)
+//! [`material_render_settings`](crate::prelude::VoxelWorldConfig::material_render_settings)
 //! and the light settings. Setting `None` goes back to the four hooks.
 //!
 //! # What a new set redoes
@@ -63,11 +63,11 @@
 //! # Limits and the cap
 //!
 //! The world caps the side of a layer at the
-//! [`texture_side_cap`](crate::prelude::VoxelWorldConfig::texture_side_cap)
+//! [`texture_side_cap`](MaterialRenderSettings::texture_side_cap)
 //! of its config, 1024 by default, and scales larger images down to it by
 //! averaging, so one large image doesn't make every layer large. It samples
 //! the array by the
-//! [`texture_filtering`](crate::prelude::VoxelWorldConfig::texture_filtering)
+//! [`texture_filtering`](MaterialRenderSettings::texture_filtering)
 //! of its config, nearest by default.
 //!
 //! The array must also fit the render device, or the validation of wgpu
@@ -110,7 +110,102 @@ use bevy::platform::hash::FixedHasher;
 use crate::configuration::TextureIndexMapperFn;
 #[cfg(feature = "light_propagation")]
 use crate::light::config::Emission;
-use crate::translucency::Translucency;
+use crate::translucency::{BlendedOrder, Mips, Translucency};
+use bevy::image::ImageFilterMode;
+use bevy::reflect::Reflect;
+
+/// How the world draws textures and translucent faces.
+///
+/// Return these settings from
+/// [`VoxelWorldConfig::material_render_settings`](crate::prelude::VoxelWorldConfig::material_render_settings).
+/// The settings apply to the whole world, even when you replace its materials.
+#[derive(Clone, PartialEq, Debug, Reflect)]
+pub struct MaterialRenderSettings {
+    /// How the default material samples textures. The default,
+    /// `ImageFilterMode::Nearest`, keeps texels sharp. `ImageFilterMode::Linear`
+    /// blends neighbouring texels.
+    ///
+    /// This overrides both filters of the image sampler. Changing the filter
+    /// rebuilds the texture without remeshing. Custom materials use their own
+    /// samplers.
+    pub texture_filtering: ImageFilterMode,
+
+    /// The largest side of a texture layer built from a material set, in
+    /// pixels. The default is 1024. The world rounds the cap down to a power
+    /// of two, with a minimum of one pixel.
+    ///
+    /// Larger images shrink to fit so one large image can't make every layer
+    /// large. Changing the cap rebuilds the array texture.
+    pub texture_side_cap: u32,
+
+    /// How to generate mip levels for the texture array of the default
+    /// material. The default is `None`, which disables mipmaps.
+    ///
+    /// Without mips, a far cutout face samples its texture sparsely, so
+    /// distant leaves shimmer as the camera moves. With mips, every layer of
+    /// the texture gets mip levels. The variant picks how the layers that
+    /// cutout materials use shrink, and every other layer averages its
+    /// texels.
+    ///
+    /// The crate builds the levels on the CPU, once when the texture loads.
+    /// It builds them again, as a new texture, when this setting changes, and
+    /// when the texture layers of the cutout materials change. That work grows
+    /// with the size of the texture, and the levels take a third more GPU
+    /// memory than the texture alone. The texture needs 8-bit RGBA texels, as
+    /// a PNG file gives. A texture in another format draws without mips, and
+    /// the world logs a warning once.
+    ///
+    /// A custom material brings its own textures and mips, and ignores this.
+    pub mips: Option<Mips>,
+
+    /// Whether cutout faces draw with alpha to coverage, which smooths the
+    /// edges of their holes. The default is `false`, with a cutoff at alpha 0.5.
+    ///
+    /// Alpha to coverage needs MSAA on the camera. With every camera at
+    /// `Msaa::Off`, cutout faces draw as with the cutoff, and the world logs a
+    /// warning once. A custom material gets `AlphaMode::AlphaToCoverage` from
+    /// its [`with_translucent_variants`](crate::prelude::VoxelWorldPlugin::with_translucent_variants)
+    /// closure. A change makes new material instances for cutout faces, with
+    /// no remesh.
+    pub alpha_to_coverage: bool,
+
+    /// The order in which blended faces draw, so that a pane behind another
+    /// shows through it. [`BlendedOrder::Sorted`] by default.
+    ///
+    /// A change meshes every chunk that holds a solid voxel again, from the
+    /// voxels and light it has, nearest the camera first. Multiplied faces
+    /// give the same result in any order, and ignore it.
+    pub blended_order: BlendedOrder,
+
+    /// Whether blended and multiplied faces cast shadows from the lights of
+    /// Bevy. `false` by default.
+    ///
+    /// A shadow map holds only depth, so glass that casts a shadow casts a
+    /// full one, as stone does. Cutout faces always cast shadows, with the
+    /// holes of their texture. A change shows on the next frame.
+    pub blended_shadows: bool,
+}
+
+impl Default for MaterialRenderSettings {
+    fn default() -> Self {
+        Self {
+            texture_filtering: ImageFilterMode::Nearest,
+            texture_side_cap: 1024,
+            mips: None,
+            alpha_to_coverage: false,
+            blended_order: BlendedOrder::Sorted,
+            blended_shadows: false,
+        }
+    }
+}
+
+impl MaterialRenderSettings {
+    /// Rounds the cap down to the largest power of two it allows.
+    pub(crate) fn normalized(mut self) -> Self {
+        self.texture_side_cap = 1 << self.texture_side_cap.max(1).ilog2();
+        self
+    }
+}
 
 /// The texture layer a face with no image draws with: the shader of the
 /// default material then skips sampling the array texture, and draws the face
@@ -270,12 +365,6 @@ pub(crate) fn usable_layers(max_layers: u32) -> u32 {
     } else {
         max_layers
     }
-}
-
-/// Returns `cap` as the side of a layer: the largest power of two at most
-/// `cap`, and at least 1.
-pub(crate) fn layer_side_cap(cap: u32) -> u32 {
-    1 << cap.max(1).ilog2()
 }
 
 /// The image of each face of a voxel: its top, its sides and its bottom.

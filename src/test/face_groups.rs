@@ -78,7 +78,7 @@ fn canopy(position: IVec3) -> WorldVoxel {
 
 /// A world of the voxels `voxels` returns, with leaves cutout, glass and water
 /// blended and tint multiplied when `declared`, seen from a camera at
-/// `camera`, drawn under `look`.
+/// `camera`, drawn under `rendering`.
 ///
 /// A camera with no render target casts no spawning rays, so only the chunk
 /// of the camera and the six beside it spawn.
@@ -90,8 +90,7 @@ struct FaceWorld {
     /// Whether the plugin adds a custom material itself, rather than waiting
     /// for one added by hand.
     init_custom_materials: bool,
-    look: TranslucentLook,
-    filtering: bevy::image::ImageFilterMode,
+    rendering: MaterialRenderSettings,
     #[cfg(feature = "light_propagation")]
     light: Option<LightPropagation>,
 }
@@ -109,8 +108,7 @@ impl FaceWorld {
             declared: true,
             camera: Vec3::splat(10.0),
             init_custom_materials: true,
-            look: TranslucentLook::default(),
-            filtering: Default::default(),
+            rendering: MaterialRenderSettings::default(),
             #[cfg(feature = "light_propagation")]
             light: None,
         }
@@ -150,12 +148,8 @@ impl VoxelWorldConfig for FaceWorld {
         self.init_custom_materials
     }
 
-    fn translucent_look(&self) -> TranslucentLook {
-        self.look.clone()
-    }
-
-    fn texture_filtering(&self) -> bevy::image::ImageFilterMode {
-        self.filtering
+    fn material_render_settings(&self) -> MaterialRenderSettings {
+        self.rendering.clone()
     }
 
     /// Leaves draw layer 1, which stone shares on its sides, and glass, tint
@@ -759,7 +753,7 @@ fn change_mips<M: Material>(
     mips: Option<Mips>,
     texture: impl Fn(&M) -> Handle<Image>,
 ) -> Handle<Image> {
-    app.world_mut().resource_mut::<FaceWorld>().look.mips = mips;
+    app.world_mut().resource_mut::<FaceWorld>().rendering.mips = mips;
     for _ in 0..3 {
         app.update();
     }
@@ -832,12 +826,18 @@ fn the_configs_voxel_texture_samples_by_the_worlds_filtering() {
     assert_eq!(drawn_filters(&mut app), (Nearest, Nearest));
 
     let mut app = settled(FaceWorld {
-        filtering: Linear,
+        rendering: MaterialRenderSettings {
+            texture_filtering: Linear,
+            ..default()
+        },
         ..default()
     });
     assert_eq!(drawn_filters(&mut app), (Linear, Linear));
 
-    app.world_mut().resource_mut::<FaceWorld>().filtering = Nearest;
+    app.world_mut()
+        .resource_mut::<FaceWorld>()
+        .rendering
+        .texture_filtering = Nearest;
     for _ in 0..3 {
         app.update();
     }
@@ -905,12 +905,12 @@ struct MipsToSet(Option<Option<Mips>>);
 
 fn set_mips_once(mut to_set: ResMut<MipsToSet>, mut world: ResMut<FaceWorld>) {
     if let Some(mips) = to_set.0.take() {
-        world.look.mips = mips;
+        world.rendering.mips = mips;
     }
 }
 
-/// A game changes the config in `Update`, where the look of the world
-/// follows it only in `PostUpdate`.
+/// A game changes the config in `Update`, where the render settings
+/// follow it only in `PostUpdate`.
 #[test]
 fn mips_set_by_a_system_in_update_land_at_once() {
     let mut app = settled(FaceWorld::default());
@@ -994,7 +994,7 @@ fn a_change_of_alpha_to_coverage_swaps_the_cutout_instances_with_no_remesh() {
 
     app.world_mut()
         .resource_mut::<FaceWorld>()
-        .look
+        .rendering
         .alpha_to_coverage = true;
     for _ in 0..3 {
         app.update();
@@ -1047,7 +1047,7 @@ fn a_change_of_alpha_to_coverage_swaps_the_cutout_instances_with_no_remesh() {
 
     app.world_mut()
         .resource_mut::<FaceWorld>()
-        .look
+        .rendering
         .alpha_to_coverage = false;
     for _ in 0..3 {
         app.update();
@@ -1067,7 +1067,7 @@ fn the_closure_of_a_custom_material_gets_alpha_to_coverage_for_cutout_faces() {
     app.init_asset::<PaneMaterial>()
         .add_plugins(
             VoxelWorldPlugin::with_config(FaceWorld {
-                look: TranslucentLook {
+                rendering: MaterialRenderSettings {
                     alpha_to_coverage: true,
                     ..default()
                 },
@@ -1110,7 +1110,7 @@ fn alpha_to_coverage_warns_once_with_every_camera_of_the_world_at_msaa_off() {
     super::warnings::warnings();
     let mut app = meshing_app();
     app.add_plugins(VoxelWorldPlugin::with_config(FaceWorld {
-        look: TranslucentLook {
+        rendering: MaterialRenderSettings {
             alpha_to_coverage: true,
             ..default()
         },
@@ -1147,7 +1147,7 @@ fn sync_points_of_update(app: &mut App) -> usize {
 }
 
 /// A sync point makes the frame wait for every system before it, then apply
-/// the commands they queued alone, which every frame pays. Following the look
+/// the commands they queued alone, which every frame pays. Tracking render settings
 /// changes components in place, so a world adds none.
 #[test]
 fn the_material_of_a_world_adds_no_sync_point_to_update() {
@@ -1300,7 +1300,7 @@ mod lit {
 
         app.world_mut()
             .resource_mut::<FaceWorld>()
-            .look
+            .rendering
             .alpha_to_coverage = true;
         for _ in 0..3 {
             app.update();

@@ -36,7 +36,6 @@
 use std::sync::Arc;
 
 use bevy::core_pipeline::oit::resolve::is_oit_supported;
-use bevy::image::ImageFilterMode;
 use bevy::platform::collections::HashMap;
 use bevy::prelude::*;
 use bevy::render::renderer::{RenderAdapter, RenderDevice};
@@ -46,12 +45,13 @@ use crate::chunk_lifecycle::{ChunkRequests, TaskKind};
 use crate::configuration::{TextureIndexMapperFn, VoxelWorldConfig};
 #[cfg(feature = "light_propagation")]
 use crate::light::config::Emission;
-use crate::material_looks::{layer_side_cap, TextureLimits, UntexturedImage, WorldLooks};
+use crate::material_looks::{
+    MaterialRenderSettings, TextureLimits, UntexturedImage, WorldLooks,
+};
 use crate::mesh_cache::MeshRef;
 use crate::meshing::{hash_material, FaceGroup, MaterialSlots};
 use crate::translucency::{
     BackFaces, BlendedOrder, InnerFaces, LightFilter, Translucency, TranslucentKind,
-    TranslucentLook,
 };
 
 /// What the neighbours of a voxel see of it.
@@ -224,7 +224,12 @@ impl<I: Copy + Eq + std::hash::Hash> MaterialTable<I> {
     where
         I: Send + Sync + 'static,
     {
-        Self::of_world(config, None, version)
+        Self::of_world(
+            config,
+            None,
+            config.material_render_settings().blended_order,
+            version,
+        )
     }
 
     /// Returns the table of the materials of `looks`, where the world has a
@@ -233,6 +238,7 @@ impl<I: Copy + Eq + std::hash::Hash> MaterialTable<I> {
     pub(crate) fn of_world<C: VoxelWorldConfig<MaterialIndex = I>>(
         config: &C,
         looks: Option<&WorldLooks<I>>,
+        blended_order: BlendedOrder,
         version: u32,
     ) -> Self
     where
@@ -251,7 +257,7 @@ impl<I: Copy + Eq + std::hash::Hash> MaterialTable<I> {
             translucent,
             #[cfg(feature = "light_propagation")]
             emissive,
-            config.translucent_look().blended_order,
+            blended_order,
             version,
         )
     }
@@ -367,7 +373,7 @@ impl<I: Copy + Eq + std::hash::Hash> MaterialLookup<'_, I> {
     }
 }
 
-/// The material table and the translucent look of the world `C`, built from
+/// The material table and render settings of the world `C`, built from
 /// its config at plugin build, again on each change of the config, and again
 /// from each set of material looks the world takes.
 ///
@@ -384,12 +390,7 @@ pub(crate) struct WorldMaterials<C: VoxelWorldConfig> {
     /// The set of material looks of the world, or `None` while it draws with
     /// the looks of the hooks of its config.
     pub looks: Option<Arc<WorldLooks<C::MaterialIndex>>>,
-    pub look: TranslucentLook,
-    /// How the default material samples the voxel texture, from the config.
-    pub filtering: ImageFilterMode,
-    /// The largest side of a layer of the array texture of a set, from the
-    /// config, as a power of two.
-    pub side_cap: u32,
+    pub rendering: MaterialRenderSettings,
     /// The texture limits a test gives in place of those of a render device.
     #[cfg(test)]
     assumed_limits: Option<TextureLimits>,
@@ -401,13 +402,17 @@ pub(crate) struct WorldMaterials<C: VoxelWorldConfig> {
 impl<C: VoxelWorldConfig> WorldMaterials<C> {
     /// Returns the materials of `config`, at version 0.
     pub fn new(config: &C) -> Self {
+        let rendering = config.material_render_settings().normalized();
         Self {
-            table: Arc::new(MaterialTable::of_config(config, 0)),
+            table: Arc::new(MaterialTable::of_world(
+                config,
+                None,
+                rendering.blended_order,
+                0,
+            )),
             slots: MaterialSlots::default(),
             looks: None,
-            look: config.translucent_look(),
-            filtering: config.texture_filtering(),
-            side_cap: layer_side_cap(config.texture_side_cap()),
+            rendering,
             #[cfg(test)]
             assumed_limits: None,
             oit_runs: None,
@@ -416,12 +421,12 @@ impl<C: VoxelWorldConfig> WorldMaterials<C> {
 
     /// Returns the order the blended faces of the world draw in.
     ///
-    /// It is the order of the look, except that order-independent
+    /// It is the configured order, except that order-independent
     /// transparency on a device that can't run it draws as
     /// [`BlendedOrder::Sorted`]. Until the device is known, it also counts as
     /// one that can't.
     pub fn blended_order(&self) -> BlendedOrder {
-        self.draws_in(self.look.blended_order)
+        self.draws_in(self.rendering.blended_order)
     }
 
     /// Returns the order blended faces draw in when the world asks for
@@ -438,7 +443,7 @@ impl<C: VoxelWorldConfig> WorldMaterials<C> {
     /// Returns whether the world asks for order-independent transparency on
     /// a device known to lack it.
     pub fn lacks_oit(&self) -> bool {
-        self.look.blended_order == BlendedOrder::OrderIndependent
+        self.rendering.blended_order == BlendedOrder::OrderIndependent
             && self.oit_runs == Some(false)
     }
 
@@ -491,17 +496,17 @@ impl<C: VoxelWorldConfig> WorldMaterials<C> {
         })
     }
 
-    /// Reads the lists and the look of the config again, replaces the table
+    /// Reads the material lists and render settings again, replaces the table
     /// with a newer version where its materials or the blended order
     /// changed, and asks the chunks whose meshes or opacity counts changed
     /// to remesh or regenerate. A world with a set of material looks reads
-    /// its materials from the set, and only the look from the config.
+    /// its materials from the set, and the render settings from the config.
     ///
     /// A config change that leaves the materials alone, such as a change of
     /// spawning distance, keeps the version, so nothing keyed by it redoes
     /// its work. A change of the blended order remeshes only where it changes
     /// the order faces draw in, in a world with a blended material. The
-    /// other look settings change materials and textures, not meshes, so
+    /// other render settings change materials and textures, not meshes, so
     /// they keep the version too.
     pub fn follow(
         config: Res<C>,
@@ -509,15 +514,16 @@ impl<C: VoxelWorldConfig> WorldMaterials<C> {
         requests: Option<ResMut<ChunkRequests<C>>>,
     ) {
         let version = materials.table.version;
+        let rendering = config.material_render_settings().normalized();
         let table = MaterialTable::of_world(
             &*config,
             materials.looks.as_deref(),
+            rendering.blended_order,
             version.wrapping_add(1),
         );
-        let look = config.translucent_look();
         let mut redo = table.redo_after(&materials.table);
         if materials.blends(&table)
-            && materials.draws_in(look.blended_order) != materials.blended_order()
+            && materials.draws_in(rendering.blended_order) != materials.blended_order()
         {
             // A remesh is the least a chunk redoes, so an owed regenerate
             // meshes under the new order too.
@@ -526,16 +532,12 @@ impl<C: VoxelWorldConfig> WorldMaterials<C> {
         if redo.is_some() || table.materials != materials.table.materials {
             materials.table = Arc::new(table);
         }
-        if look != materials.look {
-            materials.look = look;
+        let cap_changed =
+            rendering.texture_side_cap != materials.rendering.texture_side_cap;
+        if rendering != materials.rendering {
+            materials.rendering = rendering;
         }
-        let filtering = config.texture_filtering();
-        if filtering != materials.filtering {
-            materials.filtering = filtering;
-        }
-        let side_cap = layer_side_cap(config.texture_side_cap());
-        if side_cap != materials.side_cap {
-            materials.side_cap = side_cap;
+        if cap_changed {
             // The layers of the set are worked out again for the new cap,
             // which decides which images are past the largest side of the
             // device.
@@ -583,7 +585,7 @@ impl<C: VoxelWorldConfig> WorldMaterials<C> {
             Some(drawn) if !drawn.custom => materials.texture_limits(device.as_deref()),
             _ => None,
         };
-        let side_cap = materials.side_cap;
+        let side_cap = materials.rendering.texture_side_cap;
         let same = match (&materials.looks, &looks) {
             (None, None) => true,
             (Some(old), Some(new)) => old.holds(new, limits, side_cap),
@@ -612,8 +614,12 @@ impl<C: VoxelWorldConfig> WorldMaterials<C> {
         materials.slots.set_notes_missing(looks.is_some());
 
         let version = materials.table.version;
-        let table =
-            MaterialTable::of_world(&*config, looks.as_deref(), version.wrapping_add(1));
+        let table = MaterialTable::of_world(
+            &*config,
+            looks.as_deref(),
+            materials.rendering.blended_order,
+            version.wrapping_add(1),
+        );
         let mut redo = table.redo_after(&materials.table);
         let layers_differ = match (&materials.looks, &looks) {
             (Some(old), Some(new)) => new.layers_differ(old, &added),

@@ -1,11 +1,8 @@
 //! Translucent materials
 //!
-//! This module holds the types a world declares its translucent materials
-//! with: [`Translucency`] says how the voxels of one material draw and what
-//! they do to light, [`LightFilter`] says what light loses passing through
-//! them, and [`TranslucentLook`] holds the settings shared by every
-//! translucent material of a world. The crate reads them into its internal
-//! material table, in `material_table`.
+//! This module defines how [`Translucency`] affects the faces of a material
+//! and how [`LightFilter`] changes the light passing through it. The world
+//! applies [`MaterialRenderSettings`](crate::material_looks::MaterialRenderSettings) to all its materials.
 //!
 //! These types compile in every build, with or without the
 //! `light_propagation` feature. An unlit world draws translucent faces too,
@@ -77,7 +74,7 @@ use bevy::reflect::Reflect;
 /// | Casts shadows | yes, with its holes | no | no |
 ///
 /// Shadows from blended and multiplied faces are a setting of the world,
-/// [`TranslucentLook::blended_shadows`].
+/// [`MaterialRenderSettings::blended_shadows`](crate::material_looks::MaterialRenderSettings::blended_shadows).
 #[derive(Clone, Copy, PartialEq, Debug, Reflect)]
 pub struct Translucency {
     pub(crate) kind: TranslucentKind,
@@ -121,7 +118,7 @@ impl Translucency {
     /// them show through, by their alpha, such as glass, ice or still water.
     ///
     /// Blended faces draw after the opaque and cutout faces, in the order that
-    /// [`TranslucentLook::blended_order`] sets. Inner faces are hidden, so a
+    /// [`MaterialRenderSettings::blended_order`](crate::material_looks::MaterialRenderSettings::blended_order) sets. Inner faces are hidden, so a
     /// wall of glass reads as one pane, and a lake as one layer of water
     /// however deep it is. Back faces show, so a lone block of glass shows its
     /// far sides through its near ones. Its voxels cast no ambient occlusion,
@@ -473,66 +470,6 @@ pub(crate) fn scaled(color: LinearRgba) -> (LinearRgba, bool) {
     )
 }
 
-/// How the translucent faces of a world draw: the settings shared by all its
-/// translucent materials.
-///
-/// A world returns it from
-/// [`translucent_look`](crate::prelude::VoxelWorldConfig::translucent_look).
-/// The crate reads it again each time the config changes, and the doc of
-/// each field says what a change redoes. None of these settings touches
-/// light.
-#[derive(Clone, PartialEq, Debug, Reflect, Default)]
-pub struct TranslucentLook {
-    /// Mip levels for the texture array of the default material, the one
-    /// [`voxel_texture`](crate::prelude::VoxelWorldConfig::voxel_texture)
-    /// names, or `None` for no mips, the default.
-    ///
-    /// Without mips, a far cutout face samples its texture sparsely, so
-    /// distant leaves shimmer as the camera moves. With mips, every layer of
-    /// the texture gets mip levels. The variant picks how the layers that
-    /// cutout materials use shrink, and every other layer averages its
-    /// texels.
-    ///
-    /// The crate builds the levels on the CPU, once when the texture loads.
-    /// It builds them again, as a new texture, when this setting changes, and
-    /// when the texture layers of the cutout materials change. That work grows
-    /// with the size of the texture, and the levels take a third more GPU
-    /// memory than the texture alone. The texture needs 8-bit RGBA texels, as
-    /// a PNG file gives. A texture in another format draws without mips, and
-    /// the world logs a warning once.
-    ///
-    /// A custom material brings its own textures and mips, and ignores this.
-    pub mips: Option<Mips>,
-
-    /// Whether cutout faces draw with alpha to coverage, which smooths the
-    /// edges of their holes, rather than with a cutoff at alpha 0.5. `false`
-    /// by default.
-    ///
-    /// Alpha to coverage needs MSAA on the camera. With every camera at
-    /// `Msaa::Off`, cutout faces draw as with the cutoff, and the world logs a
-    /// warning once. A custom material gets `AlphaMode::AlphaToCoverage` from
-    /// its [`with_translucent_variants`](crate::prelude::VoxelWorldPlugin::with_translucent_variants)
-    /// closure. A change makes new material instances for cutout faces, with
-    /// no remesh.
-    pub alpha_to_coverage: bool,
-
-    /// The order in which blended faces draw, so that a pane behind another
-    /// shows through it. [`BlendedOrder::Sorted`] by default.
-    ///
-    /// A change meshes every chunk that holds a solid voxel again, from the
-    /// voxels and light it has, nearest the camera first. Multiplied faces
-    /// give the same result in any order, and ignore it.
-    pub blended_order: BlendedOrder,
-
-    /// Whether blended and multiplied faces cast shadows from the lights of
-    /// Bevy. `false` by default.
-    ///
-    /// A shadow map holds only depth, so glass that casts a shadow casts a
-    /// full one, as stone does. Cutout faces always cast shadows, with the
-    /// holes of their texture. A change shows on the next frame.
-    pub blended_shadows: bool,
-}
-
 /// How the layers of a texture that cutout materials use shrink in its mip
 /// levels.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Reflect)]
@@ -754,19 +691,6 @@ mod tests {
         assert_eq!(
             LightFilter::default().with_color(Color::linear_rgb(1.0, -0.5, 0.49)),
             LightFilter::default().with_color(Color::linear_rgb(1.0, 0.0, 0.49))
-        );
-    }
-
-    #[test]
-    fn the_look_starts_unmipped_sorted_and_without_shadows() {
-        assert_eq!(
-            TranslucentLook::default(),
-            TranslucentLook {
-                mips: None,
-                alpha_to_coverage: false,
-                blended_order: BlendedOrder::Sorted,
-                blended_shadows: false,
-            }
         );
     }
 }

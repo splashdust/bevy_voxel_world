@@ -19,7 +19,7 @@
 
 ### Migrating from 0.20.0
 
-The generator API replaces the voxel lookup delegate and separate fill hint hook. Light propagation uses `LightRenderSettings` for rendering. Chunk meshes now pack ambient occlusion and the material slot into one vertex attribute.
+The generator API replaces the voxel lookup delegate and separate fill hint hook. Material and light rendering now use `MaterialRenderSettings` and `LightRenderSettings`. Chunk meshes now pack ambient occlusion and the material slot into one vertex attribute.
 
 See the [0.21 migration guide](https://github.com/splashdust/bevy_voxel_world/blob/main/docs/migrations/0.21.0.md) for breaking changes and before-and-after examples.
 

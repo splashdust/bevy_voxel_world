@@ -66,10 +66,9 @@ impl VoxelWorldConfig for MyWorld {
         ]
     }
 
-    // The settings every translucent face of the world shares. Mips keep far
-    // leaves from shimmering.
-    fn translucent_look(&self) -> TranslucentLook {
-        TranslucentLook {
+    // Mipmaps keep distant leaves from shimmering.
+    fn material_render_settings(&self) -> MaterialRenderSettings {
+        MaterialRenderSettings {
             mips: Some(Mips::KeepCoverage),
             ..default()
         }
