@@ -396,8 +396,9 @@
 //!    table, the part indexes and the fill hints of the new one load. Pieces
 //!    both revisions name are fetched once. The [kind owners](#kind-owners)
 //!    judge the sections of the new revision, and check its unkeyed parts
-//!    that changed. A part that didn't change, under the same material
-//!    table, keeps its checked value.
+//!    that changed. Unchanged parts keep their checked values under the
+//!    same material table. The owner checks terrain settings again when
+//!    the attributes of the precomputed columns change.
 //! 2. In one frame, the file then switches to the new revision. Its
 //!    identity, materials, fields, sections and bounds all change at once,
 //!    every kind owner installs it, and [`WorldFileReloaded`] arrives. The

@@ -767,34 +767,36 @@ fn a_terrain_of_an_algorithm_version_this_release_doesnt_make_is_refused() {
 /// file through the reason for a stale precomputed terrain.
 #[test]
 fn columns_lacking_a_plane_this_release_reads_are_stale() {
-    let mut files = file_of(&small_result(Fill::Floor));
-    edit_manifest(&mut files, |manifest| {
-        let planes = &mut entry_of(manifest, COLUMNS_KIND)["attributes"]["planes"];
-        planes
-            .as_array_mut()
-            .unwrap()
-            .retain(|plane| plane != "flow");
-    });
-    let reasons = refused(&files);
-    assert!(
-        matches!(
-            &reasons[..],
-            [RefusalReason::StalePrecomputedTerrain {
-                columns: PrecomputedState::Stale,
-                hint_bounds: PrecomputedState::Fresh,
-                ..
-            }]
-        ),
-        "{reasons:?}"
-    );
-    assert!(
-        reasons[0].to_string().ends_with(
-            "since the terrain's precomputed columns are stale: open the file in the editor \
-             to precompute them"
-        ),
-        "{}",
-        reasons[0]
-    );
+    for missing in ["flow", "river_offset_x", "river_offset_z"] {
+        let mut files = file_of(&small_result(Fill::Floor));
+        edit_manifest(&mut files, |manifest| {
+            let planes = &mut entry_of(manifest, COLUMNS_KIND)["attributes"]["planes"];
+            planes
+                .as_array_mut()
+                .unwrap()
+                .retain(|plane| plane != missing);
+        });
+        let reasons = refused(&files);
+        assert!(
+            matches!(
+                &reasons[..],
+                [RefusalReason::StalePrecomputedTerrain {
+                    columns: PrecomputedState::Stale,
+                    hint_bounds: PrecomputedState::Fresh,
+                    ..
+                }]
+            ),
+            "missing {missing}: {reasons:?}"
+        );
+        let message = reasons[0].to_string();
+        assert!(
+            message.ends_with(
+                "since the terrain's precomputed columns are stale: open the file \
+                 in the editor to precompute them"
+            ),
+            "missing {missing}: {message}"
+        );
+    }
 }
 
 /// Settings the one checker refuses refuse the file, listing every problem
@@ -828,10 +830,9 @@ fn settings_the_checker_refuses_refuse_the_file_listing_each_problem() {
     );
 }
 
-/// Columns that keep no plane of a noise field the settings follow are
-/// stale: a check problem of the settings that says so.
-#[test]
-fn columns_lacking_a_noise_field_the_settings_follow_are_stale() {
+/// A soil layer whose thickness follows a noise field, and a file with
+/// those settings but with columns made before the field was added.
+fn missing_noise_field() -> (bvw_terrain_core::TerrainSettings, WrittenFiles) {
     // Columns made from settings with no noise field.
     let result = precomputed(plain(10.3, Vec::new(), [-100, -100], [100, 100]), EDGE);
     let mut settings = result.settings().clone();
@@ -846,7 +847,15 @@ fn columns_lacking_a_noise_field_the_settings_follow_are_stale() {
     )];
     let mut content = content_of(&result);
     content.owned[0].parts = OwnedParts::Unkeyed(settings.to_bytes());
-    let reasons = refused(&builder::build(&content));
+    (settings, builder::build(&content))
+}
+
+/// Columns that keep no plane of a noise field the settings follow are
+/// stale: a check problem of the settings that says so.
+#[test]
+fn columns_lacking_a_noise_field_the_settings_follow_are_stale() {
+    let (_, files) = missing_noise_field();
+    let reasons = refused(&files);
     assert!(
         matches!(&reasons[..], [RefusalReason::CheckProblems { kind, .. }] if kind == TERRAIN_KIND),
         "{reasons:?}"
@@ -859,6 +868,34 @@ fn columns_lacking_a_noise_field_the_settings_follow_are_stale() {
             "which the settings follow: open the file in the editor to precompute them"
         ),
         "{text}"
+    );
+}
+
+#[test]
+fn a_reload_validates_unchanged_settings_against_the_new_columns() {
+    let (settings, bad) = missing_noise_field();
+    let files = file_of(&precomputed(settings, EDGE));
+    let (mut app, _, _) = terrain_app(&files, false, None);
+    assert_eq!(until_settled(&mut app, "terrain"), WorldFileState::Ready);
+    let file = app
+        .world_mut()
+        .run_system_once(|files: WorldFiles<u32>| files.get(path("terrain")).unwrap())
+        .unwrap();
+    let identity = file.identity();
+    app.world().resource::<Served>().insert("terrain", &bad);
+    file.reload();
+    update_until(&mut app, "a reload or a refusal", |app| {
+        app.world().resource::<Reloads>().count() > 0
+            || !app.world().resource::<Heard>().sentences().is_empty()
+    });
+    assert_eq!(file.identity(), identity);
+    assert_eq!(app.world().resource::<Reloads>().count(), 0);
+    let problems = app.world().resource::<Heard>().sentences();
+    assert!(
+        problems
+            .iter()
+            .any(|message| message.contains("no noise field")),
+        "{problems:?}"
     );
 }
 

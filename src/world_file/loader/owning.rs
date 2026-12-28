@@ -848,8 +848,8 @@ fn store_check<I>(
 }
 
 /// Carries over to `staged` the checked parts that `source` holds for the
-/// same owners: each part a staged owner takes for a section whose entry is
-/// unchanged, under the same material table. An owned part that no owner
+/// same owners when the section, material table and any column attributes
+/// used in the check are unchanged. An owned part that no owner
 /// waits for then is fetched no more.
 pub(super) fn carry_checks<I>(source: &Revision<I>, staged: &mut Revision<I>) {
     if source.owned.table != staged.owned.table {
@@ -873,8 +873,26 @@ pub(super) fn carry_checks<I>(source: &Revision<I>, staged: &mut Revision<I>) {
             }
             // The owner can read the ID and namespaced fields, both
             // deliberately excluded from the section hash.
-            if section_of(previous, taken.section) != section_of(next, taken.section) {
+            let Some(entry) = section_of(next, taken.section) else {
                 continue;
+            };
+            if section_of(previous, taken.section) != Some(entry) {
+                continue;
+            }
+            // The terrain check also reads the fields, cue readings and
+            // value maps kept in the columns judged for this revision.
+            if entry.kind() == TERRAIN_KIND {
+                fn columns(manifest: &Manifest, terrain: u64) -> Option<&SectionEntry> {
+                    match manifest.precomputed_terrain_for(terrain).columns {
+                        precomputed::Precomputed::Fresh(entry) => Some(entry),
+                        _ => None,
+                    }
+                }
+                if columns(previous, taken.section).map(SectionEntry::attributes)
+                    != columns(next, taken.section).map(SectionEntry::attributes)
+                {
+                    continue;
+                }
             }
             if let Some(Taken {
                 check: Check::Checked(checked),

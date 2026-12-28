@@ -86,8 +86,9 @@ pub trait OwnedSections<I>: Send + Sync + 'static {
     /// revision changed for the owner, which its world regenerates.
     ///
     /// A section of its kinds that the revision no longer holds comes as no
-    /// section, so the owner learns that it is gone. A part unchanged since the
-    /// revision before keeps the value its check gave then.
+    /// section, so the owner learns that it is gone. An unchanged part keeps its
+    /// checked value while its material table and, for terrain settings, the
+    /// attributes of its precomputed columns are unchanged.
     fn install(
         &self,
         sections: Vec<OwnedSection<Self::Checked>>,

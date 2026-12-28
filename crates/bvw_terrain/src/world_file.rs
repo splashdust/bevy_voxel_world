@@ -47,19 +47,6 @@ use crate::tiles::LruSlots;
 /// decoded, at most, as a precomputed terrain does.
 const DECODED_REGIONS: usize = 256;
 
-/// The built-in planes the stored columns read: columns lacking one are
-/// stale for this release.
-const NEEDED_PLANES: [BuiltInPlane; 8] = [
-    BuiltInPlane::Surface,
-    BuiltInPlane::Slope,
-    BuiltInPlane::DistanceToWater,
-    BuiltInPlane::WaterKind,
-    BuiltInPlane::WaterLevel,
-    BuiltInPlane::Flow,
-    BuiltInPlane::CaveShieldFrom,
-    BuiltInPlane::CaveShieldTo,
-];
-
 impl<I: Copy + Send + Sync + 'static> Terrain<I> {
     /// Returns a terrain with no settings yet, which reads them from a world
     /// file through its kind owner, [`owner`](Self::owner). A game writes
@@ -259,7 +246,7 @@ impl<I: Copy + PartialEq + Send + Sync + 'static> OwnedSections<I> for TerrainOw
             COLUMNS_KIND => {
                 let attributes = section.attributes();
                 let planes = strings(attributes, PLANES_ATTRIBUTE);
-                if let Some(missing) = NEEDED_PLANES
+                if let Some(missing) = BuiltInPlane::ALL
                     .iter()
                     .find(|plane| !planes.iter().any(|name| name == plane.name()))
                 {
