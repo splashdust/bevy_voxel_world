@@ -128,7 +128,7 @@ pub enum FillHint<I = u8> {
     Uniform(WorldVoxel<I>),
 }
 
-#[derive(Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub enum ChunkSpawnStrategy {
     /// Spawn chunks that are within `spawning_distance` of the camera
     /// and also inside the viewport.
@@ -442,35 +442,29 @@ pub trait VoxelWorldConfig: Resource + Default + Clone {
         true
     }
 
-    /// The LOD level the chunk at `chunk_position`, in level-0 chunks, should
-    /// have for the camera at `camera_position`. Defaults to `0` for all chunks.
+    /// Returns the LOD level for a level-0 chunk at `chunk_position` as seen
+    /// from `camera_position`. The default is level 0 everywhere.
     ///
-    /// The streaming policy picks the level at a position from the top down.
-    /// Starting from the coarsest chunk containing the position, it splits a
-    /// chunk while this function asks for a finer level than the chunk has. It
-    /// asks about the chunk's level-0 chunk nearest the camera, so each chunk is
-    /// as coarse as its nearest point allows. The coarsest level in use is what
-    /// this returns at the edge of the streaming reach: the spawning distance,
-    /// or farther for an orthographic camera showing more. The policy calls it
-    /// through [`chunk_lod_for_view`](Self::chunk_lod_for_view), which a world
-    /// can override to pick levels by the projection of a camera too.
+    /// For a fixed camera and `previous_lod`, the level must stay the same or
+    /// get coarser with distance. This lets the streaming policy check only
+    /// the level-0 chunk nearest the camera in each larger chunk.
     ///
-    /// When a position's level changes, the chunks at the new level spawn first,
-    /// and the old ones retire once the new ones cover them. The levels overlap
-    /// briefly instead of leaving a hole. A new chunk hidden from every camera
-    /// behind opaque chunks isn't waited for, since it may never spawn. Chunks
-    /// generate largest on screen first, so far coarse chunks fill in alongside
-    /// near fine ones.
+    /// The policy starts at the level you return at the edge of the streaming
+    /// reach. The reach extends to the spawning distance or farther if an
+    /// orthographic camera shows more. The policy splits each chunk until
+    /// the nearest point allows the current level. Override
+    /// [`chunk_lod_for_view`](Self::chunk_lod_for_view) to take the camera
+    /// projection into account.
     ///
-    /// The level must not get finer with distance: for one camera and one
-    /// `previous_lod`, a chunk farther from the camera than another must get a
-    /// level at least as coarse. The streaming policy relies on this to call the
-    /// function for only a few chunks.
+    /// Use `previous_lod` to add hysteresis. It gives the level that covers
+    /// the position now, or `None` if no chunk covers it. During a split or
+    /// merge, it gives the finer level.
     ///
-    /// `previous_lod` is the level of the chunk covering the position now, or
-    /// `None` when no chunk covers it yet. Implementors can use it to add
-    /// hysteresis. While a split or merge is under way, it is the finer of the
-    /// two levels.
+    /// Chunks that cover more of the screen generate first. During a level
+    /// change, old chunks stay until their replacements cover the area still
+    /// in view and in range. With [`ChunkSpawnStrategy::CloseAndInView`],
+    /// a chunk can retire without waiting for a replacement that no spawning
+    /// ray can reach.
     fn chunk_lod(
         &self,
         _chunk_position: IVec3,

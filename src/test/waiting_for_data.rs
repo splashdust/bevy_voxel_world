@@ -11,7 +11,7 @@ use super::{
 use crate::chunk::CHUNK_SIZE_F;
 use crate::prelude::*;
 
-/// Returns solid material 1 below y = 4, and air above it.
+/// Returns solid material 1 below y = 4 or air elsewhere.
 fn floor(position: IVec3) -> WorldVoxel {
     if position.y < 4 {
         WorldVoxel::Solid(1)
@@ -20,9 +20,8 @@ fn floor(position: IVec3) -> WorldVoxel {
     }
 }
 
-/// A world over a [`ScriptedGenerator`] of [`floor`], streamed all around the
-/// camera to `spawning_distance` chunks, with at most `cap` chunk tasks
-/// running.
+/// This world streams [`floor`] in every direction around the camera.
+/// At most `cap` chunk tasks run at once.
 #[derive(Resource, Clone)]
 struct ScriptedWorld {
     generator: ScriptedGenerator,
@@ -65,7 +64,7 @@ impl VoxelWorldConfig for ScriptedWorld {
     }
 }
 
-/// Builds an app of `config`, with the camera in the chunk at the origin.
+/// Builds an app with the camera in the chunk at the origin.
 fn app_of<C: VoxelWorldConfig>(config: C) -> App {
     let mut app = App::new();
     app.add_plugins((test_plugins(), VoxelWorldPlugin::<C>::minimal()))
@@ -74,8 +73,7 @@ fn app_of<C: VoxelWorldConfig>(config: C) -> App {
     app
 }
 
-/// Builds an app of `config`, and returns it with the generator its world
-/// reads.
+/// Returns an app with the generator its world reads.
 fn scripted_app(config: ScriptedWorld) -> (App, ScriptedGenerator) {
     let generator = config.generator.clone();
     (app_of(config), generator)
@@ -138,8 +136,7 @@ fn a_chunk_the_generator_has_no_voxels_for_stays_pending_and_shows_a_hole_until_
 
 #[test]
 fn chunks_waiting_for_data_leave_the_start_slots_to_the_others() {
-    // Two chunk tasks at most, and a whole slab of chunks waiting for data
-    // between the camera and the chunks on that side.
+    // A slab of chunks waiting for data could fill both task slots.
     let (mut app, generator) = scripted_app(ScriptedWorld {
         spawning_distance: 3,
         cap: 2,
@@ -264,7 +261,7 @@ fn the_generator_is_told_each_frame_of_the_chunks_waiting_for_data_in_start_orde
         }
     }
 
-    // A chunk the camera leaves behind retires, and is no longer wanted.
+    // The generator stops seeing a chunk as soon as the chunk retires.
     let origin = ChunkKey::new(IVec3::ZERO, 0);
     move_cameras::<ScriptedWorld>(
         &mut app,
@@ -282,15 +279,12 @@ fn the_generator_is_told_each_frame_of_the_chunks_waiting_for_data_in_start_orde
     });
 }
 
-/// A world over a [`ScriptedGenerator`] of [`floor`], streamed all around the
-/// camera at level 0 within two chunks of it and at level 1 beyond.
-///
-/// Spawning rays pass through every chunk that isn't opaque throughout, so the
-/// chunks under the floor stay in sight of the camera above it, and a split or
-/// merge there waits for them.
+/// This world streams at level 0 within two chunks of the camera.
+/// More distant chunks use level 1.
 #[derive(Resource, Clone, Default)]
 struct LevelsWorld {
     generator: ScriptedGenerator,
+    strategy: ChunkSpawnStrategy,
 }
 
 impl VoxelWorldConfig for LevelsWorld {
@@ -302,15 +296,11 @@ impl VoxelWorldConfig for LevelsWorld {
     }
 
     fn chunk_spawn_strategy(&self) -> ChunkSpawnStrategy {
-        ChunkSpawnStrategy::Close
+        self.strategy
     }
 
     fn chunk_despawn_strategy(&self) -> ChunkDespawnStrategy {
         ChunkDespawnStrategy::FarAway
-    }
-
-    fn spawning_ray_passage(&self) -> RayPassage {
-        RayPassage::AnyAir
     }
 
     fn chunk_lod(
@@ -332,16 +322,30 @@ impl VoxelWorldConfig for LevelsWorld {
     }
 }
 
-/// A level-1 chunk two chunks from the camera at the origin.
+/// This level-1 chunk splits as the camera moves towards it from the origin.
 const COARSE: ChunkKey = ChunkKey {
     position: IVec3::new(2, -2, 0),
     lod_level: 1,
 };
+/// Both levels sample solid voxels just below the top face of [`COARSE`].
+const GROUND: IVec3 = IVec3::new(80, -1, 8);
+
+fn assert_ground(app: &mut App) {
+    assert_eq!(get_voxel::<LevelsWorld>(app, GROUND), WorldVoxel::Solid(1));
+}
+
+fn check_ground_for(app: &mut App, frames: usize) {
+    for _ in 0..frames {
+        app.update();
+        assert_ground(app);
+    }
+}
 
 #[test]
 fn a_split_and_a_merge_keep_the_old_level_while_the_new_chunks_wait_for_data() {
     let config = LevelsWorld {
         generator: ScriptedGenerator::new(floor),
+        strategy: ChunkSpawnStrategy::Close,
     };
     let generator = config.generator.clone();
     let mut app = app_of(config);
@@ -351,7 +355,7 @@ fn a_split_and_a_merge_keep_the_old_level_while_the_new_chunks_wait_for_data() {
         status(app, COARSE) == Some(ChunkStatus::Ready)
     });
 
-    // Into the coarse chunk, which then wants its children at level 0.
+    // Moving into the coarse chunk starts a split.
     let children: Vec<ChunkKey> = COARSE.children().collect();
     for &child in &children {
         generator.hold(child);
@@ -363,7 +367,7 @@ fn a_split_and_a_merge_keep_the_old_level_while_the_new_chunks_wait_for_data() {
     update_until(&mut app, "the children to spawn", |app| {
         children.iter().all(|&child| status(app, child).is_some())
     });
-    run(&mut app, 20);
+    check_ground_for(&mut app, 20);
     assert_eq!(status(&mut app, COARSE), Some(ChunkStatus::Ready));
     for &child in &children {
         assert_eq!(status(&mut app, child), Some(ChunkStatus::Pending));
@@ -375,13 +379,14 @@ fn a_split_and_a_merge_keep_the_old_level_while_the_new_chunks_wait_for_data() {
         status(app, COARSE).is_none()
     });
 
-    // Back to the origin, which wants the coarse chunk again in their place.
+    // The floor blocks the rays from the origin to the coarse chunk.
+    // The flood fill still requests the coarse chunk.
     generator.hold(COARSE);
     move_cameras::<LevelsWorld>(&mut app, Transform::from_xyz(10.0, 10.0, 10.0));
     update_until(&mut app, "the coarse chunk to spawn", |app| {
         status(app, COARSE).is_some()
     });
-    run(&mut app, 20);
+    check_ground_for(&mut app, 20);
     assert_eq!(status(&mut app, COARSE), Some(ChunkStatus::Pending));
     for &child in &children {
         assert_eq!(status(&mut app, child), Some(ChunkStatus::Ready));
@@ -389,5 +394,68 @@ fn a_split_and_a_merge_keep_the_old_level_while_the_new_chunks_wait_for_data() {
     generator.release(COARSE);
     update_until(&mut app, "the children to be gone", |app| {
         children.iter().all(|&child| status(app, child).is_none())
+    });
+}
+
+#[test]
+fn a_pan_keeps_the_surface_in_view_while_its_replacement_waits_for_data() {
+    use bevy::camera::{CameraProjection, RenderTargetInfo};
+
+    let generator = ScriptedGenerator::new(|p| {
+        if (-8..0).contains(&p.y) {
+            WorldVoxel::Solid(1)
+        } else {
+            WorldVoxel::Air
+        }
+    });
+    let fine = ChunkKey::containing(GROUND, 0);
+    generator.release_all();
+    generator.hold(fine);
+    let mut app = App::new();
+    app.add_plugins((test_plugins(), VoxelWorldPlugin::<LevelsWorld>::minimal()))
+        .insert_resource(LevelsWorld {
+            generator: generator.clone(),
+            strategy: ChunkSpawnStrategy::CloseAndInView,
+        });
+
+    // The view cuts a strip through the slab between the centre and the
+    // corners of the chunk. The far plane lies half a voxel below the surface.
+    let mut projection = OrthographicProjection {
+        far: 16.5,
+        ..OrthographicProjection::default_3d()
+    };
+    projection.update(192.0, 8.0);
+    let mut camera = Camera::default();
+    camera.computed.clip_from_view = projection.get_clip_from_view();
+    camera.computed.target_info = Some(RenderTargetInfo {
+        physical_size: UVec2::new(192, 8),
+        ..default()
+    });
+    app.world_mut()
+        .spawn((camera, VoxelWorldCamera::<LevelsWorld>::default()));
+    let pan = |app: &mut App, x| {
+        move_cameras::<LevelsWorld>(
+            app,
+            Transform::from_xyz(x, 16.0, 8.0).looking_to(Vec3::NEG_Y, Vec3::NEG_Z),
+        );
+    };
+    pan(&mut app, 16.0);
+    update_until(&mut app, "the slab to be published", |app| {
+        chunk_status_of::<LevelsWorld>(app, COARSE) == Some(ChunkStatus::Ready)
+    });
+
+    // The camera reverses direction twice while the split waits for data.
+    for x in [48.0, 16.0, 48.0] {
+        pan(&mut app, x);
+        check_ground_for(&mut app, 2);
+    }
+    assert_eq!(
+        chunk_status_of::<LevelsWorld>(&mut app, fine),
+        Some(ChunkStatus::Pending)
+    );
+    generator.release(fine);
+    update_until(&mut app, "the split to finish", |app| {
+        assert_ground(app);
+        chunk_status_of::<LevelsWorld>(app, COARSE).is_none()
     });
 }

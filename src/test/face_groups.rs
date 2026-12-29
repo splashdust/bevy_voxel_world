@@ -403,11 +403,11 @@ fn chunks_of_one_cutout_material_throughout_share_one_mesh_handle() {
         meshes.insert(app.world().get::<Mesh3d>(children[0]).unwrap().0.clone());
     }
     assert_eq!(meshes.len(), 1);
-    // Every face shows and looks the same, so each of the 32 layers along
-    // each of the 6 directions merges into one quad of 4 vertices.
+    // Each layer merges into one rectangle. All four edges lie on chunk
+    // boundaries, with a vertex at every voxel.
     let handle = meshes.into_iter().next().unwrap();
     let mesh = app.world().resource::<Assets<Mesh>>().get(&handle).unwrap();
-    assert_eq!(mesh.count_vertices(), 6 * 32 * 4);
+    assert_eq!(mesh.count_vertices(), 6 * 32 * 4 * 32);
 }
 
 #[test]

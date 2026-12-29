@@ -421,9 +421,12 @@ fn the_default_generator_gives_unset_voxels_and_no_fill_hints() {
 }
 
 #[test]
-fn a_world_with_only_an_inactive_camera_starts_with_an_empty_reach() {
+fn an_inactive_camera_gives_the_generator_a_streaming_reach() {
     let mut app = App::new();
     app.add_plugins((test_plugins(), VoxelWorldPlugin::<ReachWorld>::minimal()));
+    app.update();
+    assert_eq!(reach_generator(&app).last_reach().unwrap().bounds(), None);
+
     app.world_mut().spawn((
         Camera {
             is_active: false,
@@ -434,5 +437,7 @@ fn a_world_with_only_an_inactive_camera_starts_with_an_empty_reach() {
     ));
     app.update();
     let reach = reach_generator(&app).last_reach().unwrap();
-    assert_eq!(reach.bounds(), None);
+    let origin = VoxelRange::of_chunk(ChunkKey::new(IVec3::ZERO, 0));
+    assert_eq!(reach.finest_level_in(origin), Some(0));
+    assert!(reach.still_reaches(origin, 0));
 }

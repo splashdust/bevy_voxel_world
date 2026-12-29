@@ -497,26 +497,26 @@ impl ChunkMeshes {
     }
 }
 
-/// Meshes the chunk of `input` with the built-in mesher, putting each face in
-/// the mesh of the face group its material names.
+/// Builds a mesh for each face group in the chunk.
 ///
-/// The faces that show are the ones [`MeshingMaterials::face_shows`] shows.
-/// Faces next to each other merge into one quad where they look the same. The
-/// faces of a blended material never merge, so that the crate can sort them
-/// one voxel side at a time.
+/// [`MeshingMaterials::face_shows`] decides which faces appear. Adjacent
+/// faces that look the same merge into rectangles. Blended faces stay
+/// separate so the renderer can sort them one voxel side at a time.
 ///
-/// The returned meshes always hold a mesh for the opaque group, which may have
-/// no vertices. The other groups have a mesh only where the chunk has faces
-/// in them.
+/// A rectangle can have more than two triangles. Its edges have vertices
+/// wherever they meet the corners of other faces. At chunk boundaries,
+/// vertices at every voxel keep neighbouring meshes of the same resolution
+/// aligned even when only one chunk changes.
 ///
-/// The voxels are resampled to the nearest voxel when `input.mesh_shape`
-/// differs from `input.data_shape`. The built-in mesher meshes at most a
-/// padded 64 voxels along each axis, and resamples a larger mesh shape down to
-/// 64. A world that needs a finer mesh needs a mesher of its own.
+/// The opaque group always has a mesh, even when empty. Other groups have
+/// a mesh only where the chunk has faces in that group.
 ///
-/// The texture coordinates advance by `1 << input.lod_level` per voxel, so a
-/// texture covers one level-0 voxel at every level once the crate scales the
-/// mesh up to the extent of the chunk.
+/// The mesher samples the nearest voxel when `input.mesh_shape` differs
+/// from `input.data_shape`. It caps each padded mesh dimension at 64 voxels.
+/// Finer meshes require a custom mesher.
+///
+/// Texture coordinates advance by `1 << input.lod_level` per voxel. Each
+/// texture tile covers one level-0 voxel at every level.
 pub fn generate_chunk_mesh<I: Copy + Eq + Hash>(input: &MeshingInput<I>) -> ChunkMeshes {
     let mesh_shape = input.mesh_shape.min(UVec3::splat(MAX_BINARY_MESH_EXTENT));
     let shape = RuntimeShape::<u32, 3>::new(mesh_shape.to_array());
@@ -562,9 +562,8 @@ struct FaceDirection {
     axes: [usize; 3],
     /// Whether the face looks towards the positive end of its normal axis.
     positive: bool,
-    /// Whether the corners, in their order, go round counter-clockwise when
-    /// seen from in front of the face. The triangles then use the corners in
-    /// the order 0, 1, 2 and 1, 3, 2.
+    /// Corners 0, 1 and 2 wind counter-clockwise from the front when this
+    /// flag is set.
     counter_clockwise: bool,
     /// Whether the texture runs against u. The texture always runs against v,
     /// so that it stands upright on the side faces.
@@ -649,6 +648,100 @@ struct Quad {
     minimum: [u32; 3],
     width: u32,
     height: u32,
+}
+
+impl Quad {
+    /// Returns the corner with the least u and v on the padded grid.
+    fn first_corner(&self, face: &FaceDirection) -> [u32; 3] {
+        let normal = face.axes[0];
+        let mut first = self.minimum;
+        first[normal] += u32::from(face.positive);
+        first
+    }
+}
+
+/// Marks the corners of all face groups on one grid.
+///
+/// A long edge must meet every shorter edge at a shared vertex. Otherwise
+/// rasterisation can round the edges apart and leave a gap between them.
+struct CornerGrid {
+    shape: [u32; 3],
+    /// Each stride counts the bits between neighbours along one axis.
+    strides: [usize; 3],
+    columns: Vec<u64>,
+}
+
+impl CornerGrid {
+    /// Reuses the opacity columns once the mesher has merged all faces.
+    fn new(shape: [u32; 3], mut columns: Vec<u64>) -> Self {
+        columns.fill(0);
+        Self {
+            shape,
+            strides: [64, 64 * shape[0] as usize, 1],
+            columns,
+        }
+    }
+
+    fn bit_index(&self, [x, y, z]: [u32; 3]) -> usize {
+        x as usize * self.strides[0] + y as usize * self.strides[1] + z as usize
+    }
+
+    fn record(&mut self, quad: &Quad, face: &FaceDirection) {
+        let [_, u, v] = face.axes;
+        let first = self.bit_index(quad.first_corner(face));
+        let width = self.strides[u] * quad.width as usize;
+        let height = self.strides[v] * quad.height as usize;
+        for bit in [first, first + width, first + height, first + width + height] {
+            self.columns[bit / 64] |= 1 << (bit % 64);
+        }
+    }
+
+    /// Returns the cuts on the two sides of each half of a rectangle.
+    fn cuts(&self, quad: &Quad, face: &FaceDirection) -> [[u64; 2]; 2] {
+        let [_, u, v] = face.axes;
+        let first = quad.first_corner(face);
+        let mut across_u = first;
+        let mut across_v = first;
+        across_u[u] += quad.width;
+        across_v[v] += quad.height;
+        [
+            [
+                self.along(first, u, quad.width),
+                self.along(first, v, quad.height),
+            ],
+            [
+                self.along(across_v, u, quad.width),
+                self.along(across_u, v, quad.height),
+            ],
+        ]
+    }
+
+    /// Returns the corners strictly between the endpoints of an edge.
+    fn along(&self, start: [u32; 3], axis: usize, length: u32) -> u64 {
+        if length == 1 {
+            return 0;
+        }
+        let lo = start[axis];
+        let hi = lo + length;
+        let interior = (1u64 << hi) - (2u64 << lo);
+        // Neighbours mesh independently. Both sides of a chunk boundary
+        // need a vertex at every voxel even when one side is completely flat.
+        let border = |i: usize| start[i] == 1 || start[i] == self.shape[i] - 1;
+        if border((axis + 1) % 3) || border((axis + 2) % 3) {
+            return interior;
+        }
+        let mut bit = self.bit_index(start);
+        // A z edge lies entirely within one column.
+        if axis == 2 {
+            return self.columns[bit / 64] & interior;
+        }
+        let mut cuts = 0;
+        for at in lo + 1..hi {
+            bit += self.strides[axis];
+            cuts |= ((self.columns[bit / 64] >> (bit % 64)) & 1) << at;
+        }
+        cuts
+    }
 }
 
 /// The column bit sets of the translucent voxels of a chunk, kept only in a
@@ -744,7 +837,9 @@ pub(crate) fn binary_chunk_mesh<I: Copy + Eq + Hash>(
     let [size_x, size_y, size_z] = extents;
     // Faces are made only for the voxels inside the padding.
     if size_x < 3 || size_y < 3 || size_z < 3 {
-        return MeshBuffers::new(0, shape, texture_scale).into_mesh().into();
+        return MeshBuffers::new(0, 0, shape, texture_scale)
+            .into_mesh()
+            .into();
     }
     let layer_size = size_x * size_y;
 
@@ -986,7 +1081,7 @@ pub(crate) fn binary_chunk_mesh<I: Copy + Eq + Hash>(
     }
 
     let strides = [1, size_x, layer_size];
-    let row_length = MAX_BINARY_MESH_EXTENT as usize;
+    let row_length = size_x.max(size_y).max(size_z);
     // How the face at u and v of a layer looks, stored at u + v * row_length.
     let unset = FaceLook {
         casters_around: 0,
@@ -1139,28 +1234,49 @@ pub(crate) fn binary_chunk_mesh<I: Copy + Eq + Hash>(
     }
 
     let faces = FaceNumbers::of_chunk(voxel_size_from_shape(shape));
-    // A world whose blended materials draw apart has a group for each of
-    // them, so the list of groups grows with the blended materials it
-    // declares.
-    let mut quad_counts = vec![0; FaceGroup::MULTIPLIED.index() + 1];
-    for (_, _, look, _) in &quads {
-        let at = look.group.index();
-        if at >= quad_counts.len() {
-            quad_counts.resize(at + 1, 0);
-        }
-        quad_counts[at] += 1;
+    let mut corners = CornerGrid::new(shape.as_array(), opaque);
+    for (face, quad, _, _) in &quads {
+        corners.record(quad, faces[*face].direction);
     }
-    // The opaque group always has a mesh, the others only where they have
-    // quads.
-    let mut buffers: Vec<Option<MeshBuffers>> = quad_counts
-        .iter()
+
+    // Count the extra vertices before allocating the attribute buffers.
+    // Only merged rectangles can have an interior vertex on an edge.
+    let mut sizes = vec![(0, 0); FaceGroup::MULTIPLIED.index() + 1];
+    let mut cuts = Vec::new();
+    for (face, quad, look, _) in &quads {
+        let at = look.group.index();
+        if at >= sizes.len() {
+            sizes.resize(at + 1, (0, 0));
+        }
+        let (count, extra) = &mut sizes[at];
+        *count += 1;
+        if quad.width > 1 || quad.height > 1 {
+            let edges = corners.cuts(quad, faces[*face].direction);
+            *extra += edges
+                .iter()
+                .flatten()
+                .map(|bits| bits.count_ones() as usize)
+                .sum::<usize>();
+            cuts.push(edges);
+        }
+    }
+    // The mesh buffers can reuse the space that held the face masks and corners.
+    drop((corners, looks, face_rows, back_rows, translucent, drops));
+    let mut buffers: Vec<Option<MeshBuffers>> = sizes
+        .into_iter()
         .enumerate()
-        .map(|(group, &count)| {
+        .map(|(group, (count, extra))| {
             (group == FaceGroup::OPAQUE.index() || count > 0)
-                .then(|| MeshBuffers::new(count, shape, texture_scale))
+                .then(|| MeshBuffers::new(count, extra, shape, texture_scale))
         })
         .collect();
+    let mut cuts = cuts.into_iter();
     for (face, quad, look, back) in quads {
+        let edges = if quad.width > 1 || quad.height > 1 {
+            cuts.next().unwrap()
+        } else {
+            [[0; 2]; 2]
+        };
         let (mut material_type, slot) = match look.voxel {
             WorldVoxel::Solid(mt) => (texture_index_mapper(mt), material_slots.slot(mt)),
             _ => ([0, 0, 0], 0),
@@ -1185,7 +1301,14 @@ pub(crate) fn binary_chunk_mesh<I: Copy + Eq + Hash>(
             casts(6),
         ]);
         if let Some(buffers) = &mut buffers[look.group.index()] {
-            buffers.push_quad(&faces[face], &quad, ao, material_type, slot, look.trim);
+            buffers.push_quad(
+                &faces[face],
+                &quad,
+                ao.map(|ao| pack_slot_and_ao(slot, ao)),
+                material_type,
+                look.trim,
+                edges,
+            );
         }
     }
     let mut meshes = ChunkMeshes::default();
@@ -1261,14 +1384,19 @@ struct MeshBuffers {
 }
 
 impl MeshBuffers {
-    /// Buffers with room for `quad_count` quads of a chunk with the padded
-    /// `shape`, whose texture coordinates advance by `texture_scale` per voxel.
-    fn new(quad_count: usize, shape: &RuntimeShape<u32, 3>, texture_scale: f32) -> Self {
-        let vertex_count = quad_count * 4;
+    /// Allocates room for the rectangles and their extra edge vertices.
+    /// Each extra vertex splits one triangle in two.
+    fn new(
+        quad_count: usize,
+        extra: usize,
+        shape: &RuntimeShape<u32, 3>,
+        texture_scale: f32,
+    ) -> Self {
+        let vertex_count = quad_count * 4 + extra;
         Self {
             voxel_size: voxel_size_from_shape(shape),
             texture_scale,
-            indices: Vec::with_capacity(quad_count * 6),
+            indices: Vec::with_capacity(quad_count * 6 + extra * 3),
             positions: Vec::with_capacity(vertex_count),
             normals: Vec::with_capacity(vertex_count),
             tex_coords: Vec::with_capacity(vertex_count),
@@ -1277,49 +1405,38 @@ impl MeshBuffers {
         }
     }
 
-    /// Adds `quad`, facing the direction of `face`, with the ambient occlusion
-    /// levels `ao` at its corners, the texture indices `material_type` and the
-    /// material slot `slot`.
+    /// Converts a grid coordinate to a mesh coordinate. Corners and edge
+    /// vertices must round identically wherever two faces meet.
+    fn coordinate(&self, axis: usize, at: u32) -> f32 {
+        self.voxel_size[axis] * (at as f32 - 1.0) + 1.0
+    }
+
+    /// Adds the corners of a rectangle before any vertices along its edges.
     fn push_quad(
         &mut self,
         face: &FaceNumbers,
         quad: &Quad,
-        ao: [u32; 4],
+        packed: [u32; 4],
         material_type: [u32; 3],
-        slot: u32,
         trim: [u16; 2],
+        cuts: [[u64; 2]; 2],
     ) {
         let direction = face.direction;
         let [normal_axis, u_axis, v_axis] = direction.axes;
-        let start = self.positions.len() as u32;
-        self.indices
-            .extend_from_slice(&if direction.counter_clockwise {
-                [start, start + 1, start + 2, start + 1, start + 3, start + 2]
-            } else {
-                [start, start + 2, start + 1, start + 1, start + 2, start + 3]
-            });
-
-        // A face of the positive direction lies on the far side of its voxel.
-        let mut first = quad.minimum;
-        first[normal_axis] += direction.positive as u32;
+        let first = quad.first_corner(direction);
         let [top, bottom] = trim.map(|n| f32::from(n) / self.texture_scale);
-        let corner_offsets = [(0, 0), (1, 0), (0, 1), (1, 1)];
+        let mut low = std::array::from_fn(|axis| self.coordinate(axis, first[axis]));
+        let mut high = low;
+        high[v_axis] = self.coordinate(v_axis, first[v_axis] + quad.height);
+        low[1] += if normal_axis == 1 { -top } else { bottom };
+        high[1] -= top;
+        let u_end = self.coordinate(u_axis, first[u_axis] + quad.width);
+        let at_end = |mut position: [f32; 3]| {
+            position[u_axis] = u_end;
+            position
+        };
         self.positions
-            .extend(corner_offsets.map(|(along_u, along_v)| {
-                let mut corner = first;
-                corner[u_axis] += along_u * quad.width;
-                corner[v_axis] += along_v * quad.height;
-                // The first voxel inside the padding starts at 1.
-                let mut position = std::array::from_fn(|axis| {
-                    self.voxel_size[axis] * (corner[axis] as f32 - 1.0) + 1.0
-                });
-                position[1] += if normal_axis == 1 || along_v == 1 {
-                    -top
-                } else {
-                    bottom
-                };
-                position
-            }));
+            .extend_from_slice(&[low, at_end(low), high, at_end(high)]);
 
         self.normals.extend([face.normal; 4]);
 
@@ -1354,8 +1471,94 @@ impl MeshBuffers {
 
         self.material_types
             .extend(std::iter::repeat_n(material_type, 4));
-        self.slots_and_ao
-            .extend(ao.map(|ao| pack_slot_and_ao(slot, ao)));
+        self.slots_and_ao.extend(packed);
+        if cuts == [[0; 2]; 2] {
+            let start = self.positions.len() as u32 - 4;
+            self.indices
+                .extend_from_slice(&if direction.counter_clockwise {
+                    [start, start + 1, start + 2, start + 1, start + 3, start + 2]
+                } else {
+                    [start, start + 2, start + 1, start + 1, start + 2, start + 3]
+                });
+        } else {
+            self.triangulate(direction, quad, cuts);
+        }
+    }
+
+    /// Triangulates each half of a rectangle from the diagonal outwards.
+    ///
+    /// The diagonal runs from corner 1 to corner 2. Each step moves one end
+    /// towards the opposite corner along a side of the rectangle. Alternating
+    /// sides avoids a fan of thin triangles when both sides have many cuts.
+    fn triangulate(&mut self, face: &FaceDirection, quad: &Quad, cuts: [[u64; 2]; 2]) {
+        let start = self.positions.len() as u32 - 4;
+        let [_, u, v] = face.axes;
+        let triangle = |a, b, c| {
+            if face.counter_clockwise {
+                [a, b, c]
+            } else {
+                [a, c, b]
+            }
+        };
+        for ((origin, ends), mut cuts) in [(0, [1, 2]), (3, [2, 1])].into_iter().zip(cuts)
+        {
+            let centre = start + origin as u32;
+            let mut edge = ends.map(|i| start + i as u32);
+            while cuts != [0, 0] {
+                for side in 0..2 {
+                    let bits = cuts[side];
+                    if bits == 0 {
+                        continue;
+                    }
+                    let at = if origin == 0 {
+                        63 - bits.leading_zeros()
+                    } else {
+                        bits.trailing_zeros()
+                    };
+                    cuts[side] ^= 1 << at;
+                    let axis = [u, v][side];
+                    let end = ends[side];
+                    let length = [quad.width, quad.height][side];
+                    let from = quad.minimum[axis] + if origin == 0 { 0 } else { length };
+                    let fraction = at.abs_diff(from) as f32 / length as f32;
+                    let next =
+                        self.edge_vertex(centre, start + end as u32, axis, at, fraction);
+                    self.indices.extend(triangle(edge[0], edge[1], next));
+                    edge[side] = next;
+                }
+            }
+            let [a, b] = edge;
+            self.indices.extend(if origin == 0 {
+                triangle(centre, a, b)
+            } else {
+                triangle(b, centre, a)
+            });
+        }
+    }
+
+    /// Adds a vertex on a merged edge at grid coordinate `at`.
+    fn edge_vertex(
+        &mut self,
+        from: u32,
+        to: u32,
+        axis: usize,
+        at: u32,
+        fraction: f32,
+    ) -> u32 {
+        let (from, to) = (from as usize, to as usize);
+        let index = self.positions.len() as u32;
+        let mut position = self.positions[from];
+        position[axis] = self.coordinate(axis, at);
+        self.positions.push(position);
+        let uv =
+            Vec2::from(self.tex_coords[from]).lerp(self.tex_coords[to].into(), fraction);
+        self.tex_coords.push(uv.to_array());
+        self.normals.push(self.normals[from]);
+        self.material_types.push(self.material_types[from]);
+        // Ambient occlusion is constant along any axis the mesher merged.
+        debug_assert_eq!(self.slots_and_ao[from], self.slots_and_ao[to]);
+        self.slots_and_ao.push(self.slots_and_ao[from]);
+        index
     }
 
     fn into_mesh(self) -> Mesh {

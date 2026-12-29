@@ -570,32 +570,29 @@ fn a_startup_system_reads_a_config_inserted_after_the_plugin() {
 }
 
 #[test]
-fn an_inactive_camera_streams_no_chunks_until_it_is_active() {
+fn chunks_follow_an_inactive_voxel_world_camera() {
     let mut app = App::new();
     app.add_plugins((test_plugins(), VoxelWorldPlugin::<DefaultWorld>::minimal()));
-    let transform = Transform::from_xyz(10.0, 10.0, 10.0).looking_at(Vec3::ZERO, Vec3::Y);
-    let camera = app
-        .world_mut()
-        .spawn((
-            Camera {
-                is_active: false,
-                ..default()
-            },
-            Camera3d::default(),
-            transform,
-            GlobalTransform::from(transform),
-            VoxelWorldCamera::<DefaultWorld>::default(),
-        ))
-        .id();
+    // As in multiple_cameras, the viewing camera has no VoxelWorldCamera.
+    app.world_mut().spawn(Camera3d::default());
+    app.world_mut().spawn((
+        Camera3d::default(),
+        Camera {
+            is_active: false,
+            ..default()
+        },
+        VoxelWorldCamera::<DefaultWorld>::default(),
+    ));
 
-    for _ in 0..5 {
+    for position in [IVec3::new(32, 0, 0), IVec3::new(64, 0, 0)] {
+        move_cameras::<DefaultWorld>(
+            &mut app,
+            Transform::from_translation(position.as_vec3() * CHUNK_SIZE_F),
+        );
         app.update();
+        assert!(chunk_status::<DefaultWorld>(&mut app, position).is_some());
+        assert!(chunk_status::<DefaultWorld>(&mut app, IVec3::ZERO).is_none());
     }
-    assert!(chunk_status::<DefaultWorld>(&mut app, IVec3::ZERO).is_none());
-
-    app.world_mut().get_mut::<Camera>(camera).unwrap().is_active = true;
-    app.update();
-    assert!(chunk_status::<DefaultWorld>(&mut app, IVec3::ZERO).is_some());
 }
 
 #[derive(Resource, Default)]

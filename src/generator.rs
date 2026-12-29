@@ -28,8 +28,8 @@ use bevy::prelude::*;
 use crate::chunk::ChunkKey;
 use crate::chunk_lifecycle::{ChunkIndex, ChunkRequests};
 use crate::configuration::{FillHint, VoxelWorldConfig};
+use crate::streaming_policy::CameraPosition;
 pub use crate::streaming_policy::StreamingReach;
-use crate::streaming_policy::{CameraPosition, CameraSnapshot};
 use crate::voxel::WorldVoxel;
 use crate::voxel_edits::EditedBox;
 use crate::voxel_world::ConfigCopy;
@@ -900,11 +900,7 @@ impl<C: VoxelWorldConfig> WorldGenerator<C> {
             Res<crate::light::relight::LightWork<C>>,
         >,
     ) {
-        let snapshots: Vec<_> = cameras
-            .iter()
-            .filter(|(camera, _)| camera.is_active)
-            .map(|(camera, transform)| CameraSnapshot::of(camera, transform))
-            .collect();
+        let snapshots = cameras.snapshots();
         let positions: Vec<_> = snapshots.iter().map(CameraPosition::from).collect();
 
         #[allow(unused_mut)]

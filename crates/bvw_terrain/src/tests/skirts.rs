@@ -222,10 +222,9 @@ fn stream<const LEVEL: u8, const FILE: bool, const WATER: bool>(
     (meshed, config.binds.load(Ordering::Relaxed) - landed)
 }
 
-/// The quads of `mesh` facing along `axis`, toward its positive end when
-/// `positive`: for each, its plane's coordinate and its extent along the
-/// other two axes, in the padded voxels' coordinates.
-fn quads(mesh: &Mesh, axis: usize, positive: bool) -> Vec<(f32, [[f32; 2]; 2])> {
+/// Returns the plane and extent of each water face in the given direction.
+/// Blended faces stay separate, with four vertices per voxel side.
+fn water_quads(mesh: &Mesh, axis: usize, positive: bool) -> Vec<(f32, [[f32; 2]; 2])> {
     let Some(VertexAttributeValues::Float32x3(positions)) =
         mesh.attribute(Mesh::ATTRIBUTE_POSITION)
     else {
@@ -261,8 +260,8 @@ fn quads(mesh: &Mesh, axis: usize, positive: bool) -> Vec<(f32, [[f32; 2]; 2])> 
         .collect()
 }
 
-/// Checks every solid voxel on the border of each chunk of `meshed` has an
-/// outer face there, and returns how many it checked.
+/// Checks that an outward triangle covers the centre of each solid border
+/// face. Returns the number of faces checked.
 fn check_borders(meshed: &[Meshed], water: bool) -> usize {
     let mut checked = 0;
     for chunk in meshed {
@@ -273,10 +272,18 @@ fn check_borders(meshed: &[Meshed], water: bool) -> usize {
         };
         for axis in 0..3 {
             for positive in [false, true] {
-                let faces = quads(&chunk.mesh, axis, positive);
                 let layer = if positive { edge } else { 1 };
                 let plane = if positive { (edge + 1) as f32 } else { 1.0 };
                 let others = [(axis + 1) % 3, (axis + 2) % 3];
+                let outward = if positive { 1.0 } else { -1.0 };
+                let faces: Vec<_> = chunk
+                    .mesh
+                    .triangles()
+                    .unwrap()
+                    .map(|triangle| triangle.vertices)
+                    .filter(|points| points.iter().all(|p| p[axis] == plane))
+                    .filter(|&[a, b, c]| (b - a).cross(c - a)[axis] * outward > 0.0)
+                    .collect();
                 for a in 1..=edge {
                     for b in 1..=edge {
                         let mut p = [0; 3];
@@ -296,12 +303,13 @@ fn check_borders(meshed: &[Meshed], water: bool) -> usize {
                             continue;
                         }
                         checked += 1;
-                        let centre = [a as f32 + 0.5, b as f32 + 0.5];
-                        let shown = faces.iter().any(|(at, span)| {
-                            *at == plane
-                                && (0..2).all(|i| {
-                                    span[i][0] <= centre[i] && centre[i] <= span[i][1]
-                                })
+                        let mut centre = UVec3::from_array(p).as_vec3() + 0.5;
+                        centre[axis] = plane;
+                        // A centre on a shared edge belongs to both triangles.
+                        let shown = faces.iter().any(|&[a, b, c]| {
+                            [(a, b), (b, c), (c, a)].into_iter().all(|(from, to)| {
+                                (to - from).cross(centre - from)[axis] * outward >= 0.0
+                            })
                         });
                         assert!(
                             shown,
@@ -395,7 +403,7 @@ fn water_stays_water_in_the_padding_and_draws_no_wall_across_a_border() {
             };
             for axis in 0..3 {
                 for positive in [false, true] {
-                    let faces = quads(mesh, axis, positive);
+                    let faces = water_quads(mesh, axis, positive);
                     let layer = if positive { edge } else { 1 };
                     let plane = if positive { (edge + 1) as f32 } else { 1.0 };
                     let others = [(axis + 1) % 3, (axis + 2) % 3];
@@ -461,7 +469,7 @@ fn flat_sea_lod_join() {
         let mut tops = 0;
         for chunk in meshes {
             let Some(water) = chunk.water else { continue };
-            for (at, _) in quads(&water, 1, true) {
+            for (at, _) in water_quads(&water, 1, true) {
                 let y = chunk.key.min_voxel().y as f32 + (at - 1.) * (1 << LEVEL) as f32;
                 assert_eq!(y, expected, "sea {sea}, chunk {:?}", chunk.key);
                 tops += 1;
