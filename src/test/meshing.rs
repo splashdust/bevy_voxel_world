@@ -157,7 +157,7 @@ impl MeshQuad {
     }
 }
 
-/// The quads of `mesh`, a chunk mesh of the padded `shape`.
+/// Checks the triangles of each rectangle and returns its original corners.
 fn mesh_quads(mesh: &Mesh, shape: UVec3) -> Vec<MeshQuad> {
     let (
         Some(VertexAttributeValues::Float32x3(positions)),
@@ -177,33 +177,86 @@ fn mesh_quads(mesh: &Mesh, shape: UVec3) -> Vec<MeshQuad> {
     else {
         panic!("unexpected chunk mesh layout");
     };
-    assert_eq!(positions.len() * 6, indices.len() * 4);
     let voxel_size = CHUNK_SIZE_F / (shape - 2).max(UVec3::ONE).as_vec3();
-
-    indices
-        .as_chunks::<6>()
-        .0
-        .iter()
-        .map(|quad_indices| {
-            let first = *quad_indices.iter().min().unwrap();
-            let vertex = |corner: usize| first as usize + corner;
-            MeshQuad {
-                indices: quad_indices.map(|index| index - first),
-                corners: std::array::from_fn(|corner| {
-                    let position = Vec3::from(positions[vertex(corner)]);
-                    ((position - 1.0) / voxel_size + 1.0).round().as_ivec3()
-                }),
-                normals: std::array::from_fn(|corner| {
-                    normals[vertex(corner)].map(f32::to_bits)
-                }),
-                tex_coords: std::array::from_fn(|corner| {
-                    Vec2::from(tex_coords[vertex(corner)])
-                }),
-                materials: std::array::from_fn(|corner| materials[vertex(corner)]),
-                packed: std::array::from_fn(|corner| packed[vertex(corner)]),
+    let (mut triangles, remainder) = indices.as_chunks::<3>();
+    assert!(remainder.is_empty());
+    let mut quads = Vec::new();
+    let mut first = 0;
+    while !triangles.is_empty() {
+        // The last triangle of the second half reaches corner 3.
+        let count = triangles
+            .iter()
+            .position(|t| t.contains(&(first as u32 + 3)))
+            .unwrap()
+            + 1;
+        let (faces, rest) = triangles.split_at(count);
+        triangles = rest;
+        let end = first + count + 2;
+        let position = |i: usize| Vec3::from(positions[i]);
+        let uv = |i: usize| Vec2::from(tex_coords[i]);
+        let origin = position(first);
+        let u = position(first + 1) - origin;
+        let v = position(first + 2) - origin;
+        let normal = Vec3::from(normals[first]);
+        let mut area = 0.0;
+        let mut diagonal = 0;
+        for face in faces {
+            let [a, b, c] = face.map(|i| {
+                assert!((first..end).contains(&(i as usize)));
+                position(i as usize)
+            });
+            let twice = (b - a).cross(c - a).dot(normal);
+            assert!(twice > 0.0, "wrong winding or zero area at {a}, {b}, {c}");
+            area += twice * 0.5;
+            if face.contains(&(first as u32 + 1)) && face.contains(&(first as u32 + 2)) {
+                diagonal += 1;
             }
-        })
-        .collect()
+        }
+        assert_eq!(diagonal, 2);
+        let rectangle = u.cross(v).dot(normal);
+        assert!((area / rectangle.abs() - 1.0).abs() < 1e-5);
+        for i in first + 4..end {
+            let delta = position(i) - origin;
+            let a = delta.dot(u) / u.length_squared();
+            let b = delta.dot(v) / v.length_squared();
+            assert!((0.0..=1.0).contains(&a) && (0.0..=1.0).contains(&b));
+            assert!(a == 0.0 || a == 1.0 || b == 0.0 || b == 1.0);
+            assert_eq!(delta.dot(normal), 0.0);
+            let expected = uv(first)
+                + (uv(first + 1) - uv(first)) * a
+                + (uv(first + 2) - uv(first)) * b;
+            assert!(
+                uv(i).abs_diff_eq(expected, 1e-3),
+                "UV {:?} differs from {expected}",
+                uv(i)
+            );
+            assert_eq!(normals[i], normals[first]);
+            assert_eq!(materials[i], materials[first]);
+            let adjacent = first + usize::from(a == 1.0) + 2 * usize::from(b == 1.0);
+            assert_eq!(packed[i], packed[adjacent]);
+        }
+        quads.push(MeshQuad {
+            indices: if count == 2 {
+                std::array::from_fn(|i| faces[i / 3][i % 3] - first as u32)
+            } else if rectangle > 0.0 {
+                [0, 1, 2, 1, 3, 2]
+            } else {
+                [0, 2, 1, 1, 2, 3]
+            },
+            corners: std::array::from_fn(|i| {
+                ((position(first + i) - 1.0) / voxel_size + 1.0)
+                    .round()
+                    .as_ivec3()
+            }),
+            normals: std::array::from_fn(|i| normals[first + i].map(f32::to_bits)),
+            tex_coords: std::array::from_fn(|i| uv(first + i)),
+            materials: std::array::from_fn(|i| materials[first + i]),
+            packed: std::array::from_fn(|i| packed[first + i]),
+        });
+        first = end;
+    }
+    assert_eq!(first, positions.len());
+    quads
 }
 
 /// Voxels of a few solid boxes of random materials from `materials` on
@@ -568,6 +621,75 @@ fn covers_the_reference_faces(
     );
 }
 
+/// Meshes one chunk of a wall with an optional opening at the given voxel.
+fn wall(chunk_x: i32, opening: Option<IVec2>) -> Mesh {
+    let shape = UVec3::splat(PADDED_CHUNK_SIZE);
+    let grid = RuntimeShape::<u32, 3>::new(shape.to_array());
+    let voxels = (0..grid.size())
+        .map(|index| {
+            let [x, y, z] = grid.delinearize(index);
+            let xy = IVec2::new(32 * chunk_x + x as i32 - 1, y as i32 - 1);
+            if z == 12 && Some(xy) != opening {
+                WorldVoxel::Solid(2)
+            } else {
+                WorldVoxel::Air
+            }
+        })
+        .collect();
+    default_mesh(voxels, shape, shape, 0)
+}
+
+/// Checks that every corner on a triangle edge is an endpoint of that edge.
+fn assert_matching_edges(chunks: &[(&Mesh, i32)]) {
+    let mut corners = Vec::new();
+    let mut edges = Vec::new();
+    for &(mesh, chunk_x) in chunks {
+        let Some(VertexAttributeValues::Float32x3(positions)) =
+            mesh.attribute(Mesh::ATTRIBUTE_POSITION)
+        else {
+            panic!()
+        };
+        let offset = IVec3::X * (chunk_x * 32);
+        let point = |i: u32| Vec3::from(positions[i as usize]).as_ivec3() + offset;
+        let Some(Indices::U32(indices)) = mesh.indices() else {
+            panic!()
+        };
+        for triangle in indices.as_chunks::<3>().0 {
+            let [a, b, c] = triangle.map(point);
+            corners.extend([a, b, c]);
+            edges.extend([(a, b), (b, c), (c, a)]);
+        }
+    }
+    assert!(!edges.is_empty());
+    for (a, b) in edges {
+        let delta = b - a;
+        if delta.length_squared() <= 1 {
+            continue;
+        }
+        for &p in &corners {
+            let d = p - a;
+            assert!(
+                d.cross(delta) != IVec3::ZERO || d.dot(p - b) >= 0,
+                "{p} lies inside the edge from {a} to {b}"
+            );
+        }
+    }
+}
+
+#[test]
+fn short_edges_meet_long_edges_at_wall_openings() {
+    let mesh = wall(0, Some(IVec2::new(13, 16)));
+    assert_matching_edges(&[(&mesh, 0)]);
+    mesh_quads(&mesh, UVec3::splat(PADDED_CHUNK_SIZE));
+}
+
+#[test]
+fn editing_a_chunk_border_keeps_edges_aligned_with_the_existing_neighbour() {
+    let right = wall(1, None);
+    let left = wall(0, Some(IVec2::new(31, 30)));
+    assert_matching_edges(&[(&left, 0), (&right, 1)]);
+}
+
 #[test]
 fn flat_ground_meshes_as_one_quad() {
     let runtime_shape = RuntimeShape::<u32, 3>::new([PADDED_CHUNK_SIZE; 3]);
@@ -587,7 +709,9 @@ fn flat_ground_meshes_as_one_quad() {
         Arc::new(|_| [0; 3]),
     ));
 
-    assert_eq!(opaque_mesh(&meshes).count_vertices(), 4);
+    let mesh = opaque_mesh(&meshes);
+    assert_eq!(mesh_quads(mesh, shape).len(), 1);
+    assert_eq!(mesh.count_vertices(), 4 * 32);
 }
 
 /// A vertex of the built-in mesher carries its ambient occlusion and material
@@ -744,10 +868,10 @@ fn opaque_meshes_keep_every_byte() {
     assert_eq!(
         hashes,
         [
-            0x0ddc_f7f2_04e3_984b,
-            0x1ac2_3854_46c0_a4a9,
-            0xbb8b_4418_8ea6_92e8,
-            0x5775_e85b_bf7b_ecc7,
+            0xfff9_7206_f6b5_4414,
+            0x5602_20c4_c85f_f566,
+            0x146b_17da_cc1b_8492,
+            0x664d_4b5b_4a9e_5d44,
         ],
         "{hashes:x?}"
     );
