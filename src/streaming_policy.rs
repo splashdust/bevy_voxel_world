@@ -1,9 +1,9 @@
-///
-/// Streaming policy
-/// Decides, from the cameras and the chunks that exist, which chunks to spawn
-/// and which to retire, and at which LOD level. It reads no Bevy world state, so
-/// it can be tested with plain values.
-///
+//! Streaming policy
+//!
+//! This module decides which chunks to spawn or retire at each LOD level.
+//! The policy reads snapshots of the cameras and a lookup of the chunks.
+//! Tests can supply both without a Bevy world.
+
 use std::{collections::VecDeque, sync::Arc};
 
 use bevy::{
@@ -127,18 +127,20 @@ impl CameraSnapshot {
         }
     }
 
-    /// The ray from the near plane through a point of the viewport.
-    ///
-    /// `point` is in physical pixels from the viewport's top left corner.
-    /// Returns `None` while the camera has no render target.
+    /// Returns the ray through `point` in physical pixels from the top left
+    /// corner of the viewport. A camera without a render target has no rays.
     fn viewport_ray(&self, point: Vec2) -> Option<Ray3d> {
         if self.viewport_size.cmpeq(UVec2::ZERO).any() {
             return None;
         }
         let mut ndc = point / self.viewport_size.as_vec2() * 2.0 - Vec2::ONE;
         ndc.y = -ndc.y;
+        self.ray_at_ndc(ndc)
+    }
 
-        // Using EPSILON because an NDC with Z = 0 returns NaNs.
+    /// Returns the ray from the near plane at the given NDC coordinates.
+    fn ray_at_ndc(&self, ndc: Vec2) -> Option<Ray3d> {
+        // A perspective camera projects depth zero to infinity.
         let near = self.view_from_clip.project_point3a(ndc.extend(1.0).into());
         let far = self
             .view_from_clip
@@ -191,27 +193,39 @@ impl CameraSnapshot {
         )
     }
 
-    /// Whether the point is in view. `ndc_margin` widens the view on every side,
-    /// in NDC units.
-    fn sees_point(&self, point: Vec3, ndc_margin: f32) -> bool {
+    /// Returns the NDC coordinates of a point in view. `ndc_margin` widens
+    /// the view on every side in NDC units.
+    fn visible_ndc(&self, point: Vec3, ndc_margin: f32) -> Option<Vec3> {
         let limit = 1.0 + ndc_margin;
-        if let Some(ndc) = self.world_to_ndc(point) {
-            ndc.x >= -limit
-                && ndc.x <= limit
-                && ndc.y >= -limit
-                && ndc.y <= limit
-                && ndc.z >= -ndc_margin
-                && ndc.z <= 1.0 + ndc_margin
-        } else {
-            false
-        }
+        let ndc = self.world_to_ndc(point)?;
+        (ndc.x.abs() <= limit
+            && ndc.y.abs() <= limit
+            && ndc.z >= -ndc_margin
+            && ndc.z <= limit)
+            .then_some(ndc)
+    }
+
+    /// Returns a spawning ray to test visibility near `point`.
+    ///
+    /// An orthographic view can cut a strip between all the samples of a
+    /// chunk. The nearest point of the viewport then gives a ray through the
+    /// strip even when the sample lies past the far plane.
+    fn ray_towards(&self, point: Vec3) -> Option<Ray3d> {
+        let pixel = match self.view.projection {
+            ViewProjection::Perspective => self.visible_ndc(point, 0.0)?.truncate(),
+            ViewProjection::Orthographic { .. } => self
+                .world_to_ndc(point)?
+                .truncate()
+                .clamp(Vec2::NEG_ONE, Vec2::ONE),
+        };
+        self.ray_at_ndc(pixel)
     }
 }
 
 /// Returns the view frustum, in view space, of a camera whose projection is
 /// `clip_from_view`. Its planes bound the points whose NDC lie in view, with
 /// the view widened on every side by `ndc_margin` in NDC units, as
-/// [`CameraSnapshot::sees_point`] widens it.
+/// [`CameraSnapshot::visible_ndc`] widens it.
 ///
 /// Each plane is a sum of rows of `clip_from_view`. Bevy builds its own
 /// frustum, `ViewFrustum::from_clip_from_world`, from the same rows, but bounds
@@ -431,23 +445,46 @@ pub(crate) fn plan_for<C: VoxelWorldConfig>(
     let planner = Planner::new(config, generator, materials, cameras, lookup);
 
     plan.spawn = planner.chunks_to_spawn(wanted, points, flood, rng);
-    if planner.coarsest == 0 && lookup.coarsest_level() == 0 {
-        // Every chunk is at level 0 and level 0 is wanted everywhere, so only
-        // range and view retire chunks, and the per-chunk LOD checks are skipped.
+    let coarsest_existing = lookup.coarsest_level();
+    if planner.coarsest == 0 && coarsest_existing == 0 {
+        // Only range and view can retire chunks in a world with one level.
         for key in chunks {
             if planner.out_of_range_or_view(key) {
                 plan.retire.push(key);
             }
         }
     } else {
+        let mut replacements = match config.chunk_spawn_strategy() {
+            ChunkSpawnStrategy::Close => Replacements::Flood(flood),
+            ChunkSpawnStrategy::CloseAndInView => {
+                let mut spawning = HashSet::new();
+                for &key in &plan.spawn {
+                    spawning.insert(key);
+                    // A split can check a whole region before its children.
+                    for level in key.lod_level + 1..coarsest_existing {
+                        spawning.insert(ChunkKey::containing_chunk(key.position, level));
+                    }
+                }
+                Replacements::Rays(spawning)
+            }
+        };
         for key in chunks {
-            if planner.retires(key) {
+            if planner.retires(key, &mut replacements) {
                 plan.retire.push(key);
             }
         }
     }
 
     plan
+}
+
+/// Each spawning strategy handles missing replacements differently.
+enum Replacements<'a> {
+    /// A missing replacement can start the next flood fill.
+    Flood(&'a mut FloodMemory),
+    /// A spawning ray has already found a chunk in each of these extents.
+    /// The chunk lookup will see the new chunks only next frame.
+    Rays(HashSet<ChunkKey>),
 }
 
 /// Runs [`plan_for`] with the generator of `config` built afresh, for the
@@ -689,19 +726,16 @@ impl<'a, C: VoxelWorldConfig, L: ChunkLookup> Planner<'a, C, L> {
 
     // --- Retiring -----------------------------------------------------------
 
-    /// Whether an existing chunk retires this frame.
+    /// Returns whether an existing chunk retires this frame.
     ///
-    /// It retires when it is out of range or view. It also retires when a
-    /// different level is wanted at its position, but only once chunks at that
-    /// level cover its extent, so that no hole opens where it was.
-    fn retires(&self, key: ChunkKey) -> bool {
+    /// A chunk in range and in view waits for its replacements during a
+    /// split or merge. Otherwise a hole would open where the chunk was.
+    fn retires(&self, key: ChunkKey, replacements: &mut Replacements) -> bool {
         self.out_of_range_or_view(key)
-            || (!self.wants(key, Some(key.lod_level)) && self.covered(key))
+            || (!self.wants(key, Some(key.lod_level)) && self.covered(key, replacements))
     }
 
-    /// Whether an existing chunk is out of the range of every camera, with the
-    /// margin chunks get before they retire, or out of view and unprotected
-    /// under `FarAwayOrOutOfView` despawning.
+    /// Returns whether range or view alone lets the chunk retire.
     fn out_of_range_or_view(&self, key: ChunkKey) -> bool {
         if !self.in_range_of_any_camera(key, Range::Keep) {
             return true;
@@ -710,106 +744,105 @@ impl<'a, C: VoxelWorldConfig, L: ChunkLookup> Planner<'a, C, L> {
             && self.out_of_view_and_unprotected(key)
     }
 
-    /// Whether other chunks cover the chunk's extent, so it can retire.
+    /// Returns whether a replacement covers the extent of `key`.
     ///
-    /// The extent is covered by a published chunk above it that the policy
-    /// wants, or by published chunks below it wherever the policy wants a chunk
-    /// at all. A missing chunk whose fill hint is used instead of spawning it
-    /// counts as published, wanted or not.
-    ///
-    /// A published chunk above that the policy doesn't want doesn't count. It
-    /// is waiting to be replaced too, and may retire in the same frame, which
-    /// would leave a hole.
-    ///
-    /// A missing chunk that [`hidden`](Self::hidden) finds no camera can see
-    /// isn't waited for, above or below, since spawning rays may never reach it.
-    fn covered(&self, key: ChunkKey) -> bool {
+    /// A published chunk above `key` counts only if the policy wants it.
+    /// Another chunk waiting for a replacement could retire in the same frame.
+    /// A fill hint that stands for a missing chunk always covers its extent.
+    /// Otherwise the finer chunks must cover the extent between them.
+    fn covered(&self, key: ChunkKey, replacements: &mut Replacements) -> bool {
         for lod_level in key.lod_level + 1..=self.coarsest {
             let above = ChunkKey::containing_chunk(key.position, lod_level);
-            let wanted = || self.wants(above, Some(key.lod_level));
-            let stays = if self.lookup.occupancy(above) == Occupancy::Missing {
-                self.hint_stands_for(above) || (wanted() && self.hidden(above))
-            } else {
-                self.published_or_hinted(above) && wanted()
-            };
-            if stays {
+            let occupancy = self.lookup.occupancy(above);
+            if occupancy == Occupancy::Missing && self.hint_stands_for(above) {
                 return true;
+            }
+            if self.wants(above, Some(key.lod_level)) {
+                return match occupancy {
+                    Occupancy::Missing => self.skips_missing(above, replacements),
+                    _ => occupancy.is_published() && !self.lookup.is_retiring(above),
+                };
             }
         }
         key.lod_level > 0
             && key
                 .children()
-                .all(|child| self.covered_below(child, key.lod_level))
+                .all(|child| self.covered_below(child, key.lod_level, replacements))
     }
 
-    /// Whether the region of the chunk at `key` is covered by published or
-    /// hinted chunks at its level or finer, is hidden from every camera, or no
-    /// chunk is wanted there. `retiring` is the level of the chunk about to
-    /// retire, which still covers the region.
+    /// Returns whether `key` or finer chunks cover the part of `key` that
+    /// the cameras still need. The chunk at level `retiring` covers it now.
     ///
-    /// A hidden region is checked as a whole first, so that a large buried
-    /// region costs one check and not one per chunk in it.
-    fn covered_below(&self, key: ChunkKey, retiring: LodLevel) -> bool {
-        if self.published_or_hinted(key) || self.unwanted_region(key) {
+    /// A spawned chunk must publish even when it has a fill hint. A Retiring
+    /// chunk no longer counts because it will disappear next frame.
+    fn covered_below(
+        &self,
+        key: ChunkKey,
+        retiring: LodLevel,
+        replacements: &mut Replacements,
+    ) -> bool {
+        let occupancy = self.lookup.occupancy(key);
+        if occupancy.is_published() && !self.lookup.is_retiring(key) {
             return true;
         }
-        if self.lookup.occupancy(key) == Occupancy::Missing && self.hidden(key) {
+        if self.unwanted_region(key) {
+            return true;
+        }
+        let missing = occupancy == Occupancy::Missing;
+        if missing && self.hint_stands_for(key) {
             return true;
         }
         if key.lod_level == 0 || self.asked(key, Some(retiring)) >= key.lod_level {
-            return false;
+            return missing && self.skips_missing(key, replacements);
+        }
+        // A single visibility check can skip an entire buried region.
+        if missing
+            && matches!(replacements, Replacements::Rays(_))
+            && self.skips_missing(key, replacements)
+        {
+            return true;
         }
         key.children()
-            .all(|child| self.covered_below(child, retiring))
+            .all(|child| self.covered_below(child, retiring, replacements))
     }
 
-    /// Whether the chunk at `key` is published and staying, or missing with a
-    /// fill hint used in its place. A chunk that is spawned but not yet
-    /// published is waited for, even when it has a fill hint. A Retiring chunk
-    /// doesn't count, since it is about to be despawned.
-    fn published_or_hinted(&self, key: ChunkKey) -> bool {
-        match self.lookup.occupancy(key) {
-            Occupancy::Missing => self.hint_stands_for(key),
-            occupancy => occupancy.is_published() && !self.lookup.is_retiring(key),
+    /// Returns whether a missing replacement can be skipped.
+    ///
+    /// The flood fill stops at existing chunks. A change of view can put a
+    /// missing replacement behind them. The next flood fill starts at that
+    /// position too, subject to the usual level and spawn limits.
+    ///
+    /// With rays alone, a hidden chunk may never spawn. A ray that actually
+    /// found a replacement takes precedence over the samples in [`Self::hidden`].
+    fn skips_missing(&self, key: ChunkKey, replacements: &mut Replacements) -> bool {
+        match replacements {
+            Replacements::Flood(memory) => {
+                memory.seeds.push(key.position);
+                false
+            }
+            Replacements::Rays(spawning) => !spawning.contains(&key) && self.hidden(key),
         }
     }
 
-    /// Whether the chunks in front of the missing chunk at `key` hide it from
-    /// every camera.
+    /// Returns whether no camera can reach the missing chunk with a spawning ray.
     ///
-    /// A spawning ray stops at an opaque chunk, and at a chunk whose air and
-    /// translucent voxels don't lead on to the face it is heading for. So the
-    /// ray may never reach a chunk behind those. The check follows the same
-    /// rule along lines from each camera to the centre and the corners of the
-    /// chunk, through [`blocked_before`](Self::blocked_before), each from where
-    /// a spawning ray through the point starts: the eye of a perspective
-    /// camera, or the back of the view box of an orthographic camera. It leaves
-    /// out the lines out of view of the camera when only chunks in view are
-    /// spawned, since no ray goes there.
-    ///
-    /// Any line that gets through means rays can reach the chunk, so it spawns
-    /// and is waited for. Lines between those points aren't checked, so a gap
-    /// that no line passes through can go unnoticed. The chunk then counts as
-    /// hidden until a ray through the gap finds it, which is like any other
-    /// missing chunk coming into view.
-    ///
-    /// The check has to stop every line that a spawning ray along it stops at.
-    /// A line that gets through where rays can't makes a coarse chunk wait for
-    /// a finer chunk that never spawns, so the coarse chunk never retires.
-    ///
-    /// Chunks in the protected radius of a camera always spawn, so they are
-    /// never hidden.
+    /// The centre and corners sample the chunk. A narrow opening between
+    /// samples can go unnoticed until a spawning ray finds it. Only rays
+    /// that enter the chunk within the spawning distance count.
     fn hidden(&self, key: ChunkKey) -> bool {
         if self.is_protected(key) {
             return false;
         }
-        // The corners are moved one voxel in, so that they lie in the chunk.
+        // The corners lie one voxel inside the chunk to avoid shared faces.
         let min = key.world_position() + Vec3::ONE;
         let size = key.voxel_extent() as f32 - 2.0;
         self.cameras
             .iter()
             .zip(&self.reaches)
             .all(|(camera, reach)| {
+                if reach.view_box.is_some() && !camera.sees_chunk(key, 0.0) {
+                    return true;
+                }
                 std::iter::once(key.centre())
                     .chain((0..8).map(|corner| {
                         min + Vec3::new(
@@ -819,19 +852,18 @@ impl<'a, C: VoxelWorldConfig, L: ChunkLookup> Planner<'a, C, L> {
                         ) * size
                     }))
                     .all(|point| {
-                        (self.in_view_only && !camera.sees_point(point, 0.0))
-                            || self.blocked_before(
-                                reach.ray_origin_towards(point),
-                                point,
-                                key,
-                            )
+                        !camera
+                            .ray_towards(point)
+                            .is_some_and(|ray| self.ray_reaches(reach, ray, key))
                     })
             })
     }
 
-    /// Spawning and retiring must agree on which lines get through. During
-    /// a LOD change the chunk behind a missing one can have a different
-    /// extent, so only check voxels of an actual crossing at this level.
+    /// Returns whether a ray can pass through this crossing.
+    ///
+    /// The chunk behind a missing one can have a different extent during a
+    /// split or merge. Only the voxels at the level the ray crosses can block
+    /// the ray inside that extent.
     fn lets_ray_through(
         &self,
         crossing: &Crossing,
@@ -845,22 +877,22 @@ impl<'a, C: VoxelWorldConfig, L: ChunkLookup> Planner<'a, C, L> {
                 && self.lookup.blocks_ray(crossing.key, origin, direction))
     }
 
-    /// Whether a line from `from` to `to`, a point in the chunk at `target`,
-    /// meets a chunk that blocks it before it enters that chunk.
+    /// Returns whether the clipped spawning ray enters `target` before a
+    /// published chunk or a fill hint blocks it.
     ///
-    /// The line crosses chunks as a spawning ray does, through
-    /// [`walk`](Self::walk), and published and hinted chunks block it as they
-    /// block a spawning ray. A chunk not yet published doesn't block it, since
-    /// it may turn out to let the line through.
-    fn blocked_before(&self, from: Vec3, to: Vec3, target: ChunkKey) -> bool {
-        let Ok(direction) = Dir3::new(to - from) else {
+    /// An unpublished chunk only pauses spawning. It may let the ray through
+    /// once it publishes.
+    fn ray_reaches(&self, reach: &CameraReach, ray: Ray3d, target: ChunkKey) -> bool {
+        let Some((origin, length)) = reach.clip_ray(ray) else {
             return false;
         };
-        let mut blocked = false;
-        self.walk(from, *direction, from.distance(to), |crossing| {
+        let direction = *ray.direction;
+        let mut reached = false;
+        self.walk(origin, direction, length, |crossing| {
             if ChunkKey::containing_chunk(crossing.chunk_position, target.lod_level)
                 == target
             {
+                reached = true;
                 return false;
             }
             let occupancy = match crossing.occupancy {
@@ -869,10 +901,9 @@ impl<'a, C: VoxelWorldConfig, L: ChunkLookup> Planner<'a, C, L> {
                     .map_or(crossing.behind, Hint::occupancy),
                 occupancy => occupancy,
             };
-            blocked = !self.lets_ray_through(crossing, occupancy, from, *direction);
-            !blocked
+            self.lets_ray_through(crossing, occupancy, origin, direction)
         });
-        blocked
+        reached
     }
 
     // --- Spawning -----------------------------------------------------------
@@ -2142,22 +2173,6 @@ impl CameraReach {
         // being a rotation and a translation.
         (exit > enter).then(|| (ray.origin + *ray.direction * enter, exit - enter))
     }
-
-    /// Where a spawning ray through `point` starts, as
-    /// [`clip_ray`](Self::clip_ray) clips it: the eye for a perspective
-    /// camera, and for an orthographic one the point moved back along the
-    /// view direction to the back of the view box.
-    fn ray_origin_towards(&self, point: Vec3) -> Vec3 {
-        let Some(view_box) = &self.view_box else {
-            return self.view.position;
-        };
-        let in_view = view_box.view_from_world.transform_point3(point);
-        // The view looks along -Z, so behind the eye is +Z.
-        view_box
-            .view_from_world
-            .inverse()
-            .transform_point3(in_view.truncate().extend(view_box.half_size.z))
-    }
 }
 
 /// The view box of an orthographic camera, in view space.
@@ -3038,7 +3053,7 @@ mod tests {
                             let point =
                                 min + Vec3::new(x as f32, y as f32, z as f32) * step;
                             assert!(
-                                !camera.sees_point(point, 0.0),
+                                camera.visible_ndc(point, 0.0).is_none(),
                                 "pose {pose}, at {position} facing {heading}° and \
                                  pitched {pitch}°: chunk {chunk} has {point} in view \
                                  and isn't seen"
@@ -3059,7 +3074,7 @@ mod tests {
         // level with the camera. It lies at 2.26 in NDC, so a margin of 1.5
         // brings it into view.
         let nearest = beside.world_position() + Vec3::Y * CHUNK_SIZE_F / 2.0;
-        assert!(camera.sees_point(nearest, 1.5));
+        assert!(camera.visible_ndc(nearest, 1.5).is_some());
 
         assert!(!camera.sees_chunk(beside, 0.0), "seen without a margin");
         assert!(camera.sees_chunk(beside, 1.5), "not seen with a margin");
@@ -4019,8 +4034,13 @@ mod tests {
 
     #[test]
     fn chunks_hinted_translucent_hide_nothing_behind_them() {
+        let far = ChunkKey::new(C - IVec3::Z * 6, 1);
         let config = TestWorld {
+            spawn_in_view: true,
+            spawning_rays: 1,
+            spawning_distance: 8,
             far_lod: 1,
+            hinted: [(far, FillHint::Unknown)].into_iter().collect(),
             translucent: vec![(GLASS, Translucency::blended())],
             ..default()
         };
@@ -4034,8 +4054,6 @@ mod tests {
         };
         let occupied = Occupied::new();
         let cameras = [camera(C, Vec3::NEG_Z)];
-        let far = ChunkKey::new(C + IVec3::new(0, 0, -6), 0);
-
         let hidden = |config: &TestWorld| {
             let materials = MaterialTable::of_config(config, 0);
             let generator = crate::generator::WorldGenerator::of(config);
@@ -4045,6 +4063,8 @@ mod tests {
 
         assert!(!hidden(&glass), "glass hid the chunk");
         assert!(hidden(&stone), "stone left the chunk in sight");
+        assert!(plan_with(&glass, &cameras, &occupied).spawn.contains(&far));
+        assert!(!plan_with(&stone, &cameras, &occupied).spawn.contains(&far));
     }
 
     #[test]
@@ -4363,6 +4383,173 @@ mod tests {
         occupied.insert(children[3], MIXED);
         let plan = plan_with(&config, &[camera(C, Vec3::NEG_Z)], &occupied);
         assert_eq!(plan.retire, vec![parent]);
+    }
+
+    #[test]
+    fn extending_the_far_plane_during_a_split_reaches_children_behind_spawned_ones() {
+        let parent = parent_at_c();
+        let eye = C + IVec3::Z * 2;
+        let mut occupied = level_0([eye], Occupancy::Open);
+        occupied.insert(parent, MIXED);
+        let mut config = TestWorld {
+            despawn_out_of_view: true,
+            min_despawn_distance: 0,
+            spawning_rays: 0,
+            max_spawn_per_frame: 1,
+            hint_elsewhere: FillHint::Uniform(WorldVoxel::Air),
+            ..default()
+        };
+        for key in parent.children() {
+            if key.position.z > C.z {
+                occupied.insert(key, Occupancy::Unpublished);
+            } else {
+                config.hinted.insert(key, FillHint::Unknown);
+            }
+        }
+        let materials = MaterialTable::of_config(&config, 0);
+        let mut memory = FloodMemory::default();
+        let mut frame = |occupied: &Occupied, depth| {
+            plan(
+                &config,
+                &materials,
+                &[orthographic_camera(eye, Vec3::NEG_Z, 4.0, depth)],
+                occupied.keys().copied(),
+                occupied,
+                0,
+                &mut RayPoints::default(),
+                &mut memory,
+                &mut StdRng::seed_from_u64(1),
+            )
+        };
+        let shallow = frame(&occupied, 24.0);
+        assert!(shallow.spawn.is_empty());
+        assert!(!shallow.retire.contains(&parent));
+
+        // The near children publish as the far ones come into view.
+        for child in parent.children().filter(|key| key.position.z > C.z) {
+            occupied.insert(child, Occupancy::Opaque);
+        }
+        for _ in 0..10 {
+            let plan = frame(&occupied, 96.0);
+            assert!(plan.spawn.len() <= 1);
+            if plan.retire.contains(&parent) {
+                assert!(parent
+                    .children()
+                    .all(|key| occupied.occupancy(key).is_published()));
+                return;
+            }
+            for key in plan.spawn {
+                assert!(config.hinted.contains_key(&key));
+                occupied.insert(key, Occupancy::Open);
+            }
+        }
+        panic!("the parent still covers its children");
+    }
+
+    #[test]
+    fn a_diagonal_view_waits_only_for_children_the_clipped_rays_reach() {
+        let config = TestWorld {
+            spawn_in_view: true,
+            spawning_distance: 3,
+            spawning_rays: 0,
+            ..default()
+        };
+        let forward = (Vec3::X + Vec3::Z).normalize();
+        let across = (Vec3::X - Vec3::Z).normalize();
+        let position = Vec3::new(3.5, 0.5, 3.5) - 3.5 * forward - 0.5 * across;
+        let transform = Transform::from_translation(position * CHUNK_SIZE_F)
+            .looking_to(forward, Vec3::Y);
+        let mut projection = OrthographicProjection {
+            near: 0.0,
+            far: 5.0 * CHUNK_SIZE_F,
+            ..OrthographicProjection::default_3d()
+        };
+        projection.update(0.2 * CHUNK_SIZE_F, 0.2 * CHUNK_SIZE_F);
+        let camera = CameraSnapshot::new(
+            transform.compute_affine(),
+            projection.get_clip_from_view(),
+            UVec2::splat(100),
+        );
+        // The view crosses the parent diagonally. The rays end before x = 3
+        // even though the view box overlaps the child at (3, 0, 3).
+        let parent = ChunkKey::new(IVec3::new(2, 0, 2), 1);
+        let mut occupied = level_0([parent.position], MIXED);
+        occupied.insert(parent, MIXED);
+        let partial = plan_with(&config, &[camera], &occupied);
+        assert!(!partial.retire.contains(&parent));
+        occupied.insert(existing(parent.position + IVec3::Z), MIXED);
+        let complete = plan_with(&config, &[camera], &occupied);
+        assert!(complete.retire.contains(&parent));
+    }
+
+    #[test]
+    fn only_a_wall_in_front_of_the_near_plane_hides_a_replacement() {
+        let camera = orthographic_camera(C, Vec3::NEG_Z, 0.5, 96.0);
+        let child = existing(C - IVec3::Z * 3);
+        let parent = child.parent();
+        for rays in [0, 1] {
+            let config = TestWorld {
+                spawn_in_view: true,
+                spawning_rays: rays,
+                spawning_distance: 6,
+                hint_elsewhere: FillHint::Uniform(WorldVoxel::Air),
+                hinted: [(child, FillHint::Unknown)].into_iter().collect(),
+                ..default()
+            };
+            let with_wall = |z| {
+                let mut occupied = level_0([C + IVec3::Z * z], Occupancy::Opaque);
+                occupied.insert(parent, MIXED);
+                plan_with(&config, &[camera], &occupied)
+            };
+            let behind = with_wall(4);
+            assert!(!behind.retire.contains(&parent));
+            assert_eq!(behind.spawn.contains(&child), rays > 0);
+            let in_front = with_wall(2);
+            assert!(!in_front.spawn.contains(&child));
+            assert!(in_front.retire.contains(&parent));
+        }
+    }
+
+    #[test]
+    fn a_merge_waits_for_a_chunk_a_ray_found_through_a_small_opening() {
+        let eye = IVec3::new(9, 9, 10);
+        let camera = orthographic_camera(eye, Vec3::NEG_Z, 8.0, 512.0);
+        let parent = ChunkKey::new(IVec3::new(8, 8, 0), 2);
+        let child = ChunkKey::new(parent.position, 1);
+        let config = TestWorld {
+            spawn_in_view: true,
+            spawning_rays: 1,
+            spawning_distance: 12,
+            min_despawn_distance: 0,
+            lod_bands: vec![(5, 0)],
+            far_lod: 2,
+            hinted: [(parent, FillHint::Unknown)].into_iter().collect(),
+            hint_elsewhere: FillHint::Uniform(WorldVoxel::Air),
+            ..default()
+        };
+        // The opening lines up with the centre of the viewport. The wall
+        // hides the centre and corners of the parent.
+        let mut occupied = Occupied::new();
+        for x in 8..12 {
+            for y in 8..12 {
+                if (x, y) != (eye.x, eye.y) {
+                    occupied.insert(existing(IVec3::new(x, y, 9)), Occupancy::Opaque);
+                }
+            }
+        }
+        occupied.insert(child, MIXED);
+
+        let first = plan_with(&config, &[camera], &occupied);
+        assert!(first.spawn.contains(&parent));
+        assert!(!first.retire.contains(&child));
+        occupied.insert(parent, Occupancy::Unpublished);
+        assert!(!plan_with(&config, &[camera], &occupied)
+            .retire
+            .contains(&child));
+        occupied.insert(parent, MIXED);
+        assert!(plan_with(&config, &[camera], &occupied)
+            .retire
+            .contains(&child));
     }
 
     #[test]
